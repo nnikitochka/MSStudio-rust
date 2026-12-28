@@ -11,7 +11,7 @@ use crate::localization::{Key, Localization};
 use msstudio_extensions::DisabledExtensions;
 use msstudio_projects::{
     keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform},
-    session::SettingsWindowSize,
+    session::{SettingsSidebarWidth, SettingsWindowPosition, SettingsWindowSize},
 };
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub(super) struct SettingsState {
     pub(super) disabled_extensions: DisabledExtensions,
     pub(super) keymap: Keymap,
     pub(super) window_size: SettingsWindowSize,
+    pub(super) window_position: SettingsWindowPosition,
+    pub(super) sidebar_width: Option<SettingsSidebarWidth>,
     resource: ColorPreviewResource,
     next_picker: u64,
     dialog: Option<Dialog>,
@@ -68,6 +70,8 @@ struct Dialog {
 
 pub struct SettingsModel<'a> {
     pub window_size: SettingsWindowSize,
+    pub window_position: SettingsWindowPosition,
+    pub sidebar_width: Option<SettingsSidebarWidth>,
     pub query: &'a str,
     pub draft: AppearanceSettings,
     pub color_draft: &'a ColorPreviewSettings,
@@ -90,7 +94,11 @@ pub struct SettingsModel<'a> {
 }
 
 pub enum SettingsAction {
-    ResizeWindow(SettingsWindowSize),
+    WindowGeometry {
+        size: SettingsWindowSize,
+        position: SettingsWindowPosition,
+    },
+    ResizeSidebar(SettingsSidebarWidth),
     Search(String),
     SearchFocused,
     ResetSearch,
@@ -301,6 +309,8 @@ impl Presentation {
             .map(|(page, _)| *page);
         Some(SettingsModel {
             window_size: self.settings.window_size,
+            window_position: self.settings.window_position,
+            sidebar_width: self.settings.sidebar_width,
             query: &dialog.query,
             draft: dialog.draft,
             color_draft: &dialog.color_draft,
@@ -360,11 +370,20 @@ impl Presentation {
             return Effect::None;
         };
         match action {
-            SettingsAction::ResizeWindow(size) => {
-                if self.settings.window_size == size {
+            SettingsAction::WindowGeometry { size, position } => {
+                if self.settings.window_size == size && self.settings.window_position == position {
                     return Effect::None;
                 }
                 self.settings.window_size = size;
+                self.settings.window_position = position;
+                self.session_changed();
+                Effect::Changed
+            }
+            SettingsAction::ResizeSidebar(width) => {
+                if self.settings.sidebar_width == Some(width) {
+                    return Effect::None;
+                }
+                self.settings.sidebar_width = Some(width);
                 self.session_changed();
                 Effect::Changed
             }
@@ -629,23 +648,36 @@ mod tests {
     }
 
     #[test]
-    fn settings_window_size_is_saved_independently_of_the_cancelled_draft() {
+    fn settings_geometry_is_saved_independently_of_the_cancelled_draft() {
         let mut state = Presentation::demo(Localization::russian());
         let size = SettingsWindowSize::from_points([1024, 600]).unwrap();
+        let position = SettingsWindowPosition::from_basis_points([Some(7000), Some(2000)]).unwrap();
+        let sidebar = SettingsSidebarWidth::from_points(262).unwrap();
         state.dispatch(Action::OpenSettings);
         let revision = state.session_revision();
         assert_eq!(
-            state.dispatch_settings(SettingsAction::ResizeWindow(size)),
+            state.dispatch_settings(SettingsAction::WindowGeometry { size, position }),
             Effect::Changed
         );
         assert_ne!(state.session_revision(), revision);
         let revision = state.session_revision();
         assert_eq!(
-            state.dispatch_settings(SettingsAction::ResizeWindow(size)),
+            state.dispatch_settings(SettingsAction::WindowGeometry { size, position }),
+            Effect::None
+        );
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ResizeSidebar(sidebar)),
+            Effect::Changed
+        );
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ResizeSidebar(sidebar)),
             Effect::None
         );
         let model = state.settings_model().unwrap();
         assert_eq!(model.window_size, size);
+        assert_eq!(model.window_position, position);
+        assert_eq!(model.sidebar_width, Some(sidebar));
         assert!(!model.dirty);
         state.dispatch_settings(SettingsAction::Page(SettingsPage::Keymap));
         assert_eq!(state.settings_model().unwrap().window_size, size);
@@ -657,12 +689,10 @@ mod tests {
         let snapshot = state.session_snapshot(Default::default());
         let mut restored = Presentation::demo(Localization::russian());
         restored.load_session(snapshot);
-        assert_eq!(
-            restored
-                .session_snapshot(Default::default())
-                .settings_window_size,
-            size
-        );
+        let snapshot = restored.session_snapshot(Default::default());
+        assert_eq!(snapshot.settings_window_size, size);
+        assert_eq!(snapshot.settings_window_position, position);
+        assert_eq!(snapshot.settings_sidebar_width, Some(sidebar));
     }
 
     #[test]

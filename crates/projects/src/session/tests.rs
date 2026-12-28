@@ -56,6 +56,8 @@ fn example(project: &Project) -> SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
         keymap: Default::default(),
         settings_window_size: Default::default(),
+        settings_window_position: Default::default(),
+        settings_sidebar_width: None,
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),
@@ -636,4 +638,34 @@ fn settings_window_size_uses_global_session_and_old_default() {
     let invalid = fs::read_to_string(&path).unwrap().replace("1040", "0");
     fs::write(path, invalid).unwrap();
     assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+}
+
+#[test]
+fn settings_position_and_sidebar_are_optional_validated_global_preferences() {
+    let area = TestArea::new();
+    let repo = SessionRepository::new(area.0.join("settings-geometry"));
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    let old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for field in ["settings_window_position", "settings_sidebar_width"] {
+        assert!(old["state"].get(field).is_none());
+    }
+    assert_eq!(repo.load().unwrap(), state);
+    state.settings_window_position =
+        SettingsWindowPosition::from_basis_points([Some(9200), None]).unwrap();
+    state.settings_sidebar_width = SettingsSidebarWidth::from_points(289);
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, invalid) in [
+        ("settings_window_position", serde_json::json!([10001, null])),
+        ("settings_sidebar_width", serde_json::json!(87)),
+        ("settings_sidebar_width", serde_json::json!(32769)),
+    ] {
+        let mut bad = valid.clone();
+        bad["state"][field] = invalid;
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+    }
 }

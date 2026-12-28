@@ -208,6 +208,25 @@ pub(super) fn header_divider(ui: &Ui, header: Rect, palette: &Palette) {
     }
 }
 
+/// Одна физическая колонка пикселей внутри полосы разделителя панелей.
+pub(super) fn vertical_splitter_rect(divider: Rect, ppp: f32) -> Rect {
+    let x = (divider.center().x * ppp).floor();
+    let top = (divider.top() * ppp).ceil();
+    let bottom = (divider.bottom() * ppp).floor();
+    Rect::from_min_max(
+        Pos2::new(x / ppp, top / ppp),
+        Pos2::new((x + 1.) / ppp, bottom / ppp),
+    )
+}
+
+pub(super) fn vertical_splitter_line(ui: &Ui, divider: Rect, palette: &Palette) {
+    let line = vertical_splitter_rect(divider, ui.pixels_per_point());
+    if line.is_positive() && divider.contains_rect(line) {
+        ui.painter()
+            .rect_filled(line, 0., color(palette.header_divider));
+    }
+}
+
 pub(super) fn section(ui: &mut Ui, id: impl egui::AsIdSalt, rect: Rect, layout: Layout) -> Ui {
     let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
     child.set_clip_rect(ui.clip_rect().intersect(rect));
