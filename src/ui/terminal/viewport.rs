@@ -1,8 +1,8 @@
 //! Геометрия viewport, видимый снимок и покраска VT-сетки.
 use super::{
-    Color32, Flags, FontId, Grid, Key, Localization, Mode, Modifiers, Palette, Pane, RGB, Rect,
-    Request, Screen, Sense, Shape, Size, Status, Stroke, TerminalModel, Ui, color, egui, input,
-    links, metrics, nerd_font, pos2, pure_ctrl, scrollbar, vec2,
+    Color32, Flags, FontId, FrameOwner, Grid, Key, Localization, Mode, Modifiers, Palette, Pane,
+    RGB, Rect, Request, Screen, Sense, Shape, Size, Status, Stroke, TerminalModel, Ui, color, egui,
+    input, links, metrics, nerd_font, pos2, pure_ctrl, scrollbar, vec2,
 };
 use std::time::Duration;
 
@@ -61,12 +61,19 @@ impl Pane {
             ui.make_persistent_id(("terminal-screen", self.sessions.active_id(self.group))),
             Sense::click_and_drag(),
         );
-        if ui.is_enabled()
+        let take_focus = ui.is_enabled()
             && !model.active
-            && (response.clicked() || response.is_pointer_button_down_on())
-        {
+            && (response.clicked() || response.is_pointer_button_down_on());
+        if take_focus {
             actions.push(model.focus_action);
         }
+        let pointer_owner = if owner {
+            FrameOwner::Active
+        } else if take_focus && !self.changes_owner() {
+            FrameOwner::TakingFocus
+        } else {
+            FrameOwner::None
+        };
         let Some(session) = self.session() else {
             self.cancel_local_drag();
             self.scrollbar.borrow_mut().cancel();
@@ -237,13 +244,13 @@ impl Pane {
         }
         if !scrollbar_claimed
             && ui.is_enabled()
-            && owner
+            && pointer_owner != FrameOwner::None
             && ui.ctx().input(|i| i.focused)
             && !egui::Popup::is_any_open(ui.ctx())
             && screen.columns == grid.cols
             && screen.rows == grid.rows
         {
-            self.pointer(ui, &response, grid, screen);
+            self.pointer(ui, &response, grid, screen, pointer_owner);
         } else if (screen.columns != grid.cols || screen.rows != grid.rows)
             && let Some(drag) = self.drag.take().filter(|d| d.report)
             && let Some(button) = input::mouse(drag.button)
@@ -261,7 +268,7 @@ impl Pane {
         }
         if scrollbar_claimed
             || !ui.is_enabled()
-            || !owner
+            || pointer_owner == FrameOwner::None
             || screen.columns != grid.cols
             || screen.rows != grid.rows
             || !ui.ctx().input(|i| i.focused)

@@ -1,7 +1,8 @@
 //! Владелец ввода, захват мыши, IME и преобразование клавиатуры в байты PTY.
 use super::{
-    Context, Event, Grid, Input, Key, KeyState, KeyboardKey, Mode, Modifiers, MouseDrag, Pane,
-    PointerButton, Request, Screen, SessionGroup, TabId, Ui, egui, input, links, selection_scroll,
+    Context, Event, FrameOwner, Grid, Input, Key, KeyState, KeyboardKey, Mode, Modifiers,
+    MouseDrag, Pane, PointerButton, Request, Screen, SessionGroup, TabId, Ui, egui, input, links,
+    selection_scroll,
 };
 
 impl Pane {
@@ -62,21 +63,37 @@ impl Pane {
     pub(in crate::ui) fn keyboard_after_draw(
         &self,
         ctx: &Context,
-        owner: bool,
+        owner: FrameOwner,
         ambiguous: bool,
         popup_was_open: bool,
     ) {
-        self.keyboard(ctx, owner && !popup_was_open, ambiguous);
+        let owner = if popup_was_open {
+            FrameOwner::None
+        } else {
+            owner
+        };
+        self.keyboard_frame(ctx, owner, ambiguous);
     }
 
-    /// Call after normal panel actions/hit test were collected, before dispatch.
-    /// No terminal data from a same-frame focus change goes to the old owner.
     pub fn keyboard(&self, ctx: &Context, owner: bool, ambiguous: bool) {
+        let owner = if owner {
+            FrameOwner::Active
+        } else {
+            FrameOwner::None
+        };
+        self.keyboard_frame(ctx, owner, ambiguous);
+    }
+
+    /// При передаче фокуса сохраняется только локальное выделение.
+    /// Ввод в PTY разрешён со следующего кадра, когда фокус уже применён.
+    fn keyboard_frame(&self, ctx: &Context, owner: FrameOwner, ambiguous: bool) {
         let mode = self.mode();
         let mut state = self.keys.borrow_mut();
         let focused = ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
-        let owned = owner && focused && self.panel_visible.get();
-        if !owned || self.changes_owner() {
+        let visible = focused && self.panel_visible.get();
+        let owned = owner == FrameOwner::Active && visible;
+        let taking_focus = owner == FrameOwner::TakingFocus && visible;
+        if !(owned || taking_focus) || self.changes_owner() {
             self.cancel_local_drag();
         }
         if !owned {
@@ -84,7 +101,7 @@ impl Pane {
         }
         if !focused {
             self.scrollbar.borrow_mut().cancel();
-        } else if !owner {
+        } else if owner != FrameOwner::Active {
             self.scrollbar.borrow_mut().lose_owner();
         }
         let running = self.active_running();
@@ -99,21 +116,26 @@ impl Pane {
             }
             state.focus_reported = report_focus;
         }
-        let release_drag = !owned || self.drag.get().is_some_and(|drag| drag.report && !running);
-        if release_drag
-            && let Some(drag) = self.drag.take().filter(|d| d.report && running)
-            && let Some(button) = input::mouse(drag.button)
-            && let Some(bytes) = input::report(
-                drag.mode,
-                button,
-                drag.last.column,
-                drag.last.row,
-                Modifiers::NONE,
-                true,
-                false,
-            )
+        if let Some(drag) = self
+            .drag
+            .get()
+            .filter(|drag| drag.report && (!owned || !running))
         {
-            self.send(bytes);
+            self.drag.set(None);
+            if running
+                && let Some(button) = input::mouse(drag.button)
+                && let Some(bytes) = input::report(
+                    drag.mode,
+                    button,
+                    drag.last.column,
+                    drag.last.row,
+                    Modifiers::NONE,
+                    true,
+                    false,
+                )
+            {
+                self.send(bytes);
+            }
         }
         if !owned || ambiguous {
             if owned && !self.changes_owner() {
@@ -187,6 +209,7 @@ impl Pane {
         response: &egui::Response,
         grid: Grid,
         screen: &Screen,
+        owner: FrameOwner,
     ) {
         let Some(session) = self.session() else {
             return;
@@ -225,7 +248,9 @@ impl Pane {
             self.cancel_local_drag();
         }
         let now = ui.input(|i| i.time);
-        let link_allowed = !mode.intersects(Mode::ALT_SCREEN | Mode::MOUSE_MODE)
+        let owns_pty = owner == FrameOwner::Active;
+        let link_allowed = owns_pty
+            && !mode.intersects(Mode::ALT_SCREEN | Mode::MOUSE_MODE)
             && !screen.mode.contains(Mode::ALT_SCREEN);
         let mut links = self.links.borrow_mut();
         let ambiguous = ui.input(|i| links::ambiguous(&i.raw.events)) || session.dirty();
@@ -260,11 +285,16 @@ impl Pane {
                         && grid.rect.contains(pos)
                         && (response.is_pointer_button_down_on() || response.clicked_by(button))
                     {
-                        self.cancel_local_drag();
-                        let point = grid.point(pos);
                         let report = mode.intersects(Mode::MOUSE_MODE)
                             && !modifiers.shift
                             && screen.scroll_offset == 0;
+                        // Нажатие, которое только переводит фокус, может
+                        // начать локальное выделение, но не жест приложения в PTY.
+                        if !owns_pty && (report || button != PointerButton::Primary) {
+                            continue;
+                        }
+                        self.cancel_local_drag();
+                        let point = grid.point(pos);
                         if report {
                             if let Some(b) = input::mouse(button)
                                 && let Some(bytes) = input::report(
@@ -355,7 +385,8 @@ impl Pane {
                             drag.last = p;
                         }
                         self.drag.set(Some(drag));
-                    } else if hovered
+                    } else if owns_pty
+                        && hovered
                         && grid.rect.contains(pos)
                         && mode.contains(Mode::MOUSE_MOTION)
                     {
@@ -385,7 +416,7 @@ impl Pane {
                 }
                 Event::MouseWheel {
                     delta, modifiers, ..
-                } if hovered && delta.y != 0. => {
+                } if owns_pty && hovered && delta.y != 0. => {
                     let n = (delta.y.abs() / grid.cell.y).ceil().clamp(1., 12.) as i32;
                     let up = delta.y > 0.;
                     if mode.intersects(Mode::MOUSE_MODE)
