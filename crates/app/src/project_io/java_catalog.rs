@@ -137,6 +137,13 @@ impl Default for CatalogIo {
 }
 
 impl CatalogIo {
+    pub(super) fn busy(&self) -> bool {
+        self.cache.active.is_some()
+            || self.cache.queued.is_some()
+            || self.network.active.is_some()
+            || self.network.queued.is_some()
+    }
+
     pub(super) fn submit(&mut self, host: &IoHost, request: JavaCatalogRequest) {
         if request.signal.cancelled()
             || self.cache.contains(&request)

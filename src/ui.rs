@@ -764,12 +764,56 @@ impl Studio {
             context.request_repaint();
         }
         if !self.project_io.logs_pending()
+            && !self
+                .presentation
+                .storage_clearing(crate::presentation::CacheKind::LogDurations)
             && let Some(request) = self.presentation.take_log_request()
         {
             self.project_io.submit_log(&self.io_host, request);
         }
         if let Some(delay) = self.presentation.logs_search_deadline() {
             context.request_repaint_after(delay);
+        }
+    }
+
+    fn poll_storage(&mut self, context: &Context) {
+        use crate::presentation::{CacheKind, StorageKinds, StorageOutcome, StorageWork};
+        use msstudio_projects::cache_storage::CacheStorageError;
+        self.presentation.sync_storage_page();
+        let mut busy = StorageKinds::default();
+        if self.resources_runtime.storage_busy() {
+            busy.insert(CacheKind::MinecraftSounds);
+            busy.insert(CacheKind::MinecraftMetadata);
+        }
+        if self.color_preview.storage_busy() {
+            busy.insert(CacheKind::MinecraftFonts);
+        }
+        if self.project_io.java_catalog_pending() {
+            busy.insert(CacheKind::JavaCatalog);
+        }
+        if self.project_io.logs_pending() {
+            busy.insert(CacheKind::LogDurations);
+        }
+        self.presentation.set_storage_busy(busy);
+        if let Some((operation, outcome)) = self.project_io.take_storage_completed() {
+            let affected = self.presentation.complete_storage(operation, outcome);
+            if affected.contains(CacheKind::MinecraftFonts) {
+                self.color_preview.storage_cleared();
+            }
+            context.request_repaint();
+        }
+        if !self.project_io.storage_pending()
+            && let Some(request) = self.presentation.take_storage_request()
+        {
+            if matches!(&request.work, StorageWork::Clear(_)) && request.kinds.intersects(busy) {
+                self.presentation.complete_storage(
+                    request.operation,
+                    StorageOutcome::Rejected(CacheStorageError::Busy),
+                );
+                context.request_repaint();
+            } else {
+                self.project_io.submit_storage(&self.io_host, request);
+            }
         }
     }
 
@@ -971,6 +1015,7 @@ impl eframe::App for Studio {
             self.poll_project(context);
             self.color_preview.sync(context, &mut self.presentation);
             self.resources_runtime.sync(context, &mut self.presentation);
+            self.poll_storage(context);
             self.pump_nbt(context);
             self.pump_autosave(context);
             self.file_drops.retain_current(&self.presentation);

@@ -117,7 +117,7 @@ impl Presentation {
 
     pub fn visible_dialog_window_kind(&self) -> Option<DialogWindowKind> {
         if self.settings_open() {
-            Some(DialogWindowKind::Settings)
+            (!self.settings.storage.confirming()).then_some(DialogWindowKind::Settings)
         } else if let Some(dialog) = &self.projects.run_settings {
             Some(if dialog.download_open() {
                 DialogWindowKind::JavaDownload

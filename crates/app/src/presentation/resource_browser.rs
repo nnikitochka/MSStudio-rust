@@ -1007,6 +1007,16 @@ impl Presentation {
             }
         }
     }
+    /// Удаление дисковых OGG не меняет версию, каталог и избранное.
+    /// Следующий видимый браузер проверит кэш без сети; пакет не возобновляется.
+    pub(super) fn invalidate_resource_disk_cache(&mut self) {
+        let state = &mut self.resources;
+        state.stop();
+        state.preload.reset_scope(state.scope.is_some());
+        state.cache_status.invalidate();
+        state.refresh_variants();
+    }
+
     pub fn resource_volume(&self) -> u8 {
         self.resources.volume
     }

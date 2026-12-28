@@ -165,6 +165,24 @@ fn install_custom(ctx: &Context, data: Option<Vec<u8>>) {
 }
 
 impl Runtime {
+    pub(in crate::ui) fn storage_busy(&self) -> bool {
+        self.resource.is_some()
+            || self.settings_probe.is_some()
+            || self.download_resource.is_some()
+            || self.queued_download.is_some()
+    }
+
+    /// Загруженный immutable набор остаётся для текущего редактора; статус
+    /// дискового архива меняется на Missing и допускает явную повторную загрузку.
+    pub(in crate::ui) fn storage_cleared(&mut self) {
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        if let Some(resource) = &mut self.settings_resource {
+            resource.status = None;
+        }
+        self.checked = self.bundle.is_some();
+        self.status = Status::Missing;
+    }
+
     pub(in crate::ui) fn download(&mut self, ctx: &Context, version: String) {
         if self.settings_resource.as_ref().map(|r| &r.version) != Some(&version) {
             return;
@@ -261,6 +279,9 @@ impl Runtime {
         if self.download_resource.as_ref().is_some_and(current) {
             Status::Loading
         } else if let Some(bundle) = &self.bundle {
+            if self.status == Status::Missing {
+                return Status::Missing;
+            }
             if bundle.partial {
                 Status::Partial
             } else {
@@ -448,9 +469,12 @@ impl Runtime {
                 }
             }
         }
+        let storage_blocked =
+            state.storage_clearing(msstudio_projects::cache_storage::CacheKind::MinecraftFonts);
         // Явная сетевая операция не задерживает открытие версии, уже
         // сохранённой на диске. Проверка читает атомарно опубликованный архив.
-        if self.download_resource.is_none()
+        if !storage_blocked
+            && self.download_resource.is_none()
             && let Some(version) = self.queued_download.take()
             && !self.start_resource(ctx, version.clone(), true)
         {
@@ -458,7 +482,8 @@ impl Runtime {
             self.set_settings_status(&version, Status::Failed);
             state.notify_error(NotificationSource::Worker, Key::SettingsColorFontFailed);
         }
-        if self.resource.is_none()
+        if !storage_blocked
+            && self.resource.is_none()
             && !self.checked
             && let Some(version) = self.target_version.clone()
         {
@@ -467,7 +492,7 @@ impl Runtime {
                 self.status = Status::Failed;
             }
         }
-        self.sync_settings_resource(ctx, state, resource_visible);
+        self.sync_settings_resource(ctx, state, resource_visible && !storage_blocked);
         let custom_path = match &prefs.font {
             ColorPreviewFont::Custom(path) if prefs.enabled => Some(path),
             _ => None,
