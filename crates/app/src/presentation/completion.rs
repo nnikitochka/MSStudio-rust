@@ -883,7 +883,7 @@ impl Presentation {
                 .map(|artifacts| artifacts.plugins()),
         )?;
         let text = self.workspace.document(target.id)?.text;
-        let catalog_pin = if provider.uses_catalog() && !build_pending {
+        let catalog_pin = if provider.uses_catalog() {
             root.confirmed_artifacts_arc().map(CatalogPin)
         } else {
             None
