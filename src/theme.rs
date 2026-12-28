@@ -390,16 +390,10 @@ pub(crate) mod metrics {
     // В native Wayland дочерняя и родительская рамки перекрывают 1px.
     pub const EDITOR_MENU_SUBMENU_OVERLAP: f32 = -1.;
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
-    pub const PROJECT_MENU_OUTER_X: i8 = 7;
-    pub const PROJECT_MENU_OUTER_Y: i8 = 1;
-    pub const PROJECT_PATH_PICKER_OUTER_Y: i8 = 4;
-    pub const PROJECT_MENU_INNER_X: f32 = 6.;
     pub const PROJECT_MENU_ICON_GUTTER: f32 = 18.;
     pub const PROJECT_MENU_COLUMN_GAP: f32 = 10.;
     pub const PROJECT_MENU_SELECTION_RADIUS: f32 = 4.;
-    pub const PROJECT_MENU_CORNER_RADIUS: u8 = 8;
-    pub const PROJECT_MENU_SEPARATOR_HEIGHT: f32 = 3.;
-    pub const PROJECT_PATH_PICKER_WIDTH: f32 = 500.;
+    pub const PROJECT_PATH_PREVIEW_MAX_WIDTH: f32 = 500.;
     // Normal density Tree.border: 4,12,4,12; Tree.Selection.arc is a diameter.
     pub const TREE_VERTICAL_INSET: f32 = 4.;
     pub const PLUGINS_GROUP_SEPARATOR_HEIGHT: f32 = 9.;

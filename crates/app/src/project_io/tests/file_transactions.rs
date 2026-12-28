@@ -343,7 +343,7 @@ fn moved_root_during_confirmation_uses_existing_repair_state() {
 fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
     use crate::{
         localization::Key,
-        presentation::{FilePathKind, ProjectMenuEntry, project_background_menu, project_row_menu},
+        presentation::{ProjectMenuEntry, project_background_menu, project_row_menu},
     };
     let sandbox = Sandbox::new();
     let game = sandbox.0.join("game");
@@ -391,7 +391,11 @@ fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
         ProjectMenuEntry::Submenu { .. },
         ProjectMenuEntry::Separator,
         ProjectMenuEntry::Command(cut),
-        ProjectMenuEntry::Command(path),
+        ProjectMenuEntry::Submenu {
+            label: Key::TreeCopyPathReference,
+            enabled: true,
+            children: paths,
+        },
         ProjectMenuEntry::Command(folder_paste),
         ProjectMenuEntry::Separator,
         ProjectMenuEntry::Command(rename),
@@ -409,14 +413,15 @@ fn tree_copy_paste_cross_root_context_and_keyboard_share_internal_clipboard() {
         Action::PrepareTreeBatch(_, crate::presentation::BatchCommand::Delete)
     ));
     assert_eq!(rename.action, Action::RenameEntry(empty.id));
-    assert_eq!(path.action, Action::OpenTreePathPicker(empty.id));
     assert_eq!(folder_paste.action, Action::PasteTreeFile(Some(empty.id)));
-    assert_eq!(state.dispatch(path.action), Effect::Changed);
+    let ProjectMenuEntry::Preview { command, text } = &paths[3] else {
+        panic!("относительный путь папки");
+    };
+    assert_eq!(text, "empty");
     assert_eq!(
-        state.dispatch(Action::ChooseTreePath(FilePathKind::Relative)),
+        state.dispatch(command.action),
         Effect::Clipboard("empty".into())
     );
-    assert!(state.tree_path_picker_model().is_none());
     let paste = commands
         .iter()
         .find_map(|entry| match entry {

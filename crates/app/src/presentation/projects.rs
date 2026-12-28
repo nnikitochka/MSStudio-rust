@@ -40,8 +40,8 @@ pub use materials::{MaterialAction, MaterialDialogModel, MaterialDialogState, Ma
 pub use naming::{NameAction, NameModel, NameRun, NameTask, NameUpdate};
 mod path_display;
 pub use path_display::display_native_path;
-mod path_picker;
-pub use path_picker::TreePathPicker;
+mod tree_path;
+pub use tree_path::TreePathOwner;
 mod run_settings;
 mod undo;
 pub use deletion::{
@@ -720,7 +720,6 @@ impl Presentation {
             || self.batch_active()
             || self.projects.materials.is_some()
             || self.projects.run_settings.is_some()
-            || self.tree_path_picker.is_some()
             || self.naming_active()
             || self.projects.large_confirmation.is_some()
     }
