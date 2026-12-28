@@ -56,6 +56,7 @@ fn path(ui: &mut Ui, row: &StorageRow) {
 
 fn row_facts(ui: &mut Ui, row: &StorageRow, t: Localization, show_limit: bool) {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.max(8.);
         ui.label(
             t.text(Key::SettingsStorageSize)
                 .replace("{size}", &size(t, row.bytes)),
