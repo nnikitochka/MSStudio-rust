@@ -1,8 +1,8 @@
 //! Браузер ресурсов: типизированные действия, виртуализированные строки,
 //! общая геометрия боковых инструментов. Ни файлового I/O, ни аудиодекода.
 use eframe::egui::{
-    Align, Button, FontId, Key as KeyboardKey, Layout, Margin, Modifiers, ProgressBar, Rect,
-    Response, RichText, ScrollArea, Sense, Slider, TextEdit, Ui, style::ScrollAnimation, vec2,
+    Align, Button, FontId, Key as KeyboardKey, Layout, Margin, Modifiers, Rect, Response, RichText,
+    ScrollArea, Sense, Slider, TextEdit, Ui, style::ScrollAnimation, vec2,
 };
 
 use super::{
@@ -22,6 +22,7 @@ use crate::{
 
 const ROW: f32 = 26.;
 const INSET: f32 = 8.;
+const CACHE_FACT_GAP: f32 = 8.;
 const TAB_ROLE: &str = "resource-groups";
 
 fn row_id(handle: ResourceHandle) -> (&'static str, u64, u32) {
@@ -104,124 +105,107 @@ fn resource_volume_control(
     inline.unwrap_or_else(|| ui.horizontal(draw_slider).inner)
 }
 
-/// Предзагрузка — независима от проигрывателя. Статус и кнопки не занимают
-/// весь остров и не блокируют поиск, избранное или явное воспроизведение.
+/// Готовность дискового кэша — обычные факты о сохранённых файлах, а не
+/// второй индикатор загрузки. В активных фазах счётчики принадлежат общему
+/// статусу фоновых задач. Факты в покое переносятся при узкой панели.
+fn resource_cache_facts(
+    ui: &mut Ui,
+    model: &ResourcePreloadModel,
+    t: Localization,
+    palette: &Palette,
+) -> Option<(Response, Response)> {
+    use ResourcePreloadPhase::{Failed, Idle, Paused, Ready};
+    if !matches!(model.phase, Idle | Paused | Ready | Failed) {
+        return None;
+    }
+    let progress = &model.progress;
+    if progress.total == 0 {
+        if matches!(model.phase, Ready) {
+            ui.label(t.text(Key::ResourcesPreloadEmpty));
+        }
+        return None;
+    }
+    let count = t
+        .text(Key::ResourcesPreloadCount)
+        .replace(
+            "{completed}",
+            &progress.completed.min(progress.total).to_string(),
+        )
+        .replace("{total}", &progress.total.to_string());
+    // Десятичные МБ и только полностью проверенные записи на диске.
+    let bytes = t
+        .text(Key::ResourcesPreloadBytes)
+        .replace(
+            "{ready}",
+            &format!(
+                "{:.2}",
+                progress.ready_bytes.min(progress.total_bytes) as f64 / 1_000_000.
+            ),
+        )
+        .replace(
+            "{total}",
+            &format!("{:.2}", progress.total_bytes as f64 / 1_000_000.),
+        );
+    let font = eframe::egui::TextStyle::Body.resolve(ui.style());
+    let label_width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                text.to_owned(),
+                font.clone(),
+                eframe::egui::Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+    };
+    let required = label_width(&count) + CACHE_FACT_GAP + label_width(&bytes);
+    let available = ui
+        .available_rect_before_wrap()
+        .intersect(ui.clip_rect())
+        .width()
+        .max(0.);
+    let draw = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.x = CACHE_FACT_GAP;
+        let count = ui
+            .add(eframe::egui::Label::new(RichText::new(count).color(color(palette.muted))).wrap());
+        let bytes = ui
+            .add(eframe::egui::Label::new(RichText::new(bytes).color(color(palette.muted))).wrap());
+        (count, bytes)
+    };
+    // Сумма реальных ширин и промежутка решает, сколько строк нужно.
+    // Узкая панель не разрывает первый факт рядом с другим фактом.
+    Some(if required <= available {
+        ui.horizontal(draw).inner
+    } else {
+        ui.vertical(draw).inner
+    })
+}
+
+/// Управление загрузкой остаётся в браузере, сам ход работы показывается
+/// общей панелью прогресса. Stop звука — отдельная команда.
 fn resource_preload_controls(
     ui: &mut Ui,
     model: &ResourcePreloadModel,
-    shown_notice: Option<Key>,
     t: Localization,
-    palette: &Palette,
 ) -> Option<(Response, ResourceAction)> {
     use ResourcePreloadPhase::{
         Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
     };
-    let (label, action) = match model.phase {
-        Idle => (
-            Key::ResourcesPreloadIdle,
-            Some((Key::ResourcesPreloadStart, ResourceAction::StartPreload)),
-        ),
-        Preparing => (
-            Key::ResourcesPreloadPreparing,
-            Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
-        ),
-        Downloading => (
-            Key::ResourcesPreloadDownloading,
-            Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
-        ),
-        Paused => (
-            Key::ResourcesPreloadPaused,
-            Some((Key::ResourcesPreloadResume, ResourceAction::ResumePreload)),
-        ),
-        PausedForPlayback => (
-            Key::ResourcesPreloadPausedForPlayback,
-            Some((Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)),
-        ),
-        Ready => (Key::ResourcesPreloadReady, None),
-        Failed => (
-            Key::ResourcesPreloadFailed,
-            Some((Key::ResourcesPreloadRetry, ResourceAction::ResumePreload)),
-        ),
+    let (key, action) = match model.phase {
+        Idle => (Key::ResourcesPreloadStart, ResourceAction::StartPreload),
+        Preparing | Downloading | PausedForPlayback => {
+            (Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)
+        }
+        Paused => (Key::ResourcesPreloadResume, ResourceAction::ResumePreload),
+        Failed => (Key::ResourcesPreloadRetry, ResourceAction::ResumePreload),
+        Ready => return None,
     };
-    let progress = &model.progress;
-    let active = matches!(model.phase, Preparing | Downloading);
-    let known = progress.total > 0;
-    ui.horizontal_wrapped(|ui| {
-        // Нет периодической анимации в состоянии покоя или паузы.
-        if active && !known {
-            ui.spinner();
-        }
-        ui.label(
-            RichText::new(t.text(label)).color(color(if matches!(model.phase, Failed) {
-                palette.danger
-            } else {
-                palette.muted
-            })),
-        );
-    });
-    if let Some(error) = model.error.filter(|error| Some(*error) != shown_notice) {
-        ui.colored_label(color(palette.danger), t.text(error));
-    }
-    if known {
-        let count = t
-            .text(Key::ResourcesPreloadCount)
-            .replace(
-                "{completed}",
-                &progress.completed.min(progress.total).to_string(),
-            )
-            .replace("{total}", &progress.total.to_string());
-        // Пользовательские мегабайты десятичные. Считаем уже проверенные
-        // объекты, а не незафиксированные байты незавершённого запроса.
-        let bytes = t
-            .text(Key::ResourcesPreloadBytes)
-            .replace(
-                "{ready}",
-                &format!(
-                    "{:.2}",
-                    progress.ready_bytes.min(progress.total_bytes) as f64 / 1_000_000.
-                ),
-            )
-            .replace(
-                "{total}",
-                &format!("{:.2}", progress.total_bytes as f64 / 1_000_000.),
-            );
-        ui.horizontal_wrapped(|ui| {
-            ui.label(count);
-            ui.label(bytes);
-        });
-        if !matches!(model.phase, Idle | Ready) {
-            let fraction = if progress.total_bytes > 0 {
-                progress.ready_bytes.min(progress.total_bytes) as f64 / progress.total_bytes as f64
-            } else {
-                progress.completed.min(progress.total) as f64 / progress.total as f64
-            };
-            let width = ui
-                .available_rect_before_wrap()
-                .intersect(ui.clip_rect())
-                .width()
-                .max(0.);
-            if width > 0. {
-                ui.add(
-                    ProgressBar::new(fraction as f32)
-                        .desired_width(width)
-                        .animate(false),
-                );
-            }
-        }
-    } else if matches!(model.phase, Ready) {
-        ui.label(t.text(Key::ResourcesPreloadEmpty));
-    }
-    action.map(|(key, action)| {
-        let label = t.text(key);
-        // Отдельная подписанная кнопка, а не та же пиктограмма Stop,
-        // которая управляет уже воспроизводимым звуком.
-        let response = ui
-            .push_id("resources-preload-action", |ui| {
-                ui.add(Button::new(label).wrap()).on_hover_text(label)
-            })
-            .inner;
-        (response, action)
-    })
+    let label = t.text(key);
+    let response = ui
+        .push_id("resources-preload-action", |ui| {
+            ui.add(Button::new(label).wrap()).on_hover_text(label)
+        })
+        .inner;
+    Some((response, action))
 }
 
 impl Studio {
@@ -355,12 +339,11 @@ impl Studio {
                 {
                     actions.push(Action::FocusPanel(PanelId::Resources));
                 }
-                if model.loading {
-                    controls.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.label(t.text(Key::ResourcesLoading));
-                    });
-                } else if let Some(notice) = model.notice {
+                // Получение метаданных и проверка кэша отражаются в
+                // общей нижней панели, не добавляют строку загрузки здесь.
+                if !model.loading
+                    && let Some(notice) = model.notice
+                {
                     controls.colored_label(
                         color(
                             if !matches!(
@@ -377,25 +360,18 @@ impl Studio {
                         t.text(notice),
                     );
                 }
-                if model.cache_checking {
-                    controls.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.label(t.text(Key::ResourcesCacheChecking));
-                    });
-                }
                 if let Some(preload) = model.preload.as_ref().filter(|preload| {
                     model.catalog_ready
                         && (preload.phase != ResourcePreloadPhase::Idle
                             || model.tab == ResourceTab::Sounds)
-                }) && let Some((response, action)) = resource_preload_controls(
-                    controls,
-                    preload,
-                    model.notice.filter(|_| !model.loading),
-                    t,
-                    self.palette,
-                ) && response.clicked()
-                {
-                    actions.push(Action::Resource(action));
+                }) {
+                    let _ = resource_cache_facts(controls, preload, t, self.palette);
+                    if let Some((response, action)) =
+                        resource_preload_controls(controls, preload, t)
+                        && response.clicked()
+                    {
+                        actions.push(Action::Resource(action));
+                    }
                 }
                 let mut volume = model.volume;
                 if resource_volume_control(
@@ -427,16 +403,11 @@ impl Studio {
                     actions.push(Action::Resource(ResourceAction::Volume(volume)));
                 }
                 if model.play_loading || model.playing.is_some() {
-                    controls.horizontal_wrapped(|ui| {
-                        if model.play_loading {
-                            ui.spinner();
-                        }
-                        ui.label(t.text(if model.play_loading {
-                            Key::ResourcesVariantLoading
-                        } else {
-                            Key::ResourcesPlaying
-                        }));
-                    });
+                    controls.label(t.text(if model.play_loading {
+                        Key::ResourcesVariantLoading
+                    } else {
+                        Key::ResourcesPlaying
+                    }));
                 }
             });
         let content = body.with_min_y(controls.cursor().min.y.max(body.top()).min(body.bottom()));
@@ -739,6 +710,13 @@ mod tests {
                 ready_bytes: 0,
                 total_bytes: 0,
             }
+        } else if matches!(phase, ResourcePreloadPhase::Ready) {
+            SoundPreloadProgress {
+                completed: 12,
+                total: 12,
+                ready_bytes: 4_000_000,
+                total_bytes: 4_000_000,
+            }
         } else {
             SoundPreloadProgress {
                 completed: 3,
@@ -784,13 +762,22 @@ mod tests {
                         bounds,
                         Layout::top_down(Align::Min),
                     );
-                    let control = resource_preload_controls(
-                        &mut panel,
-                        &model,
-                        None,
-                        t,
-                        &crate::theme::ISLAND_DARK,
-                    );
+                    let facts =
+                        resource_cache_facts(&mut panel, &model, t, &crate::theme::ISLAND_DARK);
+                    let stable = matches!(phase, Idle | Paused | Ready | Failed);
+                    assert_eq!(facts.is_some(), stable);
+                    if let Some((count, bytes)) = facts.as_ref() {
+                        assert!(bounds.expand(0.1).contains_rect(count.rect));
+                        assert!(bounds.expand(0.1).contains_rect(bytes.rect));
+                        if bytes.rect.top() < count.rect.bottom() - 0.1 {
+                            assert!(bytes.rect.left() >= count.rect.right() + CACHE_FACT_GAP - 0.1);
+                            assert!(width > 114.);
+                        } else {
+                            assert!(bytes.rect.top() >= count.rect.bottom() - 0.1);
+                            assert!(width < 300.);
+                        }
+                    }
+                    let control = resource_preload_controls(&mut panel, &model, t);
                     assert_eq!(control.as_ref().map(|(_, action)| *action), expected);
                     assert!(
                         panel.min_rect().right() <= bounds.right() + 0.1,
