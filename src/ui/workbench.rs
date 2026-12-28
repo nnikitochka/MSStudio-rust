@@ -26,8 +26,11 @@ impl Studio {
         self.poll_session(ui.ctx());
         super::keymap::publish(ui.ctx(), self.presentation.keymap());
         let bindings = super::keymap::active(ui.ctx());
-        let capturing =
-            settings::take_keymap_capture(ui.ctx(), self.presentation.settings_model().is_some());
+        let settings_open = self.presentation.settings_model().is_some();
+        let capturing = settings::take_keymap_capture(ui.ctx(), settings_open);
+        if !settings_open {
+            settings::clear_resize(ui.ctx());
+        }
         if !self.session_loaded
             || self.pending_edit_exit.is_some()
             || self.terminal.confirm.is_some()
@@ -81,6 +84,7 @@ impl Studio {
         // Zoom is a global appearance action, including while Settings is
         // open. Don't steal shell shortcuts or a captured drag/popup.
         if !capturing
+            && !settings::resizing(ui.ctx())
             && !self.presentation.console_focus()
             && !project::drag::captured(ui.ctx())
             && !eframe::egui::Popup::is_any_open(ui.ctx())

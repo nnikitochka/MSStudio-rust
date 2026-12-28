@@ -21,7 +21,20 @@ use eframe::egui::{
 use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
 mod keymap;
+mod resize;
 pub(super) use keymap::take_keymap_capture;
+
+fn dialog_id() -> Id {
+    Id::unique("application-settings")
+}
+
+pub(super) fn clear_resize(ctx: &egui::Context) {
+    resize::clear(ctx, dialog_id());
+}
+
+pub(super) fn resizing(ctx: &egui::Context) -> bool {
+    resize::active(ctx, dialog_id())
+}
 
 fn interface_key(font: InterfaceFont) -> Key {
     match font {
@@ -76,13 +89,6 @@ struct SettingsLayout {
     side: Rect,
     main: Rect,
     buttons: [Rect; 3],
-}
-
-fn settings_size(viewport: Vec2) -> Vec2 {
-    // Компактное окно настроек, с прокруткой страниц вместо расширения на весь экран.
-    (viewport - vec2(32., 40.))
-        .max(vec2(280., 240.))
-        .min(vec2(700., 370.))
 }
 
 fn settings_layout(rect: Rect, preferred_side_width: f32) -> SettingsLayout {
@@ -369,16 +375,38 @@ impl Studio {
     ) -> Vec<SettingsAction> {
         let t = self.localization;
         let palette = self.palette;
-        let id = Id::unique("application-settings");
+        let id = dialog_id();
+        let ctx = ui.ctx();
+        let frame = Frame::popup(ui.style()).inner_margin(0);
+        let geometry =
+            resize::Geometry::prepare(ctx, id, model.window_size, frame.total_margin().sum());
         let mut actions = Vec::new();
+        if let Some(size) = geometry.commit {
+            actions.push(SettingsAction::ResizeWindow(size));
+        }
+        if geometry.dragging {
+            // Захват рамки не должен одновременно подтверждать черновик.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
         let result = modal_action::show(
-            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(0)),
-            ui.ctx(),
+            Modal::new(id).area(geometry.area(id)).frame(frame),
+            ctx,
             Some(id),
             Fields::Preserve,
             |ui, primary| {
-                let size = settings_size(ui.ctx().content_rect().size());
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+                let handles = frame.outer_rect(rect);
+                ui.set_clip_rect(ui.clip_rect().intersect(handles));
                 #[cfg(test)]
                 crate::ui::test_support::ui_lab::observe::region(ui, "workbench.settings", rect);
                 let SettingsLayout {
@@ -491,83 +519,99 @@ impl Studio {
                         actions.push(SettingsAction::ResetSearch);
                     }
                 }
-                let mut top = search.bottom() + 10.;
-                for ((page, label), visible) in NAV_PAGES.into_iter().zip([
-                    model.matches_appearance,
-                    model.matches_keymap,
-                    model.matches_color_preview,
-                    model.matches_extensions,
-                ]) {
-                    if !visible {
-                        continue;
-                    }
-                    let row = side
-                        .shrink2(vec2(NAV_ROW_MARGIN, 0.))
-                        .with_min_y(top)
-                        .with_max_y(top + metrics::TREE_ROW_HEIGHT);
-                    top = row.bottom();
-                    let response = ui.interact(row, id.with(("page", page)), Sense::click());
-                    #[cfg(test)]
-                    if page == SettingsPage::ColorPreview {
-                        super::test_support::ui_lab::observe::response(
-                            ui,
-                            "settings.color-preview.page",
-                            &response,
-                        );
-                    }
-                    #[cfg(test)]
-                    if page == SettingsPage::Keymap {
-                        super::test_support::ui_lab::observe::response(
-                            ui,
-                            "settings.keymap.page",
-                            &response,
-                        );
-                    }
-                    #[cfg(test)]
-                    if page == SettingsPage::Extensions {
-                        super::test_support::ui_lab::observe::response(
-                            ui,
-                            "settings.extensions.page",
-                            &response,
-                        );
-                    }
-                    if model.page == Some(page) || response.hovered() {
-                        ui.painter().rect_filled(
-                            row,
-                            metrics::CONTROL_RADIUS,
-                            color(if model.page == Some(page) {
-                                palette.selection
-                            } else {
-                                palette.row_hover
-                            }),
-                        );
-                    }
-                    let label = t.text(label);
-                    let label_rect = row.shrink2(vec2(NAV_LABEL_INSET, 0.));
-                    let tint = color(palette.primary);
-                    let galley = nav_label(ui, label, label_rect.width(), tint);
-                    ui.painter().with_clip_rect(label_rect).galley(
-                        label_rect.left_center() - vec2(0., galley.size().y / 2.),
-                        galley,
-                        tint,
-                    );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::Tab,
-                            ui.is_enabled(),
-                            model.page == Some(page),
-                            label,
-                        )
+                let nav_rect = side.with_min_y((search.bottom() + 10.).min(side.bottom()));
+                let mut navigation = section(
+                    ui,
+                    id.with("navigation"),
+                    nav_rect,
+                    Layout::top_down(Align::Min),
+                );
+                ScrollArea::vertical()
+                    .id_salt(id.with("navigation-scroll"))
+                    .max_height(nav_rect.height())
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, false])
+                    .show_island(&mut navigation, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        for ((page, label), visible) in NAV_PAGES.into_iter().zip([
+                            model.matches_appearance,
+                            model.matches_keymap,
+                            model.matches_color_preview,
+                            model.matches_extensions,
+                        ]) {
+                            if !visible {
+                                continue;
+                            }
+                            let (slot, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), metrics::TREE_ROW_HEIGHT),
+                                Sense::hover(),
+                            );
+                            let row = slot.shrink2(vec2(NAV_ROW_MARGIN.min(slot.width() / 4.), 0.));
+                            let response =
+                                ui.interact(row, id.with(("page", page)), Sense::click());
+                            #[cfg(test)]
+                            if page == SettingsPage::ColorPreview {
+                                super::test_support::ui_lab::observe::response(
+                                    ui,
+                                    "settings.color-preview.page",
+                                    &response,
+                                );
+                            }
+                            #[cfg(test)]
+                            if page == SettingsPage::Keymap {
+                                super::test_support::ui_lab::observe::response(
+                                    ui,
+                                    "settings.keymap.page",
+                                    &response,
+                                );
+                            }
+                            #[cfg(test)]
+                            if page == SettingsPage::Extensions {
+                                super::test_support::ui_lab::observe::response(
+                                    ui,
+                                    "settings.extensions.page",
+                                    &response,
+                                );
+                            }
+                            if model.page == Some(page) || response.hovered() {
+                                ui.painter().rect_filled(
+                                    row,
+                                    metrics::CONTROL_RADIUS,
+                                    color(if model.page == Some(page) {
+                                        palette.selection
+                                    } else {
+                                        palette.row_hover
+                                    }),
+                                );
+                            }
+                            let label = t.text(label);
+                            let label_rect = row.shrink2(vec2(NAV_LABEL_INSET, 0.));
+                            let tint = color(palette.primary);
+                            let galley = nav_label(ui, label, label_rect.width(), tint);
+                            ui.painter().with_clip_rect(label_rect).galley(
+                                label_rect.left_center() - vec2(0., galley.size().y / 2.),
+                                galley,
+                                tint,
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Tab,
+                                    ui.is_enabled(),
+                                    model.page == Some(page),
+                                    label,
+                                )
+                            });
+                            if response.on_hover_text(label).clicked() {
+                                actions.push(SettingsAction::Page(page));
+                            }
+                        }
                     });
-                    if response.on_hover_text(label).clicked() {
-                        actions.push(SettingsAction::Page(page));
-                    }
-                }
+                let page_rect = main.shrink2(vec2(20., 16.).min(main.size() / 4.));
                 if model.page == Some(SettingsPage::Appearance) {
                     let mut page = section(
                         ui,
                         id.with("appearance"),
-                        main.shrink2(vec2(20., 16.)),
+                        page_rect,
                         Layout::top_down(Align::Min),
                     );
                     modal_action::dialog_style(&mut page);
@@ -576,6 +620,7 @@ impl Studio {
                     ScrollArea::vertical()
                         .id_salt(id.with("appearance-scroll"))
                         .max_height(page.available_height())
+                        .min_scrolled_height(0.)
                         .auto_shrink([false, true])
                         .show_island(&mut page, |ui| {
                             field(ui, t.text(Key::SettingsTheme), |ui, width| {
@@ -689,7 +734,7 @@ impl Studio {
                     let mut page = section(
                         ui,
                         id.with("color-preview"),
-                        main.shrink2(vec2(20., 16.)),
+                        page_rect,
                         Layout::top_down(Align::Min),
                     );
                     modal_action::dialog_style(&mut page);
@@ -698,6 +743,7 @@ impl Studio {
                     ScrollArea::vertical()
                         .id_salt(id.with("color-preview-scroll"))
                         .max_height(page.available_height())
+                        .min_scrolled_height(0.)
                         .auto_shrink([false, true])
                         .show_island(&mut page, |ui| {
                             color_preview_page(
@@ -713,7 +759,7 @@ impl Studio {
                     let mut page = section(
                         ui,
                         id.with("keymap"),
-                        main.shrink2(vec2(20., 16.)),
+                        page_rect,
                         Layout::top_down(Align::Min),
                     );
                     modal_action::dialog_style(&mut page);
@@ -722,7 +768,7 @@ impl Studio {
                     let mut page = section(
                         ui,
                         id.with("extensions"),
-                        main.shrink2(vec2(20., 16.)),
+                        page_rect,
                         Layout::top_down(Align::Min),
                     );
                     modal_action::dialog_style(&mut page);
@@ -731,6 +777,7 @@ impl Studio {
                     ScrollArea::vertical()
                         .id_salt(id.with("extensions-scroll"))
                         .max_height(page.available_height())
+                        .min_scrolled_height(0.)
                         .auto_shrink([false, true])
                         .show_island(&mut page, |ui| extensions_page(ui, t, &model, &mut actions));
                 } else {
@@ -806,6 +853,7 @@ impl Studio {
                 if apply_clicked {
                     actions.push(SettingsAction::Apply);
                 }
+                geometry.handles(ui, id, handles);
             },
         );
         if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {
@@ -826,8 +874,14 @@ impl Studio {
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            actions.clear();
+            actions.retain(|action| matches!(action, SettingsAction::ResizeWindow(_)));
             actions.push(SettingsAction::Cancel);
+        }
+        if actions
+            .iter()
+            .any(|action| matches!(action, SettingsAction::Cancel | SettingsAction::Ok))
+        {
+            clear_resize(ctx);
         }
         actions
     }
@@ -840,6 +894,27 @@ mod tests {
         localization::Localization, theme::ISLAND_DARK, ui::test_support::HeadlessContextExt,
     };
 
+    fn default_size(viewport: Vec2) -> Vec2 {
+        let ctx = egui::Context::default();
+        let mut size = Vec2::ZERO;
+        let _ = ctx.run_headless_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                ..Default::default()
+            },
+            |ui| {
+                size = resize::Geometry::prepare(
+                    ui.ctx(),
+                    dialog_id(),
+                    Default::default(),
+                    vec2(2., 2.),
+                )
+                .size;
+            },
+        );
+        size
+    }
+
     #[test]
     fn settings_footer_reserves_equal_buttons_at_normal_and_narrow_widths() {
         for viewport in [
@@ -848,7 +923,7 @@ mod tests {
             vec2(450., 350.),
             vec2(320., 280.),
         ] {
-            let rect = Rect::from_min_size(pos2(10., 10.), settings_size(viewport));
+            let rect = Rect::from_min_size(pos2(10., 10.), default_size(viewport));
             let layout = settings_layout(rect, 193.);
             assert!(layout.side.right() < layout.main.left());
             assert!(layout.main.bottom() <= layout.footer.top());
@@ -880,7 +955,7 @@ mod tests {
         crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
         let _ = ctx.run_headless_ui(Default::default(), |ui| {
             for (viewport, narrow) in [(vec2(1180., 760.), false), (vec2(453., 280.), true)] {
-                let size = settings_size(viewport);
+                let size = default_size(viewport);
                 let rect = Rect::from_min_size(pos2(0., 0.), size);
                 let layout = settings_layout(rect, preferred_side_width(ui, t));
                 let tint = color(ISLAND_DARK.primary);

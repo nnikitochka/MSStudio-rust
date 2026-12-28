@@ -9,7 +9,10 @@ use crate::domain::appearance::{
 use crate::extensions::InstalledExtension;
 use crate::localization::{Key, Localization};
 use msstudio_extensions::DisabledExtensions;
-use msstudio_projects::keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform};
+use msstudio_projects::{
+    keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform},
+    session::SettingsWindowSize,
+};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -44,6 +47,7 @@ pub(super) struct SettingsState {
     pub(super) extensions: Vec<InstalledExtension>,
     pub(super) disabled_extensions: DisabledExtensions,
     pub(super) keymap: Keymap,
+    pub(super) window_size: SettingsWindowSize,
     resource: ColorPreviewResource,
     next_picker: u64,
     dialog: Option<Dialog>,
@@ -63,6 +67,7 @@ struct Dialog {
 }
 
 pub struct SettingsModel<'a> {
+    pub window_size: SettingsWindowSize,
     pub query: &'a str,
     pub draft: AppearanceSettings,
     pub color_draft: &'a ColorPreviewSettings,
@@ -85,6 +90,7 @@ pub struct SettingsModel<'a> {
 }
 
 pub enum SettingsAction {
+    ResizeWindow(SettingsWindowSize),
     Search(String),
     SearchFocused,
     ResetSearch,
@@ -294,6 +300,7 @@ impl Presentation {
             .or_else(|| pages.iter().find(|(_, visible)| *visible))
             .map(|(page, _)| *page);
         Some(SettingsModel {
+            window_size: self.settings.window_size,
             query: &dialog.query,
             draft: dialog.draft,
             color_draft: &dialog.color_draft,
@@ -353,6 +360,14 @@ impl Presentation {
             return Effect::None;
         };
         match action {
+            SettingsAction::ResizeWindow(size) => {
+                if self.settings.window_size == size {
+                    return Effect::None;
+                }
+                self.settings.window_size = size;
+                self.session_changed();
+                Effect::Changed
+            }
             SettingsAction::Cancel => {
                 self.settings.dialog = None;
                 Effect::Changed
@@ -610,6 +625,43 @@ mod tests {
                 .settings
                 .disabled_extensions
                 .is_enabled("org.example.demo")
+        );
+    }
+
+    #[test]
+    fn settings_window_size_is_saved_independently_of_the_cancelled_draft() {
+        let mut state = Presentation::demo(Localization::russian());
+        let size = SettingsWindowSize::from_points([1024, 600]).unwrap();
+        state.dispatch(Action::OpenSettings);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ResizeWindow(size)),
+            Effect::Changed
+        );
+        assert_ne!(state.session_revision(), revision);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ResizeWindow(size)),
+            Effect::None
+        );
+        let model = state.settings_model().unwrap();
+        assert_eq!(model.window_size, size);
+        assert!(!model.dirty);
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Keymap));
+        assert_eq!(state.settings_model().unwrap().window_size, size);
+        state.dispatch_settings(SettingsAction::InterfaceFont(InterfaceFont::UbuntuLight));
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert_eq!(state.session_revision(), revision);
+        assert_eq!(state.appearance().interface_font, InterfaceFont::Inter);
+
+        let snapshot = state.session_snapshot(Default::default());
+        let mut restored = Presentation::demo(Localization::russian());
+        restored.load_session(snapshot);
+        assert_eq!(
+            restored
+                .session_snapshot(Default::default())
+                .settings_window_size,
+            size
         );
     }
 

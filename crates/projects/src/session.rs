@@ -57,6 +57,38 @@ impl Default for ServerConsoleRatio {
     }
 }
 
+/// Предпочтительный размер содержимого настроек в логических пунктах.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsWindowSize([u16; 2]);
+
+impl SettingsWindowSize {
+    pub const MIN: [u16; 2] = [336, 240];
+    pub const MAX: u16 = 32_768;
+
+    pub fn from_points(points: [u16; 2]) -> Option<Self> {
+        points
+            .into_iter()
+            .zip(Self::MIN)
+            .all(|(value, min)| (min..=Self::MAX).contains(&value))
+            .then_some(Self(points))
+    }
+
+    pub const fn points(self) -> [u16; 2] {
+        self.0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for SettingsWindowSize {
+    fn default() -> Self {
+        Self([700, 370])
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -72,6 +104,8 @@ pub struct SessionState {
     pub color_preview: crate::appearance::ColorPreviewSettings,
     #[serde(default, skip_serializing_if = "crate::keymap::Keymap::is_default")]
     pub keymap: crate::keymap::Keymap,
+    #[serde(default, skip_serializing_if = "SettingsWindowSize::is_default")]
+    pub settings_window_size: SettingsWindowSize,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
     #[serde(
@@ -351,6 +385,7 @@ impl SessionState {
             || !self.disabled_extensions.valid()
             || !self.color_presets.valid()
             || !self.panels.valid_sizes()
+            || SettingsWindowSize::from_points(self.settings_window_size.points()).is_none()
             || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
                 .is_none()
             || !coordinates_in_range(self.window.inner_size, 1.0, 32_768.0)

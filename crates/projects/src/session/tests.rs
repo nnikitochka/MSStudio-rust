@@ -55,6 +55,7 @@ fn example(project: &Project) -> SessionState {
     SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
         keymap: Default::default(),
+        settings_window_size: Default::default(),
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),
@@ -610,4 +611,29 @@ fn extension_choices_are_persisted_by_id_and_old_profiles_default_enabled() {
         .unwrap();
     repo.save(&read).unwrap();
     assert!(repo.load().unwrap().disabled_extensions.is_empty());
+}
+
+#[test]
+fn settings_window_size_uses_global_session_and_old_default() {
+    let sandbox = TestArea::new();
+    let repo = SessionRepository::new(sandbox.0.join("settings-size"));
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains("settings_window_size")
+    );
+    assert_eq!(
+        repo.load().unwrap().settings_window_size.points(),
+        [700, 370]
+    );
+
+    state.settings_window_size = SettingsWindowSize::from_points([1040, 620]).unwrap();
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    let invalid = fs::read_to_string(&path).unwrap().replace("1040", "0");
+    fs::write(path, invalid).unwrap();
+    assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
 }

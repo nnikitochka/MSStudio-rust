@@ -159,6 +159,7 @@ pub(super) fn page(
     ScrollArea::vertical()
         .id_salt("keymap-scroll")
         .max_height(ui.available_height())
+        .min_scrolled_height(0.)
         .auto_shrink([false, false])
         .show_island(ui, |ui| {
             if !pinned {

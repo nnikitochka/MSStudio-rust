@@ -479,6 +479,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
             let _ = studio.settings_modal(
                 ui,
                 SettingsModel {
+                    window_size: Default::default(),
                     query: if run.variant == "no-results" {
                         "несуществующий раздел"
                     } else {
