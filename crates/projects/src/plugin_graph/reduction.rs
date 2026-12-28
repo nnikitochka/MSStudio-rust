@@ -354,6 +354,7 @@ pub(super) fn analyse<F: Fn() -> bool>(
         generation: 0,
         budget: MAX_REDUCTION_STEPS,
     };
+    let diagnostic = graph.diagnostic_relations();
     let mut displayed = Vec::new();
     for (index, r) in graph.relations.iter().enumerate() {
         if cancelled() {
@@ -362,7 +363,8 @@ pub(super) fn analyse<F: Fn() -> bool>(
         if !display(index) {
             continue;
         }
-        if !present(graph, r.source, r.target)
+        if diagnostic[index]
+            || !present(graph, r.source, r.target)
             || r.cyclic
             || components.cyclic(r.source)
             || components.cyclic(r.target)

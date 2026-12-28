@@ -585,4 +585,227 @@ fn oversized_dependency_chain_falls_back_to_direct_without_a_false_leaf() {
     assert_eq!(focus.relations.len(), 1);
     assert!((0.0..1.0).contains(&focus.trace.level(1).unwrap()));
     assert_eq!(focus.trace.level(769), Some(1.));
+    let chain = board.dependency_chain(0, || false).unwrap();
+    assert!(chain.direct_only);
+    assert_eq!(chain.nodes, [0, 1]);
+    assert_eq!(chain.relations.len(), 1);
+    assert_eq!(chain.trace.level(1), focus.trace.level(1));
+    assert_eq!(chain.trace.level(769), Some(1.));
+}
+
+fn laid_out_board(graph: DependencyGraph) -> GraphBoard {
+    let layout = layout::layout(graph.nodes.len(), &graph.layout_edges(), || false);
+    GraphBoard {
+        signature: GraphSignature([0; 32]),
+        graph,
+        layout,
+        cache_hit: false,
+    }
+}
+
+#[test]
+fn overview_keeps_real_jars_and_required_problems_without_optional_placeholders() {
+    let mut unavailable = jar("Unavailable", &[]);
+    unavailable.file_state = PluginFileState::DisabledSuffix;
+    unavailable.relative_path = "plugins/Unavailable.jar.disabled".into();
+    let mut p = jar("Provider", &[]);
+    p.manifests[0].provides.push("Duplicate".into());
+    let mut q = jar("Other", &[]);
+    q.manifests[0].provides.push("Duplicate".into());
+    let input = vec![
+        jar(
+            "A",
+            &[
+                ("B", true),
+                ("C", true),
+                ("Optional", false),
+                ("OptionalAbsent", false),
+                ("RequiredAbsent", true),
+                ("Unavailable", true),
+                ("Duplicate", true),
+            ],
+        ),
+        jar("B", &[("C", true)]),
+        jar("C", &[]),
+        jar("Optional", &[]),
+        jar("Isolated", &[]),
+        unavailable,
+        p,
+        q,
+    ];
+    let board = laid_out_board(build(input.clone()));
+    let g = board.graph.clone();
+    let id = |name| g.nodes.iter().position(|node| node.name == name).unwrap();
+    let required = board.overview(OverviewMode::Required, || false).unwrap();
+    let installed = board.overview(OverviewMode::Installed, || false).unwrap();
+    let full = board.overview(OverviewMode::All, || false).unwrap();
+    assert_eq!(full.nodes.len(), g.nodes.len());
+    assert_eq!(full.relations, g.displayed);
+    assert_eq!(&full.layout, board.layout.as_ref().unwrap());
+    assert!(
+        g.nodes
+            .iter()
+            .enumerate()
+            .all(|(i, node)| node.jar.is_none() || required.nodes.contains(&i))
+    );
+    for name in ["Isolated", "RequiredAbsent", "Unavailable", "Duplicate"] {
+        assert!(required.nodes.contains(&id(name)), "{name}");
+    }
+    assert!(!required.nodes.contains(&id("OptionalAbsent")));
+    assert!(!installed.nodes.contains(&id("OptionalAbsent")));
+    let includes = |p: &GraphProjection, a, b| p.relations.contains(&relation(&g, a, b));
+    assert!(includes(&required, "A", "B") && includes(&required, "B", "C"));
+    assert!(!includes(&required, "A", "C")); // Свидетель обязательной связи остался.
+    assert!(!includes(&required, "A", "Optional"));
+    assert!(includes(&installed, "A", "Optional"));
+    assert!(!includes(&installed, "A", "OptionalAbsent"));
+    assert!(includes(&full, "A", "OptionalAbsent"));
+    for projected in [&required, &installed, &full] {
+        assert_eq!(projected.layout.cards.len(), projected.nodes.len());
+        assert_eq!(projected.layout.routes.len(), projected.relations.len());
+        let mapped: Vec<_> = projected
+            .relations
+            .iter()
+            .map(|&i| {
+                let r = &g.relations[i];
+                LayoutEdge {
+                    source: projected.nodes.binary_search(&r.source).unwrap(),
+                    target: projected.nodes.binary_search(&r.target).unwrap(),
+                }
+            })
+            .collect();
+        assert!(projected.layout.validate(projected.nodes.len(), &mapped));
+        assert!(projected.nodes.windows(2).all(|w| w[0] < w[1]));
+        assert!(projected.relations.windows(2).all(|w| w[0] < w[1]));
+    }
+    assert_eq!(g, board.graph);
+    assert!(matches!(
+        board.overview(OverviewMode::Required, || true),
+        Err(LayoutError::Cancelled)
+    ));
+
+    let unknown = laid_out_board(
+        build_graph(&artifacts(ServerCoreKind::Spigot, input, false), || false).unwrap(),
+    );
+    let p = unknown.overview(OverviewMode::Required, || false).unwrap();
+    let unknown_id = unknown
+        .graph
+        .nodes
+        .iter()
+        .position(|node| node.name == "RequiredAbsent")
+        .unwrap();
+    assert_eq!(unknown.graph.nodes[unknown_id].status, NodeStatus::Unknown);
+    assert!(p.nodes.contains(&unknown_id));
+}
+
+#[test]
+fn diagnosed_bootstrap_relation_is_not_lost_by_reduction_and_overview() {
+    let boot = PluginLoadPhase::Bootstrap;
+    let before = PluginLoadOrder::Before;
+    let mut c = paper("C", vec![]);
+    c.manifests[0].bootstrapper = None;
+    let board = laid_out_board(
+        build_graph(
+            &artifacts(
+                ServerCoreKind::Paper,
+                vec![
+                    paper("A", vec![pd("B", boot, before), pd("C", boot, before)]),
+                    paper("B", vec![pd("C", boot, before)]),
+                    c,
+                ],
+                true,
+            ),
+            || false,
+        )
+        .unwrap(),
+    );
+    let g = &board.graph;
+    let direct = relation(g, "A", "C");
+    let issue = g.issues().into_iter().find(|i| {
+        i.kind == GraphIssueKind::MissingBootstrapProvider && i.relations.contains(&direct)
+    });
+    assert!(issue.is_some());
+    // Транзитивный свидетель A→B→C не делает ошибку A→C безопасной.
+    assert!(g.displayed.contains(&direct));
+    for mode in [
+        OverviewMode::Required,
+        OverviewMode::Installed,
+        OverviewMode::All,
+    ] {
+        let p = board.overview(mode, || false).unwrap();
+        assert!(p.relations.contains(&direct));
+    }
+}
+
+#[test]
+fn optional_order_cycle_and_reciprocal_risk_remain_visible_in_required_overview() {
+    let optional = |name| PluginDependency {
+        required: Some(false),
+        ..pd(name, PluginLoadPhase::Server, PluginLoadOrder::Before)
+    };
+    let required = |name| pd(name, PluginLoadPhase::Server, PluginLoadOrder::Before);
+    let board = laid_out_board(
+        build_graph(
+            &artifacts(
+                ServerCoreKind::Paper,
+                vec![
+                    paper("A", vec![optional("B")]),
+                    paper("B", vec![optional("A")]),
+                    paper("C", vec![required("D")]),
+                    paper("D", vec![required("C")]),
+                ],
+                true,
+            ),
+            || false,
+        )
+        .unwrap(),
+    );
+    let g = &board.graph;
+    let p = board.overview(OverviewMode::Required, || false).unwrap();
+    assert!(p.relations.contains(&relation(g, "A", "B")));
+    assert!(p.relations.contains(&relation(g, "B", "A")));
+    let c = relation(g, "C", "D");
+    let d = relation(g, "D", "C");
+    assert_eq!(p.relations.iter().filter(|&&i| i == c || i == d).count(), 1);
+    assert!(
+        g.issues()
+            .iter()
+            .any(|i| i.kind == GraphIssueKind::PaperOptionalOrderCycle)
+    );
+}
+
+#[test]
+fn chain_contains_all_outgoing_dependencies_but_no_unrelated_incoming_edges() {
+    let board = laid_out_board(build(vec![
+        jar("A", &[("B", true), ("C", true), ("ShortAbsent", false)]),
+        jar("B", &[("C", true)]),
+        jar("C", &[("LongAbsent", false)]),
+        jar("Incoming", &[("A", true), ("Other", true)]),
+        jar("Other", &[]),
+        jar("Isolated", &[]),
+        jar("CycleA", &[("CycleB", true)]),
+        jar("CycleB", &[("CycleA", true)]),
+    ]));
+    let g = &board.graph;
+    let id = |name| g.nodes.iter().position(|n| n.name == name).unwrap();
+    let chain = board.dependency_chain(id("A"), || false).unwrap();
+    assert!(!chain.direct_only);
+    assert_eq!(chain.nodes.len(), 5);
+    assert_eq!(chain.relations.len(), 4);
+    assert!(!chain.nodes.contains(&id("Incoming")) && !chain.nodes.contains(&id("Other")));
+    assert_eq!(chain.trace.level(id("A")), Some(0.));
+    assert_eq!(chain.trace.level(id("C")), Some(2. / 3.));
+    assert_eq!(chain.trace.level(id("ShortAbsent")), Some(1.));
+    assert_eq!(chain.trace.level(id("LongAbsent")), Some(1.));
+    let cycle = board.dependency_chain(id("CycleB"), || false).unwrap();
+    assert_eq!(cycle.nodes.len(), 2);
+    assert_eq!(cycle.relations.len(), 1);
+    assert_eq!(cycle.trace.level(id("CycleA")), Some(0.));
+    let isolated = board.dependency_chain(id("Isolated"), || false).unwrap();
+    assert_eq!(isolated.nodes, vec![id("Isolated")]);
+    assert!(isolated.relations.is_empty());
+    assert!(matches!(
+        board.dependency_chain(id("A"), || true),
+        Err(LayoutError::Cancelled)
+    ));
 }

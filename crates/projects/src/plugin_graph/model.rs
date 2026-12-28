@@ -257,6 +257,21 @@ impl DependencyGraph {
         issues
     }
 
+    /// Связи с диагностикой нельзя прятать как транзитивно избыточные.
+    /// Для взаимного конфликта оба индекса соответствуют одной стрелке.
+    pub(super) fn diagnostic_relations(&self) -> Vec<bool> {
+        let mut marked = vec![false; self.relations.len()];
+        for issue in self.issues() {
+            for index in issue.relations {
+                marked[index] = true;
+                if let Some(other) = self.relations[index].reciprocal {
+                    marked[other] = true;
+                }
+            }
+        }
+        marked
+    }
+
     pub(super) fn valid(&self) -> bool {
         let n = self.nodes.len();
         if n > MAX_NODES
@@ -663,7 +678,7 @@ pub fn graph_signature(artifacts: &BuildArtifacts) -> GraphSignature {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    chunk(b"msstudio-plugin-graph-6");
+    chunk(b"msstudio-plugin-graph-7");
     chunk(&[u8::from(artifacts.plugins_complete())]);
     chunk(&serde_json::to_vec(artifacts.core()).expect("validated core metadata"));
     let mut jars: Vec<_> = artifacts.plugins().iter().collect();

@@ -1,7 +1,8 @@
-//! Ограниченная карта выбранного плагина для графов, не поместившихся целиком.
+//! Карта полной исходящей цепочки выбранного плагина.
 use super::{
     DependencyTrace, GraphBoard, GraphError,
-    layout::{self, BoardLayout, LayoutEdge, LayoutError},
+    layout::{BoardLayout, LayoutError},
+    projection::project_layout,
 };
 
 pub struct FocusedBoard {
@@ -19,11 +20,30 @@ impl GraphBoard {
         center: usize,
         cancelled: F,
     ) -> Result<FocusedBoard, LayoutError> {
+        self.focus_impl(center, true, &cancelled)
+    }
+
+    /// Отдельный вид цепочки: только реальные исходящие зависимости.
+    /// Уровни рассчитаны по всем декларациям, независимо от фильтра обзора.
+    pub fn dependency_chain<F: Fn() -> bool>(
+        &self,
+        center: usize,
+        cancelled: F,
+    ) -> Result<FocusedBoard, LayoutError> {
+        self.focus_impl(center, false, &cancelled)
+    }
+
+    fn focus_impl(
+        &self,
+        center: usize,
+        include_incoming: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<FocusedBoard, LayoutError> {
         if cancelled() {
             return Err(LayoutError::Cancelled);
         }
         let trace =
-            DependencyTrace::with_cancel(&self.graph, center, &cancelled).map_err(|error| {
+            DependencyTrace::with_cancel(&self.graph, center, cancelled).map_err(|error| {
                 match error {
                     GraphError::Cancelled => LayoutError::Cancelled,
                     GraphError::TooLarge => LayoutError::TooLarge,
@@ -32,7 +52,9 @@ impl GraphBoard {
             })?;
         let incident = |index: usize| {
             let relation = &self.graph.relations[index];
-            relation.source == center || relation.target == center
+            relation.source == center
+                || (relation.target == center
+                    && (include_incoming || relation.reciprocal.is_some()))
         };
         let mut relations: Vec<_> = self
             .graph
@@ -45,13 +67,13 @@ impl GraphBoard {
             })
             .collect();
         let mut direct_only = false;
-        let (nodes, layout) = match self.focus_layout(center, &relations, &cancelled) {
+        let (nodes, layout) = match self.focus_layout(center, &relations, cancelled) {
             Err(LayoutError::TooLarge) if relations.iter().any(|&index| !incident(index)) => {
                 // На огромном графе оставляем прежнюю гарантию: соседей можно
                 // посмотреть отдельно, а неполноту вида явно обозначаем в UI.
                 direct_only = true;
                 relations.retain(|&index| incident(index));
-                self.focus_layout(center, &relations, &cancelled)?
+                self.focus_layout(center, &relations, cancelled)?
             }
             result => result?,
         };
@@ -80,17 +102,7 @@ impl GraphBoard {
         }
         nodes.sort_unstable();
         nodes.dedup();
-        let edges: Vec<_> = relations
-            .iter()
-            .map(|&index| {
-                let relation = &self.graph.relations[index];
-                LayoutEdge {
-                    source: nodes.binary_search(&relation.source).expect("known node"),
-                    target: nodes.binary_search(&relation.target).expect("known node"),
-                }
-            })
-            .collect();
-        let layout = layout::layout(nodes.len(), &edges, cancelled)?;
+        let layout = project_layout(&self.graph, &nodes, relations, cancelled)?;
         Ok((nodes, layout))
     }
 }
