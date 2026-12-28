@@ -114,6 +114,35 @@ pub fn analyze(source: &str) -> JsonAnalysis {
     }) {
         result.index_braces(source, JsonHighlightKind::Punctuation);
     }
+    if result.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.kind,
+            JsonDiagnosticKind::ResourceLimit | JsonDiagnosticKind::Unavailable
+        )
+    }) {
+        result
+            .structure
+            .set_folds(crate::folding::FoldIndex::default());
+    } else {
+        let invalid_lexical: Vec<_> = result
+            .highlights
+            .iter()
+            .filter(|span| {
+                matches!(
+                    span.kind,
+                    JsonHighlightKind::InvalidEscape | JsonHighlightKind::Comment
+                )
+            })
+            .map(|span| span.range.clone())
+            .collect();
+        result.exclude_folds_at_ranges(source, invalid_lexical);
+        result.exclude_diagnosed_folds(source, |kind| {
+            matches!(
+                kind,
+                JsonDiagnosticKind::Syntax | JsonDiagnosticKind::InvalidEscape
+            )
+        });
+    }
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);

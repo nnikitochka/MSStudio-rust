@@ -23,6 +23,9 @@ type Result<T = ()> = std::result::Result<T, Failure>;
 pub(super) struct Parsed {
     pub(super) ranges: Vec<(Range<usize>, bool)>,
     pub(super) folds: FoldBuilder,
+    pub(super) literals: Vec<Range<usize>>,
+    pub(super) error: Option<HoconDiagnostic>,
+    pub(super) recovered: Vec<Range<usize>>,
 }
 
 pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Result<Parsed> {
@@ -33,29 +36,52 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
         deadline,
         arrays: 0,
         ranges: Vec::new(),
+        literals: Vec::new(),
+        recovered: Vec::new(),
         folds: FoldBuilder::default(),
     };
-    parser.newlines();
-    let start = parser.range().start;
-    match parser.kind() {
-        Some(Kind::OpenObject) => {
-            parser.advance()?;
-            parser.object(true, 1)?;
+    let completed = (|| {
+        parser.newlines();
+        let start = parser.range().start;
+        match parser.kind() {
+            Some(Kind::OpenObject) => {
+                parser.advance()?;
+                parser.object(true, 1)?;
+            }
+            Some(Kind::OpenArray) => {
+                parser.advance()?;
+                parser.array(1)?;
+            }
+            _ => parser.object(false, 0)?,
         }
-        Some(Kind::OpenArray) => {
-            parser.advance()?;
-            parser.array(1)?;
+        if parser.recovered.is_empty() {
+            parser.record(start);
         }
-        _ => parser.object(false, 0)?,
-    }
-    parser.record(start);
-    parser.newlines();
-    if parser.kind().is_some() {
-        return Err(parser.error(R::TrailingContent));
-    }
+        parser.newlines();
+        if parser.kind().is_some() {
+            return Err(parser.error(R::TrailingContent));
+        }
+        Ok(())
+    })();
+    let fatal = match completed {
+        Ok(()) => None,
+        Err(Failure::Syntax(error)) => Some(error),
+        Err(Failure::Limit) => return Err(Failure::Limit),
+    };
+    // При остановке не придумываем структуру остатка. Закрытые коллекции
+    // и ранее отделённые значения уже были подтверждены этим же разбором.
+    let recovered = parser
+        .recovered
+        .iter()
+        .map(|error| error.range.clone())
+        .collect();
+    let error = parser.recovered.into_iter().next().or(fatal);
     Ok(Parsed {
         ranges: parser.ranges,
         folds: parser.folds,
+        literals: parser.literals,
+        error,
+        recovered,
     })
 }
 
@@ -67,6 +93,13 @@ enum ValueKind {
     Unknown,
 }
 
+#[derive(Default)]
+struct ValueEvidence {
+    literal: Option<Range<usize>>,
+    sticky: Option<Range<usize>>,
+    recovered: bool,
+}
+
 struct Parser<'a> {
     source: &'a str,
     tokens: &'a mut [Token],
@@ -74,6 +107,8 @@ struct Parser<'a> {
     deadline: Instant,
     arrays: usize,
     ranges: Vec<(Range<usize>, bool)>,
+    literals: Vec<Range<usize>>,
+    recovered: Vec<HoconDiagnostic>,
     folds: FoldBuilder,
 }
 
@@ -87,19 +122,16 @@ impl Parser<'_> {
         Structure::record(&mut self.ranges, start..end, false);
     }
 
-    fn sticky(&mut self, start: usize) {
-        if let Some(end) = self
-            .position
+    fn sticky_range(&self, start: usize) -> Option<Range<usize>> {
+        self.position
             .checked_sub(1)
             .and_then(|i| self.tokens.get(i))
-            .map(|token| token.end)
-            && self
-                .source
-                .get(start..end)
-                .is_some_and(|text| text.contains('\n'))
-        {
-            self.folds.push_sticky(start..end);
-        }
+            .map(|token| start..token.end)
+            .filter(|range| {
+                self.source
+                    .get(range.clone())
+                    .is_some_and(|text| text.contains('\n'))
+            })
     }
 
     fn fold_container(&mut self, start: usize, kind: FoldKind, label: &'static str) {
@@ -134,6 +166,7 @@ impl Parser<'_> {
                 return Err(self.error(R::UnclosedObject));
             }
             let start = self.range().start;
+            let mut evidence = ValueEvidence::default();
             if self.include_keyword() {
                 self.include()?;
             } else {
@@ -146,7 +179,7 @@ impl Parser<'_> {
                         self.advance()?;
                         self.object(true, depth + 1)?;
                         self.record(object);
-                        self.sticky(start);
+                        evidence.sticky = self.sticky_range(start);
                     }
                     Some(Kind::Colon | Kind::Equals | Kind::Append) => {
                         if self.kind() == Some(Kind::Append) && self.arrays > 0 {
@@ -156,7 +189,7 @@ impl Parser<'_> {
                         }
                         self.advance()?;
                         self.newlines();
-                        self.value(depth, start)?;
+                        evidence = self.object_value(depth, start, end)?;
                     }
                     _ => {
                         return Err(self.error(if self.kind().is_none() && braced {
@@ -167,9 +200,56 @@ impl Parser<'_> {
                     }
                 }
             }
-            self.record(start);
+            if !evidence.recovered {
+                self.record(start);
+            }
             self.separate(end)?;
+            self.publish_value(evidence);
         }
+    }
+
+    /// Локальное восстановление возможно только в известной позиции начала
+    /// значения. Не ищем следующую «похожую» строку в неизвестном тексте.
+    fn object_value(
+        &mut self,
+        depth: usize,
+        start: usize,
+        end: Option<Kind>,
+    ) -> Result<ValueEvidence> {
+        let position = self.position;
+        let error = match self.value(depth, start) {
+            Ok(value) => return Ok(value),
+            Err(Failure::Syntax(error))
+                if self.position == position
+                    && error.reason == Some(DiagnosticReason::Hocon(R::ExpectedValue)) =>
+            {
+                error
+            }
+            Err(failure) => return Err(failure),
+        };
+        let kind = self.kind();
+        let boundary =
+            |kind| kind == end || kind == Some(Kind::Comma) || kind == Some(Kind::Newline);
+        if !boundary(kind) {
+            // У отдельного ошибочного токена должен быть настоящий следующий
+            // разделитель. Не поглощаем закрытие активного родителя.
+            let stray = kind == Some(Kind::Invalid)
+                || kind == Some(Kind::CloseArray) && self.arrays == 0
+                || kind == Some(Kind::CloseObject) && depth == 0 && end.is_none();
+            let next = self.tokens.get(position + 1).map(|token| token.kind);
+            if !stray || !boundary(next) {
+                return Err(Failure::Syntax(error));
+            }
+            self.advance()?;
+        }
+        if self.recovered.len() >= crate::syntax::MAX_HIGHLIGHTS {
+            return Err(Failure::Limit);
+        }
+        self.recovered.push(error);
+        Ok(ValueEvidence {
+            recovered: true,
+            ..ValueEvidence::default()
+        })
     }
 
     fn array(&mut self, depth: usize) -> Result {
@@ -181,8 +261,9 @@ impl Parser<'_> {
             if self.kind().is_none() {
                 return Err(self.error(R::UnclosedArray));
             }
-            self.value(depth, self.range().start)?;
+            let evidence = self.value(depth, self.range().start)?;
             self.separate(Some(Kind::CloseArray))?;
+            self.publish_value(evidence);
         }
         self.advance()?;
         self.arrays -= 1;
@@ -211,14 +292,27 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn value(&mut self, depth: usize, anchor: usize) -> Result {
+    fn publish_value(&mut self, evidence: ValueEvidence) {
+        if let Some(sticky) = evidence.sticky {
+            self.folds.push_sticky(sticky);
+        }
+        if let Some(literal) = evidence.literal
+            && self.literals.len() < crate::syntax::MAX_HIGHLIGHTS
+        {
+            self.literals.push(literal);
+        }
+    }
+
+    fn value(&mut self, depth: usize, anchor: usize) -> Result<ValueEvidence> {
         let start = self.range().start;
         let mut previous = None;
         let mut compound = false;
         let mut only_compounds = true;
+        let mut literal = None;
         loop {
             let at = self.range();
             let quoted = self.kind() == Some(Kind::Quoted);
+            let token = self.current();
             let kind = match self.kind() {
                 Some(Kind::OpenObject) => {
                     self.advance()?;
@@ -249,6 +343,21 @@ impl Parser<'_> {
             {
                 return Err(syntax(at, R::IncompatibleConcatenation));
             }
+            // Конкатенация не является одним самостоятельным литералом.
+            // Подтверждение публикуется только после разделителя поля/элемента.
+            literal = if previous.is_none()
+                && kind == ValueKind::Simple
+                && token.is_some_and(|token| token.valid && token.style == Some(H::String))
+                && at.len() <= crate::color_preview::MAX_VALUE_BYTES
+                && self
+                    .source
+                    .get(at.clone())
+                    .is_some_and(|text| !text.contains(['\n', '\r']))
+            {
+                Some(at.clone())
+            } else {
+                None
+            };
             if quoted {
                 Structure::record(&mut self.ranges, at, true);
             } else {
@@ -262,10 +371,13 @@ impl Parser<'_> {
             Err(self.error(R::ExpectedValue))
         } else {
             self.record(start);
-            if compound && only_compounds {
-                self.sticky(anchor);
-            }
-            Ok(())
+            Ok(ValueEvidence {
+                literal,
+                sticky: (compound && only_compounds)
+                    .then(|| self.sticky_range(anchor))
+                    .flatten(),
+                recovered: false,
+            })
         }
     }
 
