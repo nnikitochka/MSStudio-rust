@@ -266,11 +266,12 @@ impl Grammar {
         &self,
         source: &str,
         deadline: Instant,
+        invalid_literals: &[Range<usize>],
         map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
     ) -> Result<(Vec<Highlight<K>>, Structure), HighlightError> {
         self.captures_with_tree(source, deadline, map, |root, _| {
             Ok(self.folding.map_or_else(Structure::default, |language| {
-                Structure::from_tree(root, source, deadline, language)
+                Structure::from_tree(root, source, deadline, language, invalid_literals)
             }))
         })
     }

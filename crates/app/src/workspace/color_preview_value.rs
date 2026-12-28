@@ -598,6 +598,27 @@ other = "&aHello"
     }
 
     #[test]
+    fn invalid_key_escapes_do_not_certify_their_field_values() {
+        let json = doc(
+            "x.json",
+            r#"{"before":"&aBefore","bad\uZZZZ":"&bNo","also\uQQQQ":"&dNo","after":"&cAfter"}"#,
+        );
+        value(&json, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&json, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&json, "&bNo");
+        rejected(&json, "&dNo");
+
+        let hocon = doc(
+            "x.conf",
+            "before = \"&aBefore\"\n\"bad\\q\" = \"&bNo\"\n\"also\\q\" = \"&dNo\"\nafter = \"&cAfter\"\n",
+        );
+        value(&hocon, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&hocon, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&hocon, "&bNo");
+        rejected(&hocon, "&dNo");
+    }
+
+    #[test]
     fn lost_context_is_not_proof_of_value_role() {
         let long_key = doc(
             "x.toml",

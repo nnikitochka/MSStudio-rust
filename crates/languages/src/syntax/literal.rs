@@ -6,7 +6,12 @@ use tree_sitter::Node;
 use super::FoldLanguage;
 use crate::color_preview::MAX_VALUE_BYTES;
 
-pub(super) fn range(language: FoldLanguage, node: Node<'_>, source: &str) -> Option<Range<usize>> {
+pub(super) fn range(
+    language: FoldLanguage,
+    node: Node<'_>,
+    source: &str,
+    invalid: &[Range<usize>],
+) -> Option<Range<usize>> {
     if matches!(language, FoldLanguage::Yaml) {
         return crate::yaml::literal_value::range(node, source);
     }
@@ -26,6 +31,25 @@ pub(super) fn range(language: FoldLanguage, node: Node<'_>, source: &str) -> Opt
     // Незавершённый массив или пара не подтверждают роль отдельного элемента.
     if parent.has_error() || parent.is_missing() {
         return None;
+    }
+    // Кавычечный ключ может быть принят восстановительной грамматикой,
+    // но содержать лексически неправильный escape. Не подтверждаем поле с
+    // таким ключом, сохраняя независимые поля того же контейнера.
+    let key = match (language, parent.kind()) {
+        (FoldLanguage::Json, "pair") => parent.child_by_field_name("key"),
+        (FoldLanguage::Toml, "pair") => parent.named_child(0),
+        (FoldLanguage::Toml, "inline_table") => node
+            .prev_sibling()
+            .filter(|sibling| sibling.kind() == "=")
+            .and_then(|equal| equal.prev_sibling()),
+        _ => None,
+    };
+    if let Some(key) = key {
+        let key = key.byte_range();
+        let first = invalid.partition_point(|bad| bad.end <= key.start);
+        if invalid.get(first).is_some_and(|bad| bad.start < key.end) {
+            return None;
+        }
     }
     let is_value = match language {
         FoldLanguage::Json => match parent.kind() {

@@ -49,6 +49,7 @@ impl Structure {
         source: &str,
         deadline: Instant,
         language: FoldLanguage,
+        invalid_literals: &[Range<usize>],
     ) -> Self {
         let complete = !root.has_error();
         let mut folds = Collector::new(language, root);
@@ -79,7 +80,8 @@ impl Structure {
             let reliable = valid && recovery_depth.is_none();
             if reliable {
                 folds.visit(source, node);
-                if let Some(range) = super::literal::range(language, node, source) {
+                if let Some(range) = super::literal::range(language, node, source, invalid_literals)
+                {
                     literals.push(range);
                 }
             }

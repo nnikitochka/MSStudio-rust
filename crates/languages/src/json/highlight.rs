@@ -25,7 +25,13 @@ pub(super) fn highlight(
         })
         .as_ref()
         .ok_or(HighlightError::Unavailable)?;
-    let (mut raw, mut structure) = grammar.captures(source, deadline, |_, node, _| {
+    let mut invalid: Vec<_> = lexical
+        .iter()
+        .filter(|span| span.kind == JsonHighlightKind::InvalidEscape)
+        .map(|span| span.range.clone())
+        .collect();
+    invalid.sort_unstable_by_key(|range| range.start);
+    let (mut raw, mut structure) = grammar.captures(source, deadline, &invalid, |_, node, _| {
         Some(JsonHighlight {
             range: node.byte_range(),
             kind: JsonHighlightKind::Key,

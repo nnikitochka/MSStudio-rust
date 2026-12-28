@@ -170,7 +170,11 @@ impl Parser<'_> {
             if self.include_keyword() {
                 self.include()?;
             } else {
+                let key_start = self.position;
                 self.path(H::Key)?;
+                let valid_key = self.tokens[key_start..self.position]
+                    .iter()
+                    .all(|token| token.valid);
                 self.newlines();
                 match self.kind() {
                     Some(Kind::OpenObject) => {
@@ -198,6 +202,10 @@ impl Parser<'_> {
                             R::ExpectedAssignment
                         }));
                     }
+                }
+                if !valid_key {
+                    evidence.literal = None;
+                    evidence.sticky = None;
                 }
             }
             if !evidence.recovered {

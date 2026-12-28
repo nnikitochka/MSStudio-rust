@@ -311,6 +311,26 @@ fn strict_lexical_errors_are_not_hidden_after_first_diagnostic() {
 }
 
 #[test]
+fn json_real_comment_folding_remains_visual_despite_strict_diagnostic() {
+    let source = "{\n  /* first\n     second */\n  \"safe\": {\n    \"value\": true\n  }\n}";
+    let analysis = crate::json::analyze(source);
+    assert!(!analysis.diagnostics.is_empty());
+    assert!(has(
+        source,
+        analysis.folds(),
+        FoldKind::Comment,
+        "/* first\n     second */"
+    ));
+    assert!(
+        analysis
+            .folds()
+            .regions()
+            .iter()
+            .any(|region| region.kind == FoldKind::Object)
+    );
+}
+
+#[test]
 fn properties_custom_markers_only_comments_not_dotted_keys_or_continued_value() {
     let source = "a.b.one=1\na.b.two=2\n#region Real\nquoted=\"{fake}\"\n#endregion\nx=continued\\\n  #region not a comment\ny=z\n#endregion\n";
     let a = crate::properties::analyze(source);

@@ -51,24 +51,25 @@ pub(super) fn highlight(
         .as_ref()
         .ok_or(YamlDiagnosticKind::Unavailable)?;
 
-    let (raw, structure) = grammar.captures(source, deadline, |capture_name, node, source| {
-        let mut kind = highlight_kind(capture_name, node, source)?;
-        let mut range = node.byte_range();
-        // IDEA lexes the terminal colon of a %TAG prefix as a separator:
-        // '%' and ':' stay neutral, the intervening text is SCALAR_KEY.
-        // Preserve this observed coloring without affecting validation.
-        if node.kind() == "tag_directive"
-            && let Some(prefix) = source
-                .get(range.clone())
-                .and_then(|text| text.strip_prefix('%'))
-            && let Some(key) = prefix.trim_end_matches([' ', '\t']).strip_suffix(':')
-        {
-            range.start += 1;
-            range.end = range.start + key.trim_end_matches([' ', '\t']).len();
-            kind = YamlHighlightKind::Key;
-        }
-        Some(YamlHighlight { range, kind })
-    })?;
+    let (raw, structure) =
+        grammar.captures(source, deadline, &[], |capture_name, node, source| {
+            let mut kind = highlight_kind(capture_name, node, source)?;
+            let mut range = node.byte_range();
+            // IDEA lexes the terminal colon of a %TAG prefix as a separator:
+            // '%' and ':' stay neutral, the intervening text is SCALAR_KEY.
+            // Preserve this observed coloring without affecting validation.
+            if node.kind() == "tag_directive"
+                && let Some(prefix) = source
+                    .get(range.clone())
+                    .and_then(|text| text.strip_prefix('%'))
+                && let Some(key) = prefix.trim_end_matches([' ', '\t']).strip_suffix(':')
+            {
+                range.start += 1;
+                range.end = range.start + key.trim_end_matches([' ', '\t']).len();
+                kind = YamlHighlightKind::Key;
+            }
+            Some(YamlHighlight { range, kind })
+        })?;
     Ok((disjoint_ranges(&raw, priority)?, structure))
 }
 
