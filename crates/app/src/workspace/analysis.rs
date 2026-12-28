@@ -155,10 +155,10 @@ impl SyntaxDiagnosticKind {
 pub struct SyntaxDiagnostic<'a> {
     pub range: &'a Range<usize>,
     pub kind: SyntaxDiagnosticKind,
-    pub reason: Option<crate::domain::DiagnosticReason>,
+    pub reason: Option<&'a crate::domain::DiagnosticReason>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SyntaxErrorPosition {
     pub kind: SyntaxDiagnosticKind,
     pub reason: Option<crate::domain::DiagnosticReason>,
@@ -641,7 +641,7 @@ impl SyntaxAnalysis {
         yaml.iter()
             .map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     YamlDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     YamlDiagnosticKind::DuplicateKey => SyntaxDiagnosticKind::DuplicateKey,
@@ -654,7 +654,7 @@ impl SyntaxAnalysis {
             })
             .chain(toml.iter().map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     TomlDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     TomlDiagnosticKind::DuplicateKey => SyntaxDiagnosticKind::DuplicateKey,
@@ -664,7 +664,7 @@ impl SyntaxAnalysis {
             }))
             .chain(properties.iter().map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     PropertiesDiagnosticKind::InvalidUnicodeEscape => {
                         SyntaxDiagnosticKind::InvalidUnicodeEscape
@@ -674,7 +674,7 @@ impl SyntaxAnalysis {
             }))
             .chain(json.iter().map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     JsonDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     JsonDiagnosticKind::InvalidEscape => SyntaxDiagnosticKind::InvalidEscape,
@@ -684,7 +684,7 @@ impl SyntaxAnalysis {
             }))
             .chain(hocon.iter().map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     HoconDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     HoconDiagnosticKind::InvalidEscape => SyntaxDiagnosticKind::InvalidEscape,
@@ -694,7 +694,7 @@ impl SyntaxAnalysis {
             }))
             .chain(script.iter().map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     ScriptDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     ScriptDiagnosticKind::Uncertain => SyntaxDiagnosticKind::Uncertain,
@@ -704,7 +704,7 @@ impl SyntaxAnalysis {
             }))
             .chain(snbt.iter().map(|diagnostic| SyntaxDiagnostic {
                 range: &diagnostic.range,
-                reason: diagnostic.reason,
+                reason: diagnostic.reason.as_ref(),
                 kind: match diagnostic.kind {
                     SnbtDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     SnbtDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,

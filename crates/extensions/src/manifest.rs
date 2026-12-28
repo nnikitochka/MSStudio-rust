@@ -122,6 +122,8 @@ impl ScalarSuggestion {
 pub struct Rule {
     pub(crate) path: Vec<String>,
     pub(crate) constraint: Constraint,
+    #[serde(default, skip_serializing_if = "crate::required::is_false")]
+    pub(crate) required: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -181,6 +183,9 @@ impl Manifest {
                     .any(|old| old.path == rule.path)
             {
                 return Err("invalid_rule_path");
+            }
+            if !crate::required::valid_rule(rule, &manifest.rules) {
+                return Err("invalid_required_rule");
             }
             match &rule.constraint {
                 Constraint::Integer { min, max } if min > max => return Err("invalid_bound"),

@@ -445,11 +445,11 @@ impl Studio {
             return;
         }
         ui.label(self.localization.text(explanation));
-        if let Some(first) = status.first_error {
+        if let Some(first) = status.first_error.as_ref() {
             ui.label(self.syntax_error_location(
                 status.format,
                 first.kind,
-                first.reason,
+                first.reason.as_ref(),
                 first.line,
                 first.column,
             ));

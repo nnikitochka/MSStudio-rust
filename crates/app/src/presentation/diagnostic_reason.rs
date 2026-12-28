@@ -6,9 +6,9 @@ use crate::domain::{
 };
 use crate::localization::Key;
 
-pub(super) fn reason_key(reason: DiagnosticReason) -> Key {
+pub(super) fn reason_key(reason: &DiagnosticReason) -> Key {
     match reason {
-        DiagnosticReason::Snbt(error) => crate::workspace::nbt_snbt_notice(error),
+        DiagnosticReason::Snbt(error) => crate::workspace::nbt_snbt_notice(*error),
         DiagnosticReason::Extension(reason) => match reason {
             msstudio_extensions::Reason::Integer => Key::ExtensionInteger,
             msstudio_extensions::Reason::Number => Key::ExtensionNumber,
@@ -18,6 +18,7 @@ pub(super) fn reason_key(reason: DiagnosticReason) -> Key {
             msstudio_extensions::Reason::Mapping => Key::ExtensionMapping,
             msstudio_extensions::Reason::Sequence => Key::ExtensionSequence,
             msstudio_extensions::Reason::OutOfRange => Key::ExtensionRange,
+            msstudio_extensions::Reason::MissingRequired { .. } => Key::ExtensionMissingRequired,
         },
         DiagnosticReason::Yaml(reason) => match reason {
             Yaml::NullCharacter => Key::YamlReasonNullCharacter,

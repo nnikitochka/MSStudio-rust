@@ -1257,6 +1257,7 @@ keys! {
     ExtensionMapping => "extensions.error.mapping",
     ExtensionSequence => "extensions.error.sequence",
     ExtensionRange => "extensions.error.range",
+    ExtensionMissingRequired => "extensions.error.required",
     ExtensionPartial => "extensions.partial",
     ExtensionLoadFailed => "extensions.load_failed",
     NotificationsExtensions => "notifications.extensions",

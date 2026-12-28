@@ -265,8 +265,9 @@ pub struct Highlight<K> {
 }
 
 /// Подтверждённая причина конкретного диагностического события. Не хранит
-/// строки входного текста или произвольные сообщения сторонних парсеров.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// произвольные сообщения сторонних парсеров. Required-поле содержит
+/// только ограниченный экранированный идентификатор конкретного пути.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiagnosticReason {
     Extension(msstudio_extensions::Reason),
     Yaml(crate::yaml::YamlDiagnosticReason),

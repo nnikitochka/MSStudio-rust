@@ -74,7 +74,7 @@ pub use plugin_board::{
 pub use plugins::{PluginRow, PluginsModel};
 #[cfg(any(test, feature = "test-support"))]
 pub use problems::fixture_with_problem;
-pub use problems::{ProblemsModel, diagnostic_error_key};
+pub use problems::{ProblemsModel, diagnostic_error_key, diagnostic_error_text};
 #[cfg(test)]
 pub use projects::JavaDownloadSignal;
 #[cfg(any(test, feature = "test-support"))]

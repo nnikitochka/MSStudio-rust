@@ -381,3 +381,170 @@ fn yaml_reasons_distinguish_real_saphyr_failures_and_manual_guard() {
         None
     );
 }
+
+#[cfg(test)]
+mod required_fields {
+    use super::*;
+    use crate::syntax::DiagnosticReason;
+    use msstudio_extensions::{Manifest, Reason};
+
+    fn manifest(rules: serde_json::Value) -> Manifest {
+        Manifest::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "api_version": 1,
+                "id": "example.required",
+                "file": ["plugins", "Example", "config.yml"],
+                "rules": rules,
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn sample() -> Manifest {
+        manifest(serde_json::json!([
+            {"path":["items"], "constraint":{"type":"mapping"}},
+            {"path":["items","*"], "constraint":{"type":"mapping"}},
+            {"path":["items","*","attributes"], "constraint":{"type":"mapping"}},
+            {"path":["items","*","attributes","damage"], "required":true, "constraint":{"type":"number","min":0,"max":100}},
+            {"path":["items","*","attributes","enabled"], "required":true, "constraint":{"type":"boolean"}},
+            {"path":["items","*","attributes","detail"], "constraint":{"type":"mapping"}},
+            {"path":["items","*","attributes","detail","label"], "required":true, "constraint":{"type":"string"}}
+        ]))
+    }
+
+    fn missing<'a>(diagnostic: &'a YamlDiagnostic) -> Option<&'a str> {
+        match &diagnostic.reason {
+            Some(DiagnosticReason::Extension(Reason::MissingRequired { path })) => {
+                Some(path.as_ref())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn required_only_under_actual_optional_sections_including_empty_mapping_and_null() {
+        let manifest = sample();
+        for source in [
+            "items:\n",
+            "items: {}\n",
+            "items: {STONE: {}}\n",
+            "items: {STONE: {attributes: {damage: 2, enabled: true}}}\n",
+        ] {
+            let analysis = analyze_with_extension(source, Some(&manifest));
+            assert!(
+                analysis.diagnostics.is_empty(),
+                "{source}: {:?}",
+                analysis.diagnostics
+            );
+        }
+        let source = concat!(
+            "# начало 🚀\n",
+            "items:\n",
+            "  STONE:\n",
+            "    attributes:\n",
+            "      enabled: true\n",
+            "  'iron.тест':\n",
+            "    attributes: {}\n",
+            "  GOLD:\n",
+            "    attributes:\n",
+            "  COPPER:\n",
+            "    attributes: not_a_mapping\n",
+            "  DIRT:\n",
+            "    attributes: {damage: null, enabled: false, detail: {}}\n",
+        );
+        let analysis = analyze_with_extension(source, Some(&manifest));
+        let missing: Vec<_> = analysis
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| {
+                missing(diagnostic).map(|path| (path, &source[diagnostic.range.clone()]))
+            })
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                ("items.STONE.attributes.damage", "attributes"),
+                ("items[\"iron.тест\"].attributes.damage", "attributes"),
+                ("items[\"iron.тест\"].attributes.enabled", "attributes"),
+                ("items.GOLD.attributes.damage", "attributes"),
+                ("items.GOLD.attributes.enabled", "attributes"),
+                ("items.DIRT.attributes.detail.label", "detail"),
+            ]
+        );
+        assert_eq!(analysis.diagnostics.len(), missing.len() + 2);
+        assert!(analysis.diagnostics.iter().any(|d| d.reason
+            == Some(DiagnosticReason::Extension(Reason::Mapping))
+            && &source[d.range.clone()] == "not_a_mapping"));
+        assert!(analysis.diagnostics.iter().any(|d| d.reason
+            == Some(DiagnosticReason::Extension(Reason::Number))
+            && &source[d.range.clone()] == "null"));
+        assert_ranges(source, &analysis);
+    }
+
+    #[test]
+    fn absent_required_parent_reports_only_it_and_empty_root_anchors_at_end() {
+        let manifest = manifest(serde_json::json!([
+            {"path":["root"], "required":true, "constraint":{"type":"mapping"}},
+            {"path":["root","child"], "required":true, "constraint":{"type":"boolean"}}
+        ]));
+        for source in ["", "# comment 🚀\n", "--- # empty\n"] {
+            let analysis = analyze_with_extension(source, Some(&manifest));
+            assert_eq!(
+                analysis.diagnostics.len(),
+                1,
+                "{source:?}: {:?}",
+                analysis.diagnostics
+            );
+            let finding = &analysis.diagnostics[0];
+            assert_eq!(missing(finding), Some("root"));
+            assert_eq!(finding.range, source.len()..source.len());
+        }
+        let source = "other: true\n";
+        let analysis = analyze_with_extension(source, Some(&manifest));
+        assert_eq!(analysis.diagnostics.len(), 1);
+        assert_eq!(missing(&analysis.diagnostics[0]), Some("root"));
+        assert_eq!(&source[analysis.diagnostics[0].range.clone()], "other");
+        for source in ["null\n", "[]\n", "regular_scalar\n"] {
+            let analysis = analyze_with_extension(source, Some(&manifest));
+            assert!(
+                !analysis.diagnostics.iter().any(|d| missing(d).is_some()),
+                "{source}: {:?}",
+                analysis.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_or_unsupported_yaml_never_invents_missing_fields() {
+        let manifest = sample();
+        for source in [
+            "items: {STONE: {attributes: [}\n",
+            "items: {STONE: {attributes: {enabled: true, enabled: false}}}\n",
+            "items: {STONE: {attributes: &a {}}, DIRT: {attributes: *a}}\n",
+            "items: {STONE: {attributes: !custom {}}}\n",
+            "items: {STONE: {attributes: {}}}\n---\nitems: {GOLD: {attributes: {}}}\n",
+            "items: {STONE: {attributes: {0: ambiguous}}}\n",
+        ] {
+            let analysis = analyze_with_extension(source, Some(&manifest));
+            assert!(
+                !analysis.diagnostics.iter().any(|d| missing(d).is_some()),
+                "{source}: {:?}",
+                analysis.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn exact_and_wildcard_requirement_for_same_field_deduplicate() {
+        let manifest = manifest(serde_json::json!([
+            {"path":["items","*","cost"], "constraint":{"type":"integer","min":1,"max":100}, "required":true},
+            {"path":["items","STONE","cost"], "constraint":{"type":"integer","min":1,"max":50}, "required":true}
+        ]));
+        let source = "items: {STONE: {}, DIRT: {cost: 1}}\n";
+        let analysis = analyze_with_extension(source, Some(&manifest));
+        assert_eq!(analysis.diagnostics.len(), 1);
+        assert_eq!(missing(&analysis.diagnostics[0]), Some("items.STONE.cost"));
+        assert_eq!(&source[analysis.diagnostics[0].range.clone()], "STONE");
+    }
+}

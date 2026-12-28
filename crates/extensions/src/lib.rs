@@ -1,6 +1,7 @@
 //! Декларативный API v1. Не содержит загрузчика JVM, файлового или UI API.
 mod manifest;
 mod preferences;
+mod required;
 mod validation;
 
 pub use manifest::{

@@ -1,16 +1,23 @@
 //! Панель проблем: только авторитетная диагностика текущего документа.
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use super::{Action, Control, FocusTarget, Icon, PanelId, Presentation, display_native_path};
 use crate::{
-    localization::Key,
+    localization::{Key, Localization},
     workspace::{FileId, FileKind, SyntaxDiagnosticKind, SyntaxFormat},
 };
 
 pub struct ProblemRow {
     pub message: Key,
+    pub required_path: Option<Arc<str>>,
     pub line: usize,
     pub action: Action,
+}
+
+impl ProblemRow {
+    pub fn text(&self, localization: Localization) -> Cow<'static, str> {
+        localized_diagnostic(localization, self.message, self.required_path.as_deref())
+    }
 }
 
 pub struct ProblemFile {
@@ -89,6 +96,7 @@ impl Presentation {
                                 diagnostic.kind,
                                 diagnostic.reason,
                             ),
+                            required_path: required_path(diagnostic.reason).cloned(),
                             line: document.line_index(byte) + 1,
                             action: Action::NavigateDiagnosticAt(id, generation, revision, byte),
                         });
@@ -127,10 +135,44 @@ impl Presentation {
     }
 }
 
+fn required_path(reason: Option<&crate::domain::DiagnosticReason>) -> Option<&Arc<str>> {
+    match reason {
+        Some(crate::domain::DiagnosticReason::Extension(reason)) => reason.required_path(),
+        _ => None,
+    }
+}
+
+fn localized_diagnostic(
+    localization: Localization,
+    key: Key,
+    path: Option<&str>,
+) -> Cow<'static, str> {
+    let template = localization.text(key);
+    if let Some(path) = path {
+        Cow::Owned(template.replace("{path}", path))
+    } else {
+        Cow::Borrowed(template)
+    }
+}
+
+/// Одна локализация подробности ошибки для Problems и всех подсказок.
+pub fn diagnostic_error_text(
+    localization: Localization,
+    format: SyntaxFormat,
+    kind: SyntaxDiagnosticKind,
+    reason: Option<&crate::domain::DiagnosticReason>,
+) -> Cow<'static, str> {
+    localized_diagnostic(
+        localization,
+        diagnostic_error_key(format, kind, reason),
+        required_path(reason).map(AsRef::as_ref),
+    )
+}
+
 pub fn diagnostic_error_key(
     format: SyntaxFormat,
     kind: SyntaxDiagnosticKind,
-    reason: Option<crate::domain::DiagnosticReason>,
+    reason: Option<&crate::domain::DiagnosticReason>,
 ) -> Key {
     if let Some(reason) = reason {
         return super::diagnostic_reason::reason_key(reason);
@@ -217,7 +259,7 @@ mod tests {
         assert_eq!(diagnostic.range, &(source.len() - 1..source.len()));
         assert_eq!(
             diagnostic.reason,
-            Some(crate::domain::DiagnosticReason::Yaml(
+            Some(&crate::domain::DiagnosticReason::Yaml(
                 crate::domain::yaml::YamlDiagnosticReason::BlockSequenceEntryNotAllowed
             ))
         );
@@ -249,6 +291,55 @@ mod tests {
             preview.first_error().unwrap().kind,
             SyntaxDiagnosticKind::Extension
         );
+    }
+
+    #[test]
+    fn missing_required_path_reaches_problem_row_and_first_error_location() {
+        let mut registry = msstudio_extensions::Registry::default();
+        registry.register(msstudio_extensions::Manifest::parse(br#"{
+            "api_version":1,"id":"example.required","file":["plugins","ExamplePlugin","config.yml"],
+            "rules":[
+                {"path":["items","*","attributes"],"constraint":{"type":"mapping"}},
+                {"path":["items","*","attributes","damage"],"required":true,"constraint":{"type":"integer","min":0,"max":99}}
+            ]
+        }"#).unwrap()).unwrap();
+        let mut state = Presentation::default();
+        let file = FileId::ServerProperties;
+        let source = "items:\n  STONE:\n    attributes: {}\n";
+        let path = Path::new("plugins/ExamplePlugin/config.yml");
+        let mut document = LoadedDocument::new(source.to_owned(), Ok(None), path);
+        document.preview = crate::workspace::PreviewText::for_path_with_registry(
+            source.to_owned(),
+            path,
+            &registry,
+        );
+        assert!(state.workspace.insert_loaded(file, document));
+        let preview = state.workspace.document(file).unwrap();
+        let diagnosis = preview.first_error().unwrap();
+        assert_eq!(diagnosis.kind, SyntaxDiagnosticKind::Extension);
+        assert_eq!(diagnosis.line, 3);
+        let problems = state.problems_model(Some(file)).file.unwrap();
+        let [row] = problems.rows.as_slice() else {
+            panic!("one missing field")
+        };
+        assert_eq!(row.message, Key::ExtensionMissingRequired);
+        assert_eq!(
+            row.required_path.as_deref(),
+            Some("items.STONE.attributes.damage")
+        );
+        assert_eq!(row.line, diagnosis.line);
+        let message = row.text(Localization::russian());
+        assert!(message.contains("items.STONE.attributes.damage"));
+        assert_eq!(
+            message,
+            diagnostic_error_text(
+                Localization::russian(),
+                SyntaxFormat::Yaml,
+                diagnosis.kind,
+                diagnosis.reason.as_ref()
+            )
+        );
+        assert!(!message.contains("{path}"));
     }
 
     #[test]

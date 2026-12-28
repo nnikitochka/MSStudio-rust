@@ -5,7 +5,7 @@ use eframe::egui::{
     Context, CursorIcon, Event, Id, Painter, PointerButton, Pos2, Rect, Sense, Shape, Tooltip, Ui,
     layers::ShapeIdx, pos2, vec2,
 };
-use msstudio::{DiagnosticReason, editor_engine::Revision};
+use msstudio::editor_engine::Revision;
 
 use crate::{
     presentation::{Action, EditorBatch, EditorDocument, EditorInput},
@@ -31,7 +31,7 @@ pub(super) enum Target {
         start: usize,
         end: usize,
         kind: SyntaxDiagnosticKind,
-        reason: Option<DiagnosticReason>,
+        index: usize,
     },
 }
 
@@ -197,7 +197,11 @@ impl Layout {
         // Неполная проверка/лимит — не ошибка в строке. Проекция старой
         // диагностики не является адресом новой ошибки после редактирования.
         if let Some(analysis) = active.document.analysis() {
-            for diagnostic in analysis.diagnostics().filter(|d| d.kind.is_error()) {
+            for (index, diagnostic) in analysis
+                .diagnostics()
+                .enumerate()
+                .filter(|(_, d)| d.kind.is_error())
+            {
                 let start = diagnostic.range.start;
                 let end = diagnostic.range.end;
                 marks.push(stripe.mark(
@@ -207,7 +211,7 @@ impl Layout {
                         start,
                         end,
                         kind: diagnostic.kind,
-                        reason: diagnostic.reason,
+                        index,
                     },
                 ));
             }
@@ -337,14 +341,25 @@ impl Layout {
                             && let Target::Diagnostic {
                                 start,
                                 kind,
-                                reason,
-                                ..
+                                index,
+                                end,
                             } = nearby.target
+                            && let Some(diagnostic) = active
+                                .document
+                                .analysis()
+                                .and_then(|analysis| analysis.diagnostics().nth(index))
+                            && diagnostic.range.start == start
+                            && diagnostic.range.end == end
+                            && diagnostic.kind == kind
                         {
                             let (line, column) = active.document.line_column(start);
-                            ui.label(
-                                studio.syntax_error_location(format, kind, reason, line, column),
-                            );
+                            ui.label(studio.syntax_error_location(
+                                format,
+                                kind,
+                                diagnostic.reason,
+                                line,
+                                column,
+                            ));
                         }
                     }
                     if count > MAX_TOOLTIP_ROWS {
@@ -465,7 +480,7 @@ mod tests {
             start,
             end,
             kind: SyntaxDiagnosticKind::Syntax,
-            reason: None,
+            index: 0,
         }
     }
 

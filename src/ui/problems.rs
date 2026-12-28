@@ -158,7 +158,7 @@ impl Studio {
                     metrics::PROBLEMS_ROW_TEXT
                         + text_width(
                             child.painter(),
-                            self.localization.text(row.message),
+                            row.text(self.localization).as_ref(),
                             metrics::BODY_SIZE,
                         )
                         + text_width(
@@ -245,7 +245,7 @@ impl Studio {
                         }
                     } else if index <= count {
                         let problem = &rows[index - 1];
-                        let message = self.localization.text(problem.message);
+                        let message = problem.text(self.localization);
                         let hit = row
                             .with_min_x(row.left() + metrics::PROBLEMS_FILE_TEXT - 12.)
                             .intersect(ui.clip_rect());
@@ -253,7 +253,7 @@ impl Studio {
                             ui,
                             ("problem", index, problem.action),
                             hit,
-                            message,
+                            message.as_ref(),
                             true,
                         );
                         if response.hovered() || response.is_pointer_button_down_on() {
@@ -286,14 +286,14 @@ impl Studio {
                             painter,
                             pos2(x, mid),
                             Align2::LEFT_CENTER,
-                            message,
+                            message.as_ref(),
                             metrics::BODY_SIZE,
                             self.palette.primary,
                         );
                         text(
                             painter,
                             pos2(
-                                x + text_width(painter, message, metrics::BODY_SIZE) + 4.,
+                                x + text_width(painter, message.as_ref(), metrics::BODY_SIZE) + 4.,
                                 mid,
                             ),
                             Align2::LEFT_CENTER,

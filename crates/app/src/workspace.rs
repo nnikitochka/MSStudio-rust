@@ -394,7 +394,7 @@ impl PreviewText {
                 let (line, column) = self.line_column(diagnostic.range.start);
                 SyntaxErrorPosition {
                     kind: diagnostic.kind,
-                    reason: diagnostic.reason,
+                    reason: diagnostic.reason.cloned(),
                     line,
                     column,
                 }
@@ -545,7 +545,7 @@ impl PreviewText {
     }
 
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {
-        self.metadata.first_error
+        self.metadata.first_error.clone()
     }
 
     pub fn line_count(&self) -> usize {
