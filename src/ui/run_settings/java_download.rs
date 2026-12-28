@@ -26,7 +26,7 @@ impl Studio {
     ) -> DialogResult<RunSettingsAction> {
         let t = self.localization;
         let ctx = parent.ctx();
-        let id = egui::Id::new("run-settings-java-download");
+        let id = egui::Id::unique("run-settings-java-download");
         let width = (ctx.content_rect().width() - 48.).clamp(120., 462.);
         let mut actions = Vec::new();
         let busy = model.loading || model.installing || model.browsing;
@@ -156,8 +156,7 @@ impl Studio {
             };
             if let Some(kind) = choice(
                 ui,
-                "download-kind",
-                72.,
+                ("download-kind", 72.),
                 Some(model.kind),
                 name(model.kind).into(),
                 &kinds,
@@ -177,8 +176,7 @@ impl Studio {
             );
             if let Some(feature) = choice(
                 ui,
-                "download-version",
-                210.,
+                ("download-version", 210.),
                 model.feature,
                 label.into(),
                 features,
@@ -219,8 +217,7 @@ impl Studio {
                 .then_some((group.current.len(), t.text(Key::JavaDownloadOtherVersions)));
             if let Some(index) = choice(
                 ui,
-                "download-vendor",
-                315.,
+                ("download-vendor", 315.),
                 model.selected,
                 label,
                 &rows,
@@ -371,8 +368,7 @@ fn vendor_text(ui: &Ui, package: &JavaPackage) -> WidgetText {
 /// стрелки и Home/End перемещают курсор, Enter подтверждает отдельную строку.
 fn choice<T: Copy + PartialEq>(
     ui: &mut Ui,
-    id: &str,
-    height: f32,
+    menu: (&str, f32),
     current: Option<T>,
     label: WidgetText,
     items: &[T],
@@ -388,6 +384,7 @@ fn choice<T: Copy + PartialEq>(
         );
         return None;
     }
+    let (id, height) = menu;
     let cursor_id = ui.make_persistent_id((id, "cursor"));
     let last = items.len() - 1;
     let owner = ui.layer_id();

@@ -10,7 +10,7 @@ use super::{Studio, java_path_rects, modal_action, section};
 use crate::ui::icons::{self, Icon};
 use crate::{
     localization::Key,
-    presentation::{RunSettingsAction, RunSettingsModel, display_native_path},
+    presentation::{JavaDownloadAction, RunSettingsAction, RunSettingsModel, display_native_path},
     theme::metrics,
 };
 
@@ -111,15 +111,16 @@ impl Studio {
                     .any(|row| row.path == candidate.path && row.alias == candidate.alias)
             })
             .collect();
-        let rows = JavaRows {
-            detected,
-            manual: &manual,
-        };
         let saved = ui
             .ctx()
             .data(|data| data.get_temp::<JavaPopupCursor>(cursor_id))
             .filter(|cursor| cursor.dialog == model.target.serial);
         let opening = saved.is_none();
+        let rows = JavaRows {
+            detected,
+            manual: &manual,
+            download_available: !opening && model.busy.is_none(),
+        };
         if opening {
             actions.push(RunSettingsAction::OpenJavaChoices);
         }
@@ -130,7 +131,7 @@ impl Studio {
         );
         let mut cursor = saved.unwrap_or_else(|| JavaPopupCursor {
             dialog: model.target.serial,
-            selection: Some(model.draft.java.clone()),
+            selection: Some(JavaPopupSelection::Runtime(model.draft.java.clone())),
             index: None,
         });
         let mut reveal = cursor.synchronize(&rows);
@@ -159,7 +160,19 @@ impl Studio {
         if index == Some(0) && reveal {
             reveal_java_row(&path);
         }
-        let mut choice = path.clicked().then_some(JavaRuntime::Path);
+        let mut choice = path
+            .clicked()
+            .then_some(JavaPopupSelection::Runtime(JavaRuntime::Path));
+        let download = ui.add_enabled(
+            rows.download_available,
+            Button::selectable(index == Some(1), t.text(Key::JavaDownloadOpen)).truncate(),
+        );
+        if index == Some(1) && reveal {
+            reveal_java_row(&download);
+        }
+        if download.clicked() {
+            choice = Some(JavaPopupSelection::Download);
+        }
         let style = JavaRowStyle {
             icon_color: self.palette.icon,
             alias_hint: t.text(Key::RunSettingsJavaAlias),
@@ -178,9 +191,9 @@ impl Studio {
             ui.add(egui::Label::new(t.text(key)).truncate());
         } else if detected.is_empty() {
             ui.add(egui::Label::new(t.text(Key::RunSettingsJavaNotFound)).truncate());
-        } else if let Some(selection) = show_java_rows(ui, detected.iter(), 1, index, reveal, style)
+        } else if let Some(selection) = show_java_rows(ui, detected.iter(), 2, index, reveal, style)
         {
-            choice = Some(selection);
+            choice = Some(JavaPopupSelection::Runtime(selection));
         }
         if !manual.is_empty() {
             ui.separator();
@@ -188,12 +201,12 @@ impl Studio {
             if let Some(selection) = show_java_rows(
                 ui,
                 manual.iter().copied(),
-                detected.len() + 1,
+                detected.len() + 2,
                 index,
                 reveal,
                 style,
             ) {
-                choice = Some(selection);
+                choice = Some(JavaPopupSelection::Runtime(selection));
             }
         }
         if enter && choice.is_none() {
@@ -202,8 +215,13 @@ impl Studio {
         ui.ctx()
             .data_mut(|data| data.insert_temp(cursor_id, cursor));
         if let Some(selection) = choice {
-            actions.push(RunSettingsAction::SelectJava(selection));
             actions.push(RunSettingsAction::CloseJavaChoices);
+            actions.push(match selection {
+                JavaPopupSelection::Runtime(java) => RunSettingsAction::SelectJava(java),
+                JavaPopupSelection::Download => {
+                    RunSettingsAction::Download(JavaDownloadAction::Open)
+                }
+            });
             ui.ctx()
                 .data_mut(|data| data.remove::<JavaPopupCursor>(cursor_id));
             ui.close();
@@ -340,9 +358,16 @@ fn java_choice_rect(ui: &mut Ui) -> egui::Rect {
         .0
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum JavaPopupSelection {
+    Runtime(JavaRuntime),
+    Download,
+}
+
 struct JavaRows<'a> {
     detected: &'a [JavaCandidate],
     manual: &'a [&'a JavaCandidate],
+    download_available: bool,
 }
 
 impl JavaRows<'_> {
@@ -351,26 +376,35 @@ impl JavaRows<'_> {
     }
 
     fn last(&self) -> usize {
-        self.detected.len() + self.manual.len()
-    }
-
-    fn index(&self, selection: &JavaRuntime) -> Option<usize> {
-        match selection {
-            JavaRuntime::Path => Some(0),
-            selection => self
-                .installations()
-                .position(|candidate| selection.matches_candidate(candidate))
-                .map(|index| index + 1),
+        let count = self.detected.len() + self.manual.len();
+        if count == 0 && !self.download_available {
+            0
+        } else {
+            count + 1
         }
     }
 
-    fn selection(&self, index: usize) -> Option<JavaRuntime> {
-        if let Some(index) = index.checked_sub(1) {
-            self.installations()
-                .nth(index)
-                .map(JavaRuntime::for_candidate)
-        } else {
-            Some(JavaRuntime::Path)
+    fn index(&self, selection: &JavaPopupSelection) -> Option<usize> {
+        match selection {
+            JavaPopupSelection::Download => self.download_available.then_some(1),
+            JavaPopupSelection::Runtime(JavaRuntime::Path) => Some(0),
+            JavaPopupSelection::Runtime(selection) => self
+                .installations()
+                .position(|candidate| selection.matches_candidate(candidate))
+                .map(|index| index + 2),
+        }
+    }
+
+    fn selection(&self, index: usize) -> Option<JavaPopupSelection> {
+        match index {
+            0 => Some(JavaPopupSelection::Runtime(JavaRuntime::Path)),
+            1 => self
+                .download_available
+                .then_some(JavaPopupSelection::Download),
+            index => self
+                .installations()
+                .nth(index - 2)
+                .map(|row| JavaPopupSelection::Runtime(JavaRuntime::for_candidate(row))),
         }
     }
 }
@@ -378,7 +412,7 @@ impl JavaRows<'_> {
 #[derive(Clone)]
 struct JavaPopupCursor {
     dialog: u64,
-    selection: Option<JavaRuntime>,
+    selection: Option<JavaPopupSelection>,
     index: Option<usize>,
 }
 
@@ -397,13 +431,20 @@ impl JavaPopupCursor {
 
     fn move_to(&mut self, key: egui::Key, rows: &JavaRows<'_>) {
         let last = rows.last();
-        let index = match key {
+        let mut index = match key {
             egui::Key::ArrowUp => self.index.map_or(last, |index| index.saturating_sub(1)),
             egui::Key::ArrowDown => self.index.map_or(0, |index| (index + 1).min(last)),
             egui::Key::Home => 0,
             egui::Key::End => last,
             _ => return,
         };
+        if index == 1 && !rows.download_available {
+            index = if key == egui::Key::ArrowDown {
+                2.min(last)
+            } else {
+                0
+            };
+        }
         self.selection = rows.selection(index);
         self.index = Some(index);
     }
@@ -705,7 +746,7 @@ mod tests {
         let local = candidate("/jdk/bin/java", false);
         let alias = candidate("/jdk/current/bin/java", true);
         let newer = candidate("/new/bin/java", false);
-        let selection = JavaRuntime::for_candidate(&alias);
+        let selection = JavaPopupSelection::Runtime(JavaRuntime::for_candidate(&alias));
         let original = [local.clone(), alias.clone()];
         let mut cursor = JavaPopupCursor {
             dialog: 1,
@@ -714,14 +755,16 @@ mod tests {
         };
         assert!(cursor.synchronize(&JavaRows {
             detected: &original,
-            manual: &[]
+            manual: &[],
+            download_available: true,
         }));
-        assert_eq!(cursor.index, Some(2));
+        assert_eq!(cursor.index, Some(3));
 
         let refreshed = [newer, alias.clone(), local.clone()];
         let rows = JavaRows {
             detected: &refreshed,
             manual: &[],
+            download_available: true,
         };
         assert!(!cursor.synchronize(&rows));
         assert_eq!(
@@ -732,6 +775,7 @@ mod tests {
         let rows = JavaRows {
             detected: &moved,
             manual: &[],
+            download_available: true,
         };
         assert!(cursor.synchronize(&rows));
         assert_eq!(
@@ -744,14 +788,52 @@ mod tests {
         let rows = JavaRows {
             detected: &replaced,
             manual: &[],
+            download_available: true,
         };
         assert!(cursor.synchronize(&rows));
         assert_eq!(cursor.index.and_then(|index| rows.selection(index)), None);
         assert_eq!(cursor.selection, Some(selection));
         cursor.move_to(egui::Key::Home, &rows);
-        assert_eq!(cursor.selection, Some(JavaRuntime::Path));
+        assert_eq!(
+            cursor.selection,
+            Some(JavaPopupSelection::Runtime(JavaRuntime::Path))
+        );
 
         cursor.move_to(egui::Key::End, &rows);
-        assert_eq!(cursor.index, Some(2));
+        assert_eq!(cursor.index, Some(3));
+    }
+
+    #[test]
+    fn download_row_activates_only_when_catalog_worker_is_available() {
+        let candidate = JavaCandidate {
+            path: "/jdk/bin/java".into(),
+            alias: false,
+            label: String::new(),
+            release: None,
+        };
+        let mut rows = JavaRows {
+            detected: std::slice::from_ref(&candidate),
+            manual: &[],
+            download_available: false,
+        };
+        let mut cursor = JavaPopupCursor {
+            dialog: 1,
+            selection: Some(JavaPopupSelection::Runtime(JavaRuntime::Path)),
+            index: Some(0),
+        };
+        cursor.move_to(egui::Key::ArrowDown, &rows);
+        assert_eq!(
+            cursor.selection,
+            Some(JavaPopupSelection::Runtime(JavaRuntime::for_candidate(
+                &candidate
+            )))
+        );
+        rows.download_available = true;
+        cursor.move_to(egui::Key::ArrowUp, &rows);
+        assert_eq!(cursor.selection, Some(JavaPopupSelection::Download));
+        rows.download_available = false;
+        assert!(cursor.synchronize(&rows));
+        assert_eq!(cursor.index, None);
+        assert_eq!(rows.selection(1), None);
     }
 }

@@ -491,7 +491,7 @@ impl Presentation {
     ) -> Effect {
         let accepted = self.accepts_run_settings(&task);
         if let Ok(candidate) = result {
-            self.projects.java_cache = None;
+            self.projects.invalidate_java_discovery();
             // Установка выполнена по явной команде; её результат виден даже
             // если исходный черновик уже закрыт, но не меняет чужую сборку.
             self.notify_info(NotificationSource::Projects, Key::JavaDownloadInstalled);
