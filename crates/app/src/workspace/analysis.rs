@@ -416,7 +416,7 @@ impl SyntaxAnalysis {
                 )
                 .map(Self::Toml),
             Self::Properties(a) => a
-                .project_highlights(
+                .project_highlights_with_visuals(
                     before,
                     after,
                     |kind| matches!(kind, P::Key | P::Value | P::Number | P::Comment),
@@ -427,6 +427,8 @@ impl SyntaxAnalysis {
                             kind
                         }
                     },
+                    P::Number,
+                    |_| false,
                 )
                 .map(Self::Properties),
             Self::Json(a) => a

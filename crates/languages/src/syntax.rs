@@ -3,6 +3,7 @@
 mod braces;
 pub(crate) use braces::BraceIndex;
 mod numeric;
+pub use numeric::decimal_integer_range;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
 use projection::VisualEvidence;
@@ -110,6 +111,12 @@ impl<H, D> Analysis<H, D> {
     /// Реальная скобка, соседняя с кареткой, и её противоположная позиция.
     pub fn adjacent_brace(&self, caret: usize) -> Option<(usize, Option<usize>)> {
         self.braces.adjacent(caret)
+    }
+
+    /// Свидетельство непрерывной серии грамматически нейтральных правок.
+    /// Действует только для визуальных проекций, не для семантических действий.
+    pub fn certified_visual_projection(&self) -> bool {
+        self.visual_evidence.certified
     }
 
     /// Только визуальные ошибки; данные проекции не становятся результатом

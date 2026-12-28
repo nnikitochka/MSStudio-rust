@@ -27,7 +27,7 @@ pub struct ValueRange {
     pub kind: ValueKind,
 }
 
-trait Span {
+pub(super) trait Span {
     type Kind: Copy;
     fn range(&self) -> &Range<usize>;
     fn kind(&self) -> Self::Kind;
@@ -133,7 +133,7 @@ fn toml_value(
         })
 }
 
-fn hocon_value(
+pub(super) fn hocon_value(
     source: &str,
     range: &Range<usize>,
     spans: &[crate::domain::hocon::HoconHighlight],
