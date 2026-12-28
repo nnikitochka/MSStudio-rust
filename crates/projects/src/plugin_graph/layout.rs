@@ -1,5 +1,6 @@
 //! Детерминированная геометрия доски в целых координатах, без зависимости от UI.
 
+mod alternatives;
 mod channels;
 mod direct;
 mod hub;
@@ -133,6 +134,7 @@ fn build_layout(
     let mut budget = shortest::Budget::default();
     let mut hub_budget = hub::Budget::default();
     let mut direct_budget = direct::Budget::default();
+    let mut alternative_budget = alternatives::Budget::default();
     for component in &topology.components {
         if cancelled() {
             return Err(LayoutError::Cancelled);
@@ -160,13 +162,38 @@ fn build_layout(
                 &mut direct_budget,
                 cancelled,
             )?;
-            size
+            hub::balanced_candidate(
+                component,
+                edges,
+                &mut result,
+                size,
+                (&mut hub_budget, &mut direct_budget, &mut alternative_budget),
+                cancelled,
+            )?
         } else {
             size
         };
         component_sizes.push(size);
     }
     pack(&topology.components, &component_sizes, &mut result);
+    if shorten && node_count <= 96 && edges.len() <= 192 && result.validate(node_count, edges) {
+        alternatives::improve(&mut result, edges, &mut alternative_budget, cancelled)?;
+        // После изменения обхода может освободиться ещё одна прямая полоса.
+        // В упакованной доске проверяем её уже относительно всех карточек.
+        let all = layers::Component {
+            nodes: (0..node_count).collect(),
+            edges: (0..edges.len()).collect(),
+        };
+        let size = (result.bounds.width, result.bounds.height);
+        direct::straighten(
+            &all,
+            &mut result,
+            edges,
+            size,
+            &mut direct_budget,
+            cancelled,
+        )?;
+    }
     if cancelled() {
         return Err(LayoutError::Cancelled);
     }
