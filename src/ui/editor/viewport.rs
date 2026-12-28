@@ -623,7 +623,9 @@ impl VisualLine {
         result
     }
 
-    pub(super) fn decorate(&self, painter: &Painter, row: Rect) {
+    /// Общая подложка визуальных фрагментов до выделения и текста.
+    /// Закреплённые строки и строки вне IME-вставки используют тот же слой.
+    pub(super) fn decorate_inline_previews(&self, painter: &Painter, row: Rect) {
         if let Some(map) = &self.folded {
             map.decorate_previews(
                 painter,
@@ -633,6 +635,10 @@ impl VisualLine {
                 &crate::theme::ISLAND_DARK.editor,
             );
         }
+    }
+
+    pub(super) fn decorate(&self, painter: &Painter, row: Rect) {
+        self.decorate_inline_previews(painter, row);
         if let Some(table) = &self.table {
             table.paint(painter, row, self.layout_inset());
             return;

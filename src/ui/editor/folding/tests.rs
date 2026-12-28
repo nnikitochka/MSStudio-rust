@@ -197,7 +197,7 @@ fn grouped_number_backdrop_matches_inline_preview_and_disappears_only_with_proje
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
     let source = "amount: 128000\nother: -9000000\n";
     let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
-    let draw = |active: &EditorDocument, physical: usize| {
+    let draw = |active: &EditorDocument, physical: usize, inline_only: bool| {
         let mut expected = Vec::new();
         let output = ctx.run_headless_ui(RawInput::default(), |ui| {
             let line = layout(
@@ -226,7 +226,11 @@ fn grouped_number_backdrop_matches_inline_preview_and_disappears_only_with_proje
                     );
                 }
             }
-            line.decorate(ui.painter(), row);
+            if inline_only {
+                line.decorate_inline_previews(ui.painter(), row);
+            } else {
+                line.decorate(ui.painter(), row);
+            }
         });
         let mut marks = Vec::new();
         for shape in &output.shapes {
@@ -243,17 +247,17 @@ fn grouped_number_backdrop_matches_inline_preview_and_disappears_only_with_proje
         );
         marks.len()
     };
-    assert_eq!(draw(&active, 0), 1);
+    assert_eq!(draw(&active, 0, false), 1);
     test_fixture::select(
         &mut workspace,
         &mut active,
         Selection::caret(source.find("128000").unwrap() + 3),
     );
     active.editable = false;
-    assert_eq!(draw(&active, 0), 0);
-    assert_eq!(draw(&active, 1), 1);
+    assert_eq!(draw(&active, 0, false), 0);
+    assert_eq!(draw(&active, 1, true), 1);
     test_fixture::select(&mut workspace, &mut active, Selection::caret(0));
-    assert_eq!(draw(&active, 0), 1);
+    assert_eq!(draw(&active, 0, false), 1);
     crate::ui::widgets::apply_appearance(
         &ctx,
         msstudio::appearance::AppearanceSettings {
@@ -261,8 +265,8 @@ fn grouped_number_backdrop_matches_inline_preview_and_disappears_only_with_proje
             ..Default::default()
         },
     );
-    assert_eq!(draw(&active, 0), 0);
-    assert_eq!(draw(&active, 1), 0);
+    assert_eq!(draw(&active, 0, false), 0);
+    assert_eq!(draw(&active, 1, true), 0);
     assert_eq!(active.document.text.as_ref(), source);
 }
 

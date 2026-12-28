@@ -335,12 +335,9 @@ impl Layout {
                 language,
             );
             let origin = visual.origin(row, cell_width);
-            visual.paint(
-                &clip.with_clip_rect(hit.with_min_x(gutter.content().left())),
-                origin,
-                row,
-                &palette.editor,
-            );
+            let text_clip = clip.with_clip_rect(hit.with_min_x(gutter.content().left()));
+            visual.decorate_inline_previews(&text_clip, row);
+            visual.paint(&text_clip, origin, row, &palette.editor);
             gutter.number_on(
                 &clip,
                 folding::physical(active, slot.candidate.row) + 1,
