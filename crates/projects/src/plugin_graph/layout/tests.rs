@@ -13,6 +13,36 @@ fn checked(nodes: usize, edges: &[LayoutEdge]) -> BoardLayout {
 }
 
 #[test]
+fn aligned_cards_have_a_straight_direct_dependency() {
+    // Одинаковая высота двух карточек раньше создавала искусственную ступеньку
+    // между независимо выбранными портами на соседних сторонах.
+    let board = checked(2, &[edge(0, 1)]);
+    let route = &board.routes[0].points;
+    assert_eq!(route.len(), 2);
+    assert_eq!(route[0].x, board.cards[0].right());
+    assert_eq!(route[1].x, board.cards[1].x);
+    assert_eq!(route[0].y, route[1].y);
+    assert_eq!(crossing_count(&board), 0);
+}
+
+#[test]
+fn selected_six_node_chain_has_no_unnecessary_end_steps() {
+    // Обезличенный граф из двух коротких ветвей и общего узла.
+    let edges = [
+        edge(0, 2),
+        edge(0, 4),
+        edge(0, 5),
+        edge(2, 1),
+        edge(4, 3),
+        edge(5, 4),
+    ];
+    let board = checked(6, &edges);
+    assert_eq!(board.routes[1].points.len(), 2);
+    assert_eq!(board.routes[4].points.len(), 2);
+    assert_eq!(crossing_count(&board), 0);
+}
+
+#[test]
 fn chain_fans_and_distinct_components() {
     let edges = [edge(0, 1), edge(1, 2), edge(0, 3), edge(4, 5), edge(4, 6)];
     let board = checked(13, &edges);
@@ -31,21 +61,28 @@ fn strong_component_and_self_loop_have_one_card_each() {
     assert_eq!(board.cards[0].x, board.cards[1].x);
     assert_eq!(board.cards[1].x, board.cards[2].x);
     assert!(board.cards[2].right() < board.cards[3].x);
-    assert_eq!(board.routes[0].points.len(), 6);
-    assert_eq!(board.routes[3].points.len(), 4);
+    assert!(board.routes[0].points.len() <= 6);
+    let adjacent = &board.routes[3].points;
+    assert_eq!(adjacent.len(), 2);
+    assert_eq!(adjacent[0].x, board.cards[2].right());
+    assert_eq!(adjacent[1].x, board.cards[3].x);
+    assert_eq!(adjacent[0].y, adjacent[1].y);
     assert_eq!(board.routes[4].points.len(), 6);
 }
 
 #[test]
 fn long_route_stays_outside_other_columns() {
     let edges = [edge(0, 1), edge(1, 2), edge(0, 2)];
-    let board = checked(3, &edges);
-    let route = &board.routes[2].points;
+    // Гарантированный исходный коридор проходит над чужой карточкой.
+    let topology = layers::Topology::new(3, &edges);
+    let fallback = build_layout(&topology, 3, &edges, &|| false, false).unwrap();
+    let route = &fallback.routes[2].points;
     assert_eq!(route.len(), 6);
-    assert!(route[2].y < board.cards[1].y);
-    assert!(route[3].y < board.cards[1].y);
-    assert!(route[2].x < board.cards[1].x);
-    assert!(route[3].x > board.cards[1].right());
+    assert!(route[2].y < fallback.cards[1].y && route[3].y < fallback.cards[1].y);
+    // Оптимизатор вправе выбрать другой безопасный обход — его проверяет
+    // тот же валидатор столкновений. Он не должен добавлять лишние повороты.
+    let board = checked(3, &edges);
+    assert!(board.routes[2].points.len() <= route.len());
 }
 
 fn crossing_count(board: &BoardLayout) -> usize {
@@ -564,4 +601,77 @@ fn cached_path_cannot_later_graze_its_own_card_outline() {
         bounds: WorldRect::new(0, 0, 544, 240),
     };
     assert!(!board.validate(2, &[edge(0, 1)]));
+}
+
+#[test]
+fn shared_dependency_uses_distinct_sides_in_small_chain() {
+    let edges = [
+        edge(0, 2),
+        edge(0, 4),
+        edge(0, 5),
+        edge(2, 1),
+        edge(4, 3),
+        edge(5, 4),
+    ];
+    let board = checked(6, &edges);
+    let bends = board
+        .routes
+        .iter()
+        .map(|r| r.points.len() - 2)
+        .sum::<usize>();
+    assert_eq!(crossing_count(&board), 0);
+    assert!(bends <= 1);
+    let r = board.cards[4];
+    let side = |p: WorldPoint| {
+        if p.x == r.x {
+            0
+        } else if p.x == r.right() {
+            1
+        } else if p.y == r.y {
+            2
+        } else {
+            3
+        }
+    };
+    assert_ne!(
+        side(*board.routes[1].points.last().unwrap()),
+        side(*board.routes[5].points.last().unwrap())
+    );
+}
+
+#[test]
+fn alternate_ports_choose_cleaner_side_of_fixed_obstacle() {
+    let mut board = BoardLayout {
+        cards: vec![
+            WorldRect::new(16, 100, 208, 60),
+            WorldRect::new(600, 100, 208, 60),
+            WorldRect::new(320, 16, 208, 144),
+        ],
+        routes: vec![Route {
+            edge: 0,
+            points: vec![
+                WorldPoint::new(224, 130),
+                WorldPoint::new(256, 130),
+                WorldPoint::new(256, 8),
+                WorldPoint::new(560, 8),
+                WorldPoint::new(560, 130),
+                WorldPoint::new(600, 130),
+            ],
+        }],
+        bounds: WorldRect::new(0, 0, 840, 220),
+    };
+    let edges = [edge(0, 1)];
+    assert!(board.validate(3, &edges));
+    let before = total_length(&board);
+    alternatives::improve(
+        &mut board,
+        &edges,
+        &mut alternatives::Budget::default(),
+        &|| false,
+    )
+    .unwrap();
+    assert!(board.validate(3, &edges));
+    assert!(total_length(&board) < before);
+    assert_eq!(board.routes[0].points.len(), 4);
+    assert!(board.routes[0].points.iter().all(|p| p.y >= 160));
 }

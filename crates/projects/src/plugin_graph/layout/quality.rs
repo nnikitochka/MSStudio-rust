@@ -5,11 +5,25 @@ use super::Route;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Quality {
     length: u64,
+    bends: usize,
     crossings: usize,
     tail: u32,
     longest: u32,
 }
 impl Quality {
+    /// На малой карте при равном числе пересечений предпочитаем более
+    /// понятное направление цепочки вместо нескольких лишних поворотов.
+    pub(super) fn more_readable(&self, old: Self) -> bool {
+        if self.crossings == old.crossings && self.bends == old.bends {
+            return self.improves(old);
+        }
+        (self.crossings < old.crossings
+            || (self.crossings == old.crossings && self.bends < old.bends))
+            && self.length * 2 <= old.length * 3
+            && self.tail * 2 <= old.tail * 3
+            && self.longest * 2 <= old.longest * 3
+    }
+
     /// Приоритет возврата читаемости: допускаем ограниченный дополнительный
     /// путь только за реальное уменьшение пересечений. Планарные карты не портим.
     pub(super) fn clearer_than(&self, old: Self) -> bool {
@@ -40,6 +54,7 @@ pub(super) fn measure<'a>(routes: impl Iterator<Item = &'a Route>) -> Quality {
     let mut ys = Vec::new();
     let mut events = Vec::new();
     for r in routes {
+        total.bends += r.points.len().saturating_sub(2);
         let mut length = 0;
         for p in r.points.windows(2) {
             let (a, b) = (p[0], p[1]);

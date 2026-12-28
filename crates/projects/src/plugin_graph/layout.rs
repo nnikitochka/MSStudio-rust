@@ -1,6 +1,8 @@
 //! Детерминированная геометрия доски в целых координатах, без зависимости от UI.
 
+mod alternatives;
 mod channels;
+mod direct;
 mod hub;
 mod layers;
 mod ordering;
@@ -131,15 +133,17 @@ fn build_layout(
     let mut component_sizes = Vec::with_capacity(topology.components.len());
     let mut budget = shortest::Budget::default();
     let mut hub_budget = hub::Budget::default();
+    let mut direct_budget = direct::Budget::default();
+    let mut alternative_budget = alternatives::Budget::default();
     for component in &topology.components {
         if cancelled() {
             return Err(LayoutError::Cancelled);
         }
         let size = router::place(component, topology, edges, &mut result);
-        component_sizes.push(if shorten {
+        let size = if shorten {
             let size = shortest::improve(component, &mut result, size, &mut budget, cancelled)?;
             let size = channels::tighten(component, &mut result, size);
-            hub::try_component(
+            let size = hub::try_component(
                 component,
                 topology,
                 edges,
@@ -147,12 +151,49 @@ fn build_layout(
                 size,
                 &mut hub_budget,
                 cancelled,
+            )?;
+            // После окончательного размещения убираем лишние ступеньки, если
+            // общий прямой канал свободен и геометрия не становится хуже.
+            direct::straighten(
+                component,
+                &mut result,
+                edges,
+                size,
+                &mut direct_budget,
+                cancelled,
+            )?;
+            hub::balanced_candidate(
+                component,
+                edges,
+                &mut result,
+                size,
+                (&mut hub_budget, &mut direct_budget, &mut alternative_budget),
+                cancelled,
             )?
         } else {
             size
-        });
+        };
+        component_sizes.push(size);
     }
     pack(&topology.components, &component_sizes, &mut result);
+    if shorten && node_count <= 96 && edges.len() <= 192 && result.validate(node_count, edges) {
+        alternatives::improve(&mut result, edges, &mut alternative_budget, cancelled)?;
+        // После изменения обхода может освободиться ещё одна прямая полоса.
+        // В упакованной доске проверяем её уже относительно всех карточек.
+        let all = layers::Component {
+            nodes: (0..node_count).collect(),
+            edges: (0..edges.len()).collect(),
+        };
+        let size = (result.bounds.width, result.bounds.height);
+        direct::straighten(
+            &all,
+            &mut result,
+            edges,
+            size,
+            &mut direct_budget,
+            cancelled,
+        )?;
+    }
     if cancelled() {
         return Err(LayoutError::Cancelled);
     }
