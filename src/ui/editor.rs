@@ -65,10 +65,20 @@ pub(super) fn clear_font_layout(context: &eframe::egui::Context) {
 
 pub(super) type DocumentUpdate = Result<EditorBatch, crate::localization::Key>;
 
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy)]
 enum TabKey {
     File(crate::workspace::FileId),
     Dependencies(msstudio::projects::ServerRootId),
+}
+
+impl TabKey {
+    fn persistent_id(self, ui: &Ui, prefix: &'static str) -> Id {
+        match self {
+            // Идентификаторы существующих файловых вкладок не меняются.
+            Self::File(file) => ui.make_persistent_id((prefix, file)),
+            Self::Dependencies(root) => ui.make_persistent_id((prefix, "dependencies", root)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -387,14 +397,14 @@ impl Studio {
         // У кнопки закрытия приоритет в её зоне. Остальная строка включает
         // и поля TabLabel снизу и сбоку, но не верхний трек.
         let hit = rect.with_min_y(card.top());
-        let container = ui.interact(hit, ui.make_persistent_id(("tab-menu", id)), Sense::hover());
-        let select = ui.interact(hit, ui.make_persistent_id(("tab", id)), Sense::click());
+        let container = ui.interact(hit, id.persistent_id(ui, "tab-menu"), Sense::hover());
+        let select = ui.interact(hit, id.persistent_id(ui, "tab"), Sense::click());
         select.widget_info(|| {
             WidgetInfo::selected(Role::Tab, ui.is_enabled(), tab.selected, tab.name)
         });
         let close = ui.interact(
             close.with_min_y(hit.top()).with_max_y(hit.bottom()),
-            ui.make_persistent_id(("close-tab", id)),
+            id.persistent_id(ui, "close-tab"),
             Sense::click(),
         );
         close.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &close_label));

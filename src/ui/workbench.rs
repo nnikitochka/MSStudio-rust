@@ -440,7 +440,7 @@ impl Studio {
         let popup_was_open = eframe::egui::Popup::is_any_open(ui.ctx());
         let mut inputs = WorkbenchInputs::default();
         let update = self.draw_workbench(ui, &layout, &model, &mut actions, &mut inputs);
-        let has_other_tabs = model.editor.tabs.len() > 1;
+        let has_other_tabs = model.editor.tabs.len() > 1 || model.editor.plugin_board.is_some();
         let main_menu_open = model.menu.is_some();
         // Новый документ может применить правку в исходном буфере, когда
         // временный снимок отрисованного кадра уже освобождён.
