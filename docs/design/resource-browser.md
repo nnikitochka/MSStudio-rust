@@ -121,3 +121,5 @@ Rodio 0.23.0 с `default-features=false`, исключительно `playback` 
 
 [Локальная проверка первоначального браузера](../verification/resource-browser-2026-12-28.md).
 [Проверка явной предзагрузки и метаданных сборки](../verification/resource-preload-2026-12-28.md).
+
+[Проверка общей строки состояния](../verification/resource-loading-status-2026-12-28.md).
