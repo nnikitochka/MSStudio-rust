@@ -6,7 +6,8 @@ use super::documents::{
 use super::{ChooseDirectory, batch, deletion, file_copy, movement, naming, undo};
 use crate::domain::projects::{
     JavaRuntime, MaterialCatalog, MaterialError, Project, ProjectError, ProjectFileId,
-    ProjectRepository, RecoveryRepository, RootMaintenance, TrashRepository, validate_local_java,
+    ProjectRepository, RecoveryRepository, RootMaintenance, TrashRepository, validate_alias_java,
+    validate_local_java,
 };
 use crate::presentation::{ProjectCompletion, ProjectOperation, RootChange, RootUpdate};
 use crate::workspace::{LoadedDocument, Workspace};
@@ -35,7 +36,10 @@ pub(super) fn execute(
                         JavaRuntime::Local(path) => validate_local_java(path, task.binding.path())
                             .ok()
                             .filter(|candidate| candidate.path == *path),
-                        JavaRuntime::Path | JavaRuntime::Alias(_) => None,
+                        JavaRuntime::Alias(path) => {
+                            validate_alias_java(path, task.binding.path()).ok()
+                        }
+                        JavaRuntime::Path => None,
                     });
             ProjectCompletion::RunSettingsLoaded {
                 task,

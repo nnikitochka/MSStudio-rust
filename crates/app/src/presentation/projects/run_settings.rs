@@ -410,17 +410,17 @@ impl Presentation {
             {
                 dialog.expected = settings.clone();
                 dialog.draft = settings.unwrap_or_else(ServerRunSettings::legacy);
-                if let JavaRuntime::Local(path) = &dialog.draft.java {
+                if let Some(path) = dialog.draft.java.path() {
                     let candidate = configured_java
                         .filter(|candidate| dialog.draft.java.matches_candidate(candidate))
                         .unwrap_or_else(|| JavaCandidate {
-                            path: path.clone(),
+                            path: path.to_path_buf(),
                             label: self
                                 .localization
                                 .text(Key::RunSettingsJavaSavedUnknown)
                                 .to_owned(),
                             release: None,
-                            alias: false,
+                            alias: matches!(&dialog.draft.java, JavaRuntime::Alias(_)),
                         });
                     dialog.manually_added.push(candidate);
                 }

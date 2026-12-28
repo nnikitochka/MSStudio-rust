@@ -207,18 +207,26 @@ fn java_alias_choice_is_typed_and_does_not_change_on_refresh() {
 }
 
 #[test]
-fn saved_concrete_java_remains_selectable_even_outside_scan_or_if_missing() {
+fn saved_java_remains_selectable_even_outside_scan_or_if_missing() {
     let area = TestArea::new();
     let (mut state, root) = setup(area.path());
     let path = area.path().join("custom/bin/java");
-    let selection = JavaRuntime::Local(path.clone());
-    for available in [true, false] {
+    for (alias, available) in [(false, true), (false, false), (true, true), (true, false)] {
+        let selection = if alias {
+            JavaRuntime::Alias(path.clone())
+        } else {
+            JavaRuntime::Local(path.clone())
+        };
         let Effect::Project(ProjectOperation::LoadRunSettings(task)) =
             state.dispatch(Action::OpenRunSettings(root))
         else {
             panic!("переоткрытие должно прочитать сохранённый выбор");
         };
-        let configured_java = available.then(|| found(path.clone(), "Stored VM"));
+        let configured_java = available.then(|| {
+            let mut candidate = found(path.clone(), "Stored VM");
+            candidate.alias = alias;
+            candidate
+        });
         state.complete_project(ProjectCompletion::RunSettingsLoaded {
             task: task.clone(),
             result: Ok(Some(ServerRunSettings {
