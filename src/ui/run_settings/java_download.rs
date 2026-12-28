@@ -386,12 +386,14 @@ fn choice<T: Copy + PartialEq>(
     }
     let cursor_id = ui.make_persistent_id((id, "cursor"));
     let last = items.len() - 1;
+    let owner = ui.layer_id();
     let response = ComboBox::from_id_salt(id)
         .width(ui.available_width())
         .height(315.)
         .selected_text(label)
         .truncate()
         .show_ui(ui, |ui| {
+            ui.ctx().set_sublayer(owner, ui.layer_id());
             let saved = ui.ctx().data(|data| data.get_temp::<usize>(cursor_id));
             let mut cursor = saved
                 .or_else(|| current.and_then(|value| items.iter().position(|row| *row == value)))
@@ -410,7 +412,9 @@ fn choice<T: Copy + PartialEq>(
                         reveal = true;
                     }
                 }
-                saved.is_some() && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                let space = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                saved.is_some() && (enter || space)
             });
             ui.ctx()
                 .data_mut(|data| data.insert_temp(cursor_id, cursor));
@@ -428,7 +432,8 @@ fn choice<T: Copy + PartialEq>(
                     Button::selectable(cursor == index, (text, egui::Atom::grow())).truncate(),
                 );
                 if reveal && cursor == index {
-                    response.scroll_to_me(Some(Align::Center));
+                    response.request_focus();
+                    response.scroll_to_me(None);
                 }
                 if response.clicked() {
                     selection = Some(item);
