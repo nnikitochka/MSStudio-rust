@@ -39,6 +39,19 @@ impl<'a> Scene<'a> {
         (index, &self.graph.relations[index])
     }
 
+    pub(super) fn anchor(self, selected: Option<usize>) -> Option<WorldRect> {
+        if let Some(card) = selected
+            .and_then(|node| {
+                self.nodes
+                    .map_or(Some(node), |nodes| nodes.binary_search(&node).ok())
+            })
+            .and_then(|card| self.layout.cards.get(card))
+        {
+            return Some(*card);
+        }
+        self.initial_card()
+    }
+
     pub(super) fn initial_card(self) -> Option<WorldRect> {
         let local = |node| {
             self.nodes
@@ -724,7 +737,7 @@ pub(super) fn show(
     if !view.is_positive() {
         return None;
     }
-    camera.prepare_scene(view, scene.layout, || scene.initial_card());
+    camera.prepare_scene(view, scene.layout, || scene.anchor(selected));
     let response: Response = ui.interact(
         view,
         ui.make_persistent_id("dependency-board-canvas"),

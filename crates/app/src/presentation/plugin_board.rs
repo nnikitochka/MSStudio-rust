@@ -3,8 +3,8 @@
 use crate::domain::projects::{BuildArtifacts, ServerRoot, ServerRootId, WatchScope};
 use crate::localization::Key;
 use msstudio_projects::plugin_graph::{
-    DependencyGraph, FocusedBoard, GraphBoard, GraphError, GraphIssueKind, GraphSignature,
-    layout::LayoutError,
+    DependencyGraph, FocusedBoard, GraphBoard, GraphError, GraphIssueKind, GraphProjection,
+    GraphSignature, OverviewMode, layout::LayoutError,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +31,10 @@ pub(crate) enum BoardWork {
     Full {
         reuse: Option<ReadyBoard>,
     },
+    Overview {
+        board: Arc<GraphBoard>,
+        mode: OverviewMode,
+    },
     Focus {
         board: Arc<GraphBoard>,
         center: usize,
@@ -48,6 +52,7 @@ pub struct PluginBoardRequest {
 
 pub(crate) enum BoardOutcome {
     Full(Result<ReadyBoard, GraphError>),
+    Overview(Result<Arc<GraphProjection>, LayoutError>),
     Focus(Result<Arc<FocusedBoard>, LayoutError>),
 }
 
@@ -67,6 +72,7 @@ pub struct PluginBoardIssues {
     problems: Vec<Option<Key>>,
     pub required_targets: Vec<bool>,
     error_fingerprint: Option<[u8; 32]>,
+    issue_count: usize,
 }
 
 impl PluginBoardIssues {
@@ -75,11 +81,13 @@ impl PluginBoardIssues {
             problems: vec![None; graph.relations.len()],
             required_targets: vec![false; graph.nodes.len()],
             error_fingerprint: None,
+            issue_count: 0,
         };
         // Ограниченный индекс готовится в рабочем запросе, а не в кадре.
         let mut errors = Sha256::new();
         let mut has_error = false;
         for issue in graph.issues() {
+            marks.issue_count += 1;
             let confirmed_error = matches!(
                 issue.kind,
                 GraphIssueKind::MissingRequired
@@ -150,6 +158,11 @@ impl PluginBoardIssues {
         marks
     }
 
+    /// Число проблем полного снимка, включая невидимые ограничения порядка.
+    pub fn count(&self) -> usize {
+        self.issue_count
+    }
+
     pub fn problem(&self, index: usize) -> Option<Key> {
         self.problems.get(index).copied().flatten()
     }
@@ -194,7 +207,7 @@ struct Cached {
 struct Pending {
     serial: u64,
     cancel: Arc<AtomicBool>,
-    focus: bool,
+    derived: bool,
 }
 
 impl Pending {
@@ -217,6 +230,9 @@ pub(super) struct PluginBoard {
     failed: Option<Key>,
     selected: Option<usize>,
     selected_edge: Option<usize>,
+    overview_mode: OverviewMode,
+    overview: Option<Result<Arc<GraphProjection>, LayoutError>>,
+    chain_active: bool,
     focused: Option<Result<Arc<FocusedBoard>, LayoutError>>,
     reported: Option<(BoardScope, [u8; 32])>,
 }
@@ -236,9 +252,11 @@ impl PluginBoard {
         if self
             .cached
             .as_ref()
-            .is_some_and(|cache| cache.scope != scope)
+            .is_none_or(|cache| cache.scope != scope)
         {
             self.cached = None;
+            self.overview = None;
+            self.overview_mode = OverviewMode::default();
         }
         self.deadline = None;
         self.open = Some(scope);
@@ -252,6 +270,7 @@ impl PluginBoard {
         self.confirmed = None;
         self.selected = None;
         self.selected_edge = None;
+        self.chain_active = false;
         self.focused = None;
     }
 
@@ -275,6 +294,7 @@ impl PluginBoard {
         self.return_to_log = None;
         self.selected = None;
         self.selected_edge = None;
+        self.chain_active = false;
         self.focused = None;
         self.deadline = self
             .cached
@@ -286,6 +306,7 @@ impl PluginBoard {
     fn expire(&mut self, now: Instant) {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             self.cached = None;
+            self.overview = None;
             self.focused = None;
             self.deadline = None;
         }
@@ -323,12 +344,22 @@ impl PluginBoard {
             }
         } else {
             let cache = self.cached.as_ref()?;
-            if cache.ready.board.layout.is_ok() || self.focused.is_some() {
-                return None;
-            }
-            BoardWork::Focus {
-                board: cache.ready.board.clone(),
-                center: self.selected?,
+            if self.chain_active {
+                if self.focused.is_some() {
+                    return None;
+                }
+                BoardWork::Focus {
+                    board: cache.ready.board.clone(),
+                    center: self.selected?,
+                }
+            } else {
+                if self.overview_mode == OverviewMode::All || self.overview.is_some() {
+                    return None;
+                }
+                BoardWork::Overview {
+                    board: cache.ready.board.clone(),
+                    mode: self.overview_mode,
+                }
             }
         };
         self.serial = self.serial.wrapping_add(1);
@@ -336,7 +367,7 @@ impl PluginBoard {
         self.pending = Some(Pending {
             serial: self.serial,
             cancel: cancel.clone(),
-            focus: matches!(work, BoardWork::Focus { .. }),
+            derived: !matches!(work, BoardWork::Full { .. }),
         });
         Some(PluginBoardRequest {
             scope,
@@ -345,6 +376,75 @@ impl PluginBoard {
             cancel,
             work,
         })
+    }
+
+    fn cancel_derived(&mut self) {
+        if self.pending.as_ref().is_some_and(|pending| pending.derived) {
+            self.cancel();
+        }
+    }
+
+    fn back_to_overview(&mut self) -> bool {
+        if !self.chain_active {
+            return false;
+        }
+        self.cancel_derived();
+        self.chain_active = false;
+        self.focused = None;
+        self.selected_edge = None;
+        true
+    }
+
+    fn set_overview_mode(&mut self, mode: OverviewMode) -> bool {
+        let back = self.back_to_overview();
+        if self.overview_mode == mode {
+            return back;
+        }
+        self.cancel_derived();
+        self.overview_mode = mode;
+        self.overview = None;
+        self.selected_edge = None;
+        true
+    }
+
+    fn select(&mut self, selected: Option<usize>) -> bool {
+        let Some(node) = selected else {
+            let back = self.back_to_overview();
+            let edge = self.selected_edge.take().is_some();
+            let node = self.selected.take().is_some();
+            return back || edge || node;
+        };
+        let edge = self.selected_edge.take().is_some();
+        if self.chain_active && self.selected == Some(node) {
+            return edge;
+        }
+        self.cancel_derived();
+        self.selected = Some(node);
+        self.chain_active = true;
+        self.focused = None;
+        true
+    }
+
+    fn visible_relations(&self) -> Option<&[usize]> {
+        if self.chain_active {
+            return self
+                .focused
+                .as_ref()?
+                .as_ref()
+                .ok()
+                .map(|view| view.relations.as_slice());
+        }
+        if self.overview_mode != OverviewMode::All {
+            return self
+                .overview
+                .as_ref()?
+                .as_ref()
+                .ok()
+                .map(|view| view.relations.as_slice());
+        }
+        let board = &self.cached.as_ref()?.ready.board;
+        board.layout.as_ref().ok()?;
+        Some(&board.graph.displayed)
     }
 
     fn accepts(&self, request: &PluginBoardRequest) -> bool {
@@ -371,7 +471,9 @@ impl PluginBoard {
                 if self.signature != Some(ready.board.signature) {
                     self.selected = None;
                     self.selected_edge = None;
+                    self.chain_active = false;
                     self.focused = None;
+                    self.overview = None;
                 }
                 self.signature = Some(ready.board.signature);
                 self.cached = Some(Cached {
@@ -388,6 +490,10 @@ impl PluginBoard {
                 });
                 true
             }
+            BoardOutcome::Overview(result) => {
+                self.overview = Some(result);
+                false
+            }
             BoardOutcome::Focus(result) => {
                 self.focused = Some(result);
                 false
@@ -402,6 +508,8 @@ pub enum PluginBoardAction {
     Close,
     CloseGroup(TabGroup),
     Select(Option<usize>),
+    SetOverviewMode(OverviewMode),
+    BackToOverview,
     SelectEdge(Option<usize>),
     ClearSelection,
 }
@@ -414,6 +522,9 @@ pub struct PluginBoardModel {
     pub failure: Option<Key>,
     pub selected: Option<usize>,
     pub selected_edge: Option<usize>,
+    pub overview_mode: OverviewMode,
+    pub overview: Option<Result<Arc<GraphProjection>, LayoutError>>,
+    pub chain_active: bool,
     pub focused: Option<Result<Arc<FocusedBoard>, LayoutError>>,
     pub focus_pending: bool,
 }
@@ -523,13 +634,10 @@ impl Presentation {
 
     pub(super) fn clear_plugin_board_selection(&mut self) -> bool {
         let state = &mut self.plugin_board;
-        let edge = state.selected_edge.take().is_some();
-        let full = state
-            .cached
-            .as_ref()
-            .is_some_and(|cache| cache.ready.board.layout.is_ok());
-        let node = full && state.selected.take().is_some();
-        edge || node
+        if state.selected_edge.take().is_some() {
+            return true;
+        }
+        state.back_to_overview() || state.selected.take().is_some()
     }
 
     pub fn dispatch_plugin_board(&mut self, action: PluginBoardAction) -> Effect {
@@ -575,50 +683,26 @@ impl Presentation {
                 {
                     return Effect::None;
                 }
-                let changed_edge = self.plugin_board.selected_edge.take().is_some();
-                if self.plugin_board.selected == selected {
-                    return if changed_edge {
-                        Effect::Changed
-                    } else {
-                        Effect::None
-                    };
-                }
-                if self
-                    .plugin_board
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.focus)
-                {
-                    self.plugin_board.cancel();
-                }
-                self.plugin_board.selected = selected;
-                self.plugin_board.focused = None;
-                true
+                self.plugin_board.select(selected)
+            }
+            PluginBoardAction::SetOverviewMode(mode) if self.plugin_board_active() => {
+                self.plugin_board.set_overview_mode(mode)
+            }
+            PluginBoardAction::BackToOverview if self.plugin_board_active() => {
+                self.plugin_board.back_to_overview()
             }
             PluginBoardAction::SelectEdge(edge) if self.plugin_board_active() => {
                 if !self.plugin_board.ready() {
                     return Effect::None;
                 }
-                let Some(cache) = self.plugin_board.cached.as_ref() else {
-                    return Effect::None;
-                };
-                let board = &cache.ready.board;
-                let visible = if board.layout.is_ok() {
-                    Some(board.graph.displayed.as_slice())
-                } else {
-                    self.plugin_board
-                        .focused
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .map(|focused| focused.relations.as_slice())
-                };
+                let visible = self.plugin_board.visible_relations();
                 if edge.is_some_and(|index| visible.is_none_or(|visible| !visible.contains(&index)))
                 {
                     return Effect::None;
                 }
                 let changed = self.plugin_board.selected_edge != edge;
                 self.plugin_board.selected_edge = edge;
-                if edge.is_some() && board.layout.is_ok() {
+                if edge.is_some() && !self.plugin_board.chain_active {
                     self.plugin_board.selected = None;
                 }
                 changed
@@ -657,6 +741,8 @@ impl Presentation {
             .is_some_and(|scope| !current(scope));
         if cache_changed {
             self.plugin_board.cached = None;
+            self.plugin_board.overview = None;
+            self.plugin_board.focused = None;
             self.plugin_board.deadline = None;
         }
         if open_changed {
@@ -736,14 +822,11 @@ impl Presentation {
             failure: state.failed,
             selected: state.selected,
             selected_edge: state.selected_edge,
+            overview_mode: state.overview_mode,
+            overview: state.overview.clone(),
+            chain_active: state.chain_active,
             focused: state.focused.clone(),
-            focus_pending: state.ready()
-                && state.selected.is_some()
-                && state.focused.is_none()
-                && state
-                    .cached
-                    .as_ref()
-                    .is_some_and(|cache| cache.ready.board.layout.is_err()),
+            focus_pending: state.ready() && state.chain_active && state.focused.is_none(),
         })
     }
 }
@@ -752,6 +835,213 @@ impl Presentation {
 mod tests {
     use super::*;
     use crate::{presentation::Action, project_io::fixtures::EditingFixture};
+
+    fn finish_derived(state: &mut Presentation, request: PluginBoardRequest) {
+        let cancelled = || request.cancel.load(Ordering::Relaxed);
+        let outcome = match &request.work {
+            BoardWork::Overview { board, mode } => {
+                BoardOutcome::Overview(board.overview(*mode, cancelled).map(Arc::new))
+            }
+            BoardWork::Focus { board, center } => {
+                BoardOutcome::Focus(board.dependency_chain(*center, cancelled).map(Arc::new))
+            }
+            BoardWork::Full { .. } => panic!("ожидалось представление готового графа"),
+        };
+        state.complete_plugin_board(PluginBoardCompleted { request, outcome });
+    }
+
+    fn finish_overview(state: &mut Presentation) {
+        let request = state.take_plugin_board_request().expect("ожидался обзор");
+        assert!(matches!(request.work, BoardWork::Overview { .. }));
+        finish_derived(state, request);
+    }
+
+    fn chain_fixture_board() -> GraphBoard {
+        use msstudio_projects::plugin_graph::{
+            GraphNode, GraphRelation, NodeStatus, RelationKind, Strength, layout,
+        };
+        let nodes = ["Alpha", "Beta", "Optional", "Caller"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| GraphNode {
+                name: name.into(),
+                version: None,
+                status: if i == 2 {
+                    NodeStatus::Missing
+                } else {
+                    NodeStatus::Present
+                },
+                aliases: Vec::new(),
+                jar: (i != 2).then(|| format!("plugins/{name}.jar").into()),
+                platforms: Vec::new(),
+                candidates: Vec::new(),
+                bootstrapper: false,
+            })
+            .collect();
+        let relations = [
+            (0, 1, Strength::Hard),
+            (1, 2, Strength::Soft),
+            (3, 0, Strength::Hard),
+        ]
+        .into_iter()
+        .map(|(source, target, strength)| GraphRelation {
+            source,
+            target,
+            strength,
+            kind: RelationKind::Dependency,
+            declarations: Vec::new(),
+            cyclic: false,
+            cycle_phases: Vec::new(),
+            optional_order_cycle_phases: Vec::new(),
+            hard_presence_cycle: false,
+            reciprocal: None,
+        })
+        .collect();
+        let graph = DependencyGraph {
+            nodes,
+            relations,
+            displayed: vec![0, 1, 2],
+            complete: true,
+            runtime_known: true,
+            paper_loader: false,
+            legacy_paper: false,
+        };
+        let layout = layout::layout(graph.nodes.len(), &graph.layout_edges(), || false);
+        GraphBoard {
+            signature: GraphSignature([17; 32]),
+            graph,
+            layout,
+            cache_hit: false,
+        }
+    }
+
+    #[test]
+    fn overview_and_chain_requests_are_scoped_cancelled_and_reuse_one_snapshot() {
+        let fixture = EditingFixture::config();
+        let mut state = fixture.state;
+        let root = state.workspace.active_root().unwrap();
+        let file = state.workspace.active_file().unwrap();
+        let now = Instant::now();
+        state.dispatch(Action::OpenPluginDependencies(root));
+        state.sync_plugin_board(now);
+        let request = state.take_plugin_board_request().unwrap();
+        let ready = ReadyBoard::new(chain_fixture_board());
+        let original = ready.board.clone();
+        state.complete_plugin_board(PluginBoardCompleted {
+            request,
+            outcome: BoardOutcome::Full(Ok(ready)),
+        });
+
+        let obsolete = state.take_plugin_board_request().unwrap();
+        assert!(matches!(
+            obsolete.work,
+            BoardWork::Overview {
+                mode: OverviewMode::Required,
+                ..
+            }
+        ));
+        assert_eq!(
+            state
+                .dispatch_plugin_board(PluginBoardAction::SetOverviewMode(OverviewMode::Installed)),
+            Effect::Changed
+        );
+        assert!(obsolete.cancel.load(Ordering::Relaxed));
+        let current = state.take_plugin_board_request().unwrap();
+        assert!(matches!(
+            current.work,
+            BoardWork::Overview {
+                mode: OverviewMode::Installed,
+                ..
+            }
+        ));
+        finish_derived(&mut state, obsolete);
+        assert!(state.plugin_board.overview.is_none());
+        finish_derived(&mut state, current);
+        let overview = state
+            .plugin_board
+            .overview
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(overview.nodes, [0, 1, 3]);
+        assert_eq!(overview.relations, [0, 2]);
+        assert!(state.take_plugin_board_request().is_none());
+
+        // Выбор в обзоре показывает всю исходящую цепочку, не наследуя фильтр.
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::Select(Some(0))),
+            Effect::Changed
+        );
+        let obsolete = state.take_plugin_board_request().unwrap();
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::Select(Some(1))),
+            Effect::Changed
+        );
+        assert!(obsolete.cancel.load(Ordering::Relaxed));
+        finish_derived(&mut state, obsolete);
+        assert!(state.plugin_board.focused.is_none());
+        let request = state.take_plugin_board_request().unwrap();
+        finish_derived(&mut state, request);
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::Select(Some(0))),
+            Effect::Changed
+        );
+        let request = state.take_plugin_board_request().unwrap();
+        finish_derived(&mut state, request);
+        let model = state.plugin_board_model().unwrap();
+        let focus = model.focused.unwrap().unwrap();
+        assert!(model.chain_active);
+        assert_eq!(focus.nodes, [0, 1, 2]);
+        assert_eq!(focus.relations, [0, 1]);
+        assert!(Arc::ptr_eq(model.board.as_ref().unwrap(), &original));
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::SelectEdge(Some(2))),
+            Effect::None
+        );
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::SelectEdge(Some(1))),
+            Effect::Changed
+        );
+        assert_eq!(state.plugin_board.selected, Some(0));
+        assert!(state.clear_plugin_board_selection());
+        assert!(state.plugin_board.chain_active);
+        assert!(state.clear_plugin_board_selection());
+        assert!(!state.plugin_board.chain_active);
+        assert_eq!(state.plugin_board.selected, Some(0));
+        assert!(Arc::ptr_eq(
+            &overview,
+            state
+                .plugin_board
+                .overview
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+        ));
+        assert!(state.take_plugin_board_request().is_none());
+
+        // Все связи по-прежнему доступны, и переход не строит новую полную карту.
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::SetOverviewMode(OverviewMode::All)),
+            Effect::Changed
+        );
+        assert_eq!(state.plugin_board.visible_relations(), Some(&[0, 1, 2][..]));
+        assert!(state.plugin_board.overview.is_none());
+        assert!(state.take_plugin_board_request().is_none());
+        assert_eq!(
+            state.dispatch_plugin_board(PluginBoardAction::Select(Some(0))),
+            Effect::Changed
+        );
+        let pending = state.take_plugin_board_request().unwrap();
+        state.dispatch(Action::OpenFile(file));
+        assert!(pending.cancel.load(Ordering::Relaxed));
+        finish_derived(&mut state, pending);
+        assert!(state.plugin_board.focused.is_none());
+        assert!(state.take_plugin_board_request().is_none());
+        assert_eq!(original.graph.displayed, [0, 1, 2]);
+    }
 
     #[test]
     fn board_tab_switches_without_mutating_or_closing_hidden_file() {
@@ -912,6 +1202,8 @@ mod tests {
             outcome: BoardOutcome::Full(Ok(board)),
         });
         assert!(state.plugin_board.ready());
+        finish_overview(&mut state);
+        assert!(state.take_plugin_board_request().is_none());
 
         // Закрытый снимок имеет один дедлайн, а повторное открытие того же
         // снимка не запускает ни расчёт, ни чтение дискового кэша.

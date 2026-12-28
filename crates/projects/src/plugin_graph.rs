@@ -11,6 +11,8 @@ mod focus;
 pub use focus::FocusedBoard;
 pub mod layout;
 mod model;
+mod projection;
+pub use projection::{GraphProjection, OverviewMode};
 mod reduction;
 mod trace;
 
