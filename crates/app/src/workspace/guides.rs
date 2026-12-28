@@ -66,10 +66,9 @@ impl IndentGuides {
                 _ => {}
             }
         }
-        if !syntax_errors.is_empty() {
-            let SyntaxAnalysis::Yaml(a) = analysis else {
-                return None;
-            };
+        if let SyntaxAnalysis::Yaml(a) = analysis
+            && (!syntax_errors.is_empty() || !a.has_structure() && !a.folds().regions().is_empty())
+        {
             // Только независимые корректные коллекции из точного индекса.
             // Пробелы вне них сами по себе не доказывают новые уровни.
             return Some(calculate(
@@ -82,6 +81,9 @@ impl IndentGuides {
                 }),
                 Some((a.folds().regions(), &syntax_errors)),
             ));
+        }
+        if !syntax_errors.is_empty() {
+            return None;
         }
         macro_rules! guides {
             ($a:expr, $comment:expr, $punctuation:expr) => {{
@@ -913,10 +915,14 @@ mod tests {
             );
             let index = guides(&source, "x.yml");
             assert!(index.partial, "{value}");
-            for row in 0..5 {
+            let value_row = source
+                .lines()
+                .position(|line| line.trim() == "value: 1")
+                .unwrap();
+            for row in 0..value_row {
                 assert!(columns(&index, row).is_empty(), "{value} row={row}");
             }
-            assert_eq!(columns(&index, 6), vec![2], "{value}");
+            assert_eq!(columns(&index, value_row), vec![2], "{value}");
             assert!(index.rows[3].role.scalar(), "{value}");
         }
     }
