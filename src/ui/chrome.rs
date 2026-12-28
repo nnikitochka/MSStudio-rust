@@ -219,7 +219,7 @@ impl Studio {
                 actions.push(root.action);
             }
             if root.controls.enabled {
-                response.context_menu(|ui| self.root_context_menu(ui, root.controls, actions));
+                self.root_context_menu(&response, root.controls, actions);
             }
             left = rect.right() + metrics::ROOT_CHIP_GAP;
         }

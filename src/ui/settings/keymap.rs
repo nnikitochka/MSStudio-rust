@@ -1,12 +1,15 @@
 //! Список команд и изолированное окно захвата нового сочетания.
 
 use super::{IslandScrollArea, Key, Localization, Palette, SettingsAction, SettingsModel, color};
-use crate::ui::keymap::{binding_label, capture_binding, platform};
+use crate::ui::{
+    action_popup::{self, Entry, Trigger},
+    keymap::{binding_label, capture_binding, platform},
+};
 use eframe::egui::{
     self, Align2, Context, Event, Frame, Id, Label, Modal, Modifiers, RichText, ScrollArea, Sense,
     TextEdit, Ui, Vec2,
 };
-use msstudio::keymap::{ActionId, Binding, Keymap, KeymapIssue, Scope};
+use msstudio::keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform, Scope};
 
 #[derive(Clone, Default)]
 struct PageState {
@@ -226,16 +229,23 @@ pub(super) fn page(
                     if response.double_clicked() {
                         edit = Some(action);
                     }
-                    response.context_menu(|ui| {
-                        state.selected = Some(action);
-                        if ui.button(t.text(Key::SettingsKeymapEdit)).clicked() {
-                            edit = Some(action);
-                            ui.close();
-                        }
-                        if action_buttons(ui, t, keymap, Some(action), platform, actions) {
-                            ui.close();
-                        }
-                    });
+                    if let Some(command) =
+                        action_popup::context_menu(&response, Trigger::Widget, palette, || {
+                            state.selected = Some(action);
+                            BindingCommand::ALL
+                                .into_iter()
+                                .map(|command| Entry::Command {
+                                    label: t.text(command.label()),
+                                    icon: None,
+                                    enabled: command.enabled(keymap, Some(action), platform),
+                                    shortcut: None,
+                                    action: command,
+                                })
+                                .collect()
+                        })
+                    {
+                        command.apply(action, platform, &mut edit, actions);
+                    }
                 }
             }
             if !shown {
@@ -266,16 +276,18 @@ fn tools(
     );
     ui.horizontal_wrapped(|ui| {
         let selected = state.selected;
-        if ui
-            .add_enabled(
-                selected.is_some(),
-                egui::Button::new(t.text(Key::SettingsKeymapEdit)),
-            )
-            .clicked()
-        {
-            *edit = selected;
+        for command in BindingCommand::ALL {
+            if ui
+                .add_enabled(
+                    command.enabled(keymap, selected, platform),
+                    egui::Button::new(t.text(command.label())),
+                )
+                .clicked()
+                && let Some(action) = selected
+            {
+                command.apply(action, platform, edit, actions);
+            }
         }
-        action_buttons(ui, t, keymap, selected, platform, actions);
         if ui
             .add_enabled(
                 !keymap.is_default(),
@@ -292,37 +304,45 @@ fn tools(
     ui.separator();
 }
 
-fn action_buttons(
-    ui: &mut Ui,
-    t: Localization,
-    keymap: &Keymap,
-    action: Option<ActionId>,
-    platform: msstudio::keymap::Platform,
-    actions: &mut Vec<SettingsAction>,
-) -> bool {
-    if ui
-        .add_enabled(
-            action.is_some_and(|action| !keymap.bindings(action, platform).is_empty()),
-            egui::Button::new(t.text(Key::SettingsKeymapRemove)),
-        )
-        .clicked()
-        && let Some(action) = action
-    {
-        actions.push(SettingsAction::KeymapUnbind { action, platform });
-        return true;
+#[derive(Clone, Copy)]
+enum BindingCommand {
+    Edit,
+    Remove,
+    Reset,
+}
+
+impl BindingCommand {
+    const ALL: [Self; 3] = [Self::Edit, Self::Remove, Self::Reset];
+
+    fn label(self) -> Key {
+        match self {
+            Self::Edit => Key::SettingsKeymapEdit,
+            Self::Remove => Key::SettingsKeymapRemove,
+            Self::Reset => Key::SettingsKeymapReset,
+        }
     }
-    if ui
-        .add_enabled(
-            action.is_some_and(|action| keymap.is_custom(action, platform)),
-            egui::Button::new(t.text(Key::SettingsKeymapReset)),
-        )
-        .clicked()
-        && let Some(action) = action
-    {
-        actions.push(SettingsAction::KeymapReset { action, platform });
-        return true;
+
+    fn enabled(self, keymap: &Keymap, selected: Option<ActionId>, platform: Platform) -> bool {
+        selected.is_some_and(|action| match self {
+            Self::Edit => true,
+            Self::Remove => !keymap.bindings(action, platform).is_empty(),
+            Self::Reset => keymap.is_custom(action, platform),
+        })
     }
-    false
+
+    fn apply(
+        self,
+        action: ActionId,
+        platform: Platform,
+        edit: &mut Option<ActionId>,
+        actions: &mut Vec<SettingsAction>,
+    ) {
+        match self {
+            Self::Edit => *edit = Some(action),
+            Self::Remove => actions.push(SettingsAction::KeymapUnbind { action, platform }),
+            Self::Reset => actions.push(SettingsAction::KeymapReset { action, platform }),
+        }
+    }
 }
 
 fn action_row(
