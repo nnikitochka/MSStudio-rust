@@ -865,7 +865,13 @@ mod tests {
             row("materials.close", [300., 260., 470., 290.]),
             row("materials.list", [15., 80., 470., 240.]),
         ];
-        let texts = [painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.])];
+        let texts = [
+            painted(
+                Localization::russian().text(Key::MaterialsTitle),
+                [20., 10., 180., 28.],
+            ),
+            painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.]),
+        ];
         let absent_or_unmoved = |rows: &[Observation]| {
             verify(&run, rows, &texts)
                 .iter()
@@ -886,7 +892,19 @@ mod tests {
             maximum_y: 300.,
         });
         assert!(verify(&run, &rows, &texts).is_empty());
-        let off_list = [painted("FIXTURE_MATERIAL_000", [15., 20., 160., 45.])];
+        // После прокрутки заголовок каталога обязан остаться видимым.
+        assert!(
+            verify(&run, &rows, &texts[1..])
+                .iter()
+                .any(|failure| failure.rule == "missing-text")
+        );
+        let off_list = [
+            painted(
+                Localization::russian().text(Key::MaterialsTitle),
+                [20., 10., 180., 28.],
+            ),
+            painted("FIXTURE_MATERIAL_000", [15., 20., 160., 45.]),
+        ];
         assert!(
             verify(&run, &rows, &off_list)
                 .iter()
@@ -962,7 +980,13 @@ mod tests {
             offset_y: 0.,
             maximum_y: 300.,
         });
-        let texts = [painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.])];
+        let texts = [
+            painted(
+                Localization::russian().text(Key::MaterialsTitle),
+                [20., 10., 180., 28.],
+            ),
+            painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.]),
+        ];
         let mut history = History::default();
         history.record(&[body.clone(), list.clone()], &texts);
         let actual = observe::ScrollObservation {
