@@ -111,3 +111,26 @@ fn rejects_untyped_conflicting_duplicate_or_unbounded_suggestions() {
     value["value_completions"][4]["values"] = json!(["unlisted"]);
     assert!(parse(&value).is_err());
 }
+
+#[test]
+fn inserted_yaml_literals_parse_as_the_exact_declared_type_and_value() {
+    use saphyr::{LoadableYamlNode, Yaml};
+    let manifest = parse(&descriptor()).unwrap();
+    for completion in &manifest.value_completions {
+        for value in &completion.values {
+            let literal = value.yaml_literal();
+            // In both block and flow shape the exact typed scalar survives,
+            // including numeric-looking strings, '#', apostrophe and Unicode.
+            for source in [
+                format!("key: {literal} # keep"),
+                format!("{{key: {literal}, other: 1}}"),
+            ] {
+                let documents = Yaml::load_from_str(&source).unwrap();
+                let Yaml::Value(actual) = &documents[0]["key"] else {
+                    panic!("expected scalar: {source}");
+                };
+                assert_eq!(actual, &value.scalar().unwrap(), "{source}");
+            }
+        }
+    }
+}
