@@ -12,5 +12,6 @@ pub(crate) mod minecraft_resources;
 pub mod plugin_graph;
 pub mod project_files;
 pub mod projects;
+pub mod resource_browser;
 pub mod session;
 mod user_paths;
