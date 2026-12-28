@@ -49,7 +49,13 @@ impl Studio {
         let response = modal_action::show(
             Modal::new(id).area(geometry.area(id)).frame(frame),
             ctx,
-            Some(id.with((model.kind as u8, model.loading, model.installing))),
+            Some(id.with((
+                model.kind as u8,
+                model.loading,
+                model.installing,
+                model.catalog_ready,
+                model.catalog_stale,
+            ))),
             Fields::Preserve,
             |ui, primary| {
                 let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
@@ -89,7 +95,31 @@ impl Studio {
                     .auto_shrink([false, false])
                     .show_island(&mut body, |ui| {
                         ui.set_width(content_width);
-                        if let Some(key) = model.notice {
+                        if model.catalog_stale {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    color(self.palette.warning),
+                                    t.text(Key::JavaDownloadCachedStale),
+                                );
+                                let refresh = t.text(Key::JavaDownloadRefresh);
+                                if primary
+                                    .secondary(
+                                        ui,
+                                        refresh,
+                                        !busy,
+                                        modal_action::dialog_button(refresh).truncate(),
+                                    )
+                                    .1
+                                {
+                                    actions.push(RunSettingsAction::Download(
+                                        JavaDownloadAction::Retry,
+                                    ));
+                                }
+                            });
+                        }
+                        if let Some(key) = model.notice
+                            && key != Key::JavaDownloadCachedStale
+                        {
                             ui.colored_label(color(self.palette.danger), t.text(key));
                         }
                         ui.add_enabled_ui(!busy, |ui| {
@@ -128,7 +158,7 @@ impl Studio {
                 });
                 // Обе кнопки занимают фиксированное место независимо от
                 // состояния worker; на тесном экране размещаем их столбцом.
-                let retry = model.selected.is_none() && model.notice.is_some();
+                let retry = !model.catalog_ready && model.notice.is_some();
                 let key = if retry {
                     Key::JavaDownloadRetry
                 } else {
@@ -247,7 +277,7 @@ impl Studio {
             }
         });
         form_row(ui, label_width, t.text(Key::JavaDownloadVendor), |ui| {
-            let Some(catalog) = model.catalog else {
+            let Some(catalog) = model.catalog.filter(|_| model.catalog_ready) else {
                 ui.add_enabled(
                     false,
                     Button::new(t.text(Key::JavaDownloadNoSelection))
