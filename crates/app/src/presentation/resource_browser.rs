@@ -551,8 +551,8 @@ impl Presentation {
             let keep_metadata = self.projects.active_project().is_some();
             self.resources.change_scope(scope, keep_metadata);
         }
-        self.resources
-            .set_browser_visible(self.panel_visible(PanelId::Resources));
+        let visible = self.panel_visible(PanelId::Resources);
+        self.resources.set_browser_visible(visible);
         if self.resources.scope.is_some()
             && self
                 .resources

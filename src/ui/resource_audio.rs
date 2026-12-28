@@ -427,25 +427,37 @@ impl Runtime {
                                 return None;
                             }
                             wake.request_repaint();
-                            loop {
+                            let priority = loop {
                                 if worker_request.cancel.load(Ordering::Acquire) {
                                     return None;
                                 }
                                 match priority_receiver.recv_timeout(Duration::from_millis(50)) {
-                                    Ok(true) => break,
-                                    Ok(false) => return Some(Key::ResourcesPreloadNeedDownload),
+                                    Ok(priority) => break priority,
                                     Err(RecvTimeoutError::Timeout) => continue,
                                     Err(RecvTimeoutError::Disconnected) => return None,
                                 }
-                            }
+                            };
                             if worker_request.cancel.load(Ordering::Acquire) {
                                 return None;
                             }
-                            match repository
-                                .open_preview(worker_request.preview(), &worker_request.cancel)
-                            {
-                                Ok(file) => file,
-                                Err(error) => return resource_error_key(error),
+                            if priority {
+                                match repository
+                                    .open_preview(worker_request.preview(), &worker_request.cancel)
+                                {
+                                    Ok(file) => file,
+                                    Err(error) => return resource_error_key(error),
+                                }
+                            } else {
+                                // Пока запрос ожидал разрешения, проверенный файл мог
+                                // успеть прийти из завершившейся пакетной загрузки.
+                                match repository.open_cached_preview(
+                                    worker_request.preview(),
+                                    &worker_request.cancel,
+                                ) {
+                                    Ok(Some(file)) => file,
+                                    Ok(None) => return Some(Key::ResourcesPreloadNeedDownload),
+                                    Err(error) => return resource_error_key(error),
+                                }
                             }
                         }
                         Err(error) => return resource_error_key(error),
