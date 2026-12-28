@@ -8,6 +8,7 @@ mod projection;
 use projection::VisualEvidence;
 mod folds;
 pub(crate) use folds::FoldLanguage;
+mod literal;
 mod selection;
 pub(crate) use selection::Structure;
 
@@ -49,7 +50,7 @@ impl<H, D> Default for Analysis<H, D> {
 
 impl<H, D> Analysis<H, D> {
     /// Точные диапазоны сворачивания, включая независимо подтверждённые
-    /// участки неполного YAML. Проекция подсветки не создаёт таких диапазонов.
+    /// участки неполного документа. Проекция подсветки не создаёт таких диапазонов.
     pub fn folds(&self) -> &crate::folding::FoldIndex {
         self.structure.folds()
     }
@@ -74,21 +75,77 @@ impl<H, D> Analysis<H, D> {
         }
     }
 
+    /// Убираем области, пересекающие известную синтаксическую ошибку.
+    /// Диапазоны всех лексически ошибочных токенов дополняют первую
+    /// диагностику. Семантические ошибки здесь не являются препятствием.
+    pub(crate) fn exclude_folds_at_ranges(
+        &mut self,
+        source: &str,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+    ) {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && range.start < last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        let index = self.structure.folds().retaining(source, |range| {
+            let first = merged.partition_point(|bad| {
+                bad.end < range.start || (bad.end == range.start && !bad.is_empty())
+            });
+            !merged.get(first).is_some_and(|bad| {
+                if bad.is_empty() {
+                    range.start <= bad.start && bad.start <= range.end
+                } else {
+                    bad.start < range.end
+                }
+            })
+        });
+        self.structure.set_folds(index);
+    }
+
+    pub(crate) fn exclude_diagnosed_folds(&mut self, source: &str, syntax: impl Fn(&D) -> bool) {
+        let ranges: Vec<_> = self
+            .diagnostics
+            .iter()
+            .filter(|d| syntax(&d.kind))
+            .map(|d| d.range.clone())
+            .collect();
+        self.exclude_folds_at_ranges(source, ranges);
+    }
+
     /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
     pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
         self.structure.at(offset)
     }
 
-    /// Независимое доказательство роли YAML-литерала. Не подтверждает
+    /// Независимое доказательство роли строкового значения. Не подтверждает
     /// корректность всего документа и не открывает структурные операции.
-    pub fn yaml_literal_at(&self, offset: usize) -> Option<Range<usize>> {
-        self.structure.yaml_literal_at(offset)
+    pub fn literal_at(&self, offset: usize) -> Option<Range<usize>> {
+        self.structure.literal_at(offset).filter(|range| {
+            !self.diagnostics.iter().any(|diagnostic| {
+                if diagnostic.range.is_empty() {
+                    range.contains(&diagnostic.range.start)
+                } else {
+                    range.start < diagnostic.range.end && diagnostic.range.start < range.end
+                }
+            })
+        })
     }
 
-    /// Подтверждённые границы скаляров для визуальных YAML-направляющих,
+    /// Подтверждённые границы скаляров для визуальных направляющих,
     /// в том числе в корректной части документа с локальной ошибкой.
-    pub fn yaml_visual_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
-        self.structure.yaml_visual_scalar_ranges()
+    pub fn visual_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.structure.visual_scalar_ranges()
     }
 
     /// Полная структура доступна только для полностью разобранного снимка.
@@ -209,11 +266,12 @@ impl Grammar {
         &self,
         source: &str,
         deadline: Instant,
+        invalid_literals: &[Range<usize>],
         map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
     ) -> Result<(Vec<Highlight<K>>, Structure), HighlightError> {
         self.captures_with_tree(source, deadline, map, |root, _| {
             Ok(self.folding.map_or_else(Structure::default, |language| {
-                Structure::from_tree(root, source, deadline, language)
+                Structure::from_tree(root, source, deadline, language, invalid_literals)
             }))
         })
     }

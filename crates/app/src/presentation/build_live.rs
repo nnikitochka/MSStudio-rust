@@ -93,7 +93,7 @@ impl BuildLive {
 
 impl Presentation {
     fn needs_build_watch(&self) -> bool {
-        self.plugin_board_open()
+        self.plugin_board_active()
             || [
                 PanelId::Project,
                 PanelId::Plugins,

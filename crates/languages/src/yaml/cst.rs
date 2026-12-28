@@ -121,6 +121,17 @@ pub(super) fn simple_pair_key<'tree, 'source>(
     input: &Input<'source>,
     allow_quotes: bool,
 ) -> Option<(Node<'tree>, &'source str)> {
+    let (key, text) = scalar_pair_key(pair, input, allow_quotes)?;
+    plain_fragment(text).then_some((key, text))
+}
+
+/// Буквальный скаляр ключа до ограничения алфавита идентификатора.
+/// Вызывающий код обязан отдельно доказать допустимость написания.
+pub(super) fn scalar_pair_key<'tree, 'source>(
+    pair: Node<'tree>,
+    input: &Input<'source>,
+    allow_quotes: bool,
+) -> Option<(Node<'tree>, &'source str)> {
     if !matches!(pair.kind(), "block_mapping_pair" | "flow_pair") {
         return None;
     }
@@ -152,7 +163,7 @@ pub(super) fn simple_pair_key<'tree, 'source>(
         "single_quote_scalar" if allow_quotes => raw.strip_prefix('\'')?.strip_suffix('\'')?,
         _ => return None,
     };
-    plain_fragment(text).then_some((key, text))
+    Some((key, text))
 }
 
 pub(super) fn visit(remaining: &mut usize, deadline: Instant) -> bool {

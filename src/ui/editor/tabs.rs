@@ -30,6 +30,7 @@ struct RevealKey {
     epoch: u64,
     selected: Option<FileId>,
     log: Option<u64>,
+    board: Option<msstudio::projects::ServerRootId>,
     physical_width: f32,
     scale: f32,
 }
@@ -47,6 +48,11 @@ pub(super) fn reveal(ui: &Ui, model: &EditorModel, rect: Rect) -> bool {
             .as_ref()
             .filter(|log| log.active)
             .map(|log| log.id),
+        board: model
+            .plugin_board
+            .as_ref()
+            .filter(|tab| tab.selected)
+            .map(|tab| tab.root),
         physical_width: (rect.width() * scale).round(),
         scale,
     };

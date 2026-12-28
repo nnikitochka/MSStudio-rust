@@ -796,6 +796,15 @@ impl LogsState {
     pub(super) fn active(&self) -> bool {
         self.viewer.as_ref().is_some_and(|v| v.active)
     }
+    pub(super) fn active_viewer_id(&self) -> Option<u64> {
+        self.viewer
+            .as_ref()
+            .filter(|viewer| viewer.active)
+            .map(|viewer| viewer.id)
+    }
+    pub(super) fn viewer_id(&self) -> Option<u64> {
+        self.viewer.as_ref().map(|viewer| viewer.id)
+    }
     pub(super) fn blur(&mut self) -> bool {
         let changed = self
             .viewer
@@ -973,6 +982,7 @@ impl Presentation {
         self.sync_logs();
         if open {
             if self.logs.open(generation, row) {
+                self.blur_plugin_board();
                 self.close_search();
                 self.switcher = None;
                 self.maximized_panel = None;
@@ -994,6 +1004,7 @@ impl Presentation {
             && viewer.id == id
         {
             viewer.active = true;
+            self.blur_plugin_board();
             self.set_focus(FocusTarget::Editor);
             true
         } else {

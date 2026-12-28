@@ -154,7 +154,7 @@ impl Presentation {
     ) -> Effect {
         if self.project_busy()
             || self.project_is_modal()
-            || self.logs.active()
+            || self.virtual_editor_active()
             || self.workspace.active_file() != Some(id)
         {
             return Effect::None;
@@ -314,7 +314,7 @@ impl Presentation {
     }
 
     pub fn take_large_read_request(&mut self) -> Option<LargeReadRequest> {
-        if self.project_busy() || self.project_is_modal() || self.logs.active() {
+        if self.project_busy() || self.project_is_modal() || self.virtual_editor_active() {
             return None;
         }
         let epoch = self.workspace.epoch();
@@ -337,7 +337,7 @@ impl Presentation {
         request: LargeReadRequest,
         result: Result<LargeTextPage, ProjectError>,
     ) -> bool {
-        if self.logs.active()
+        if self.virtual_editor_active()
             || self.workspace.epoch() != request.epoch
             || self.workspace.active_file() != Some(request.id)
             || self.workspace.project_id() != Some(request.handle.project())
@@ -383,6 +383,7 @@ impl Presentation {
     pub(in crate::presentation) fn open_economic_file(&mut self, id: FileId) -> Effect {
         if self.project_busy()
             || self.project_is_modal()
+            || self.virtual_editor_active()
             || self.workspace.active_file() != Some(id)
             || !self.workspace.editor_full_mode(id)
             || !self.workspace.can_refresh_from_disk(id)
@@ -395,7 +396,7 @@ impl Presentation {
     /// Автоматически перечитываем лишь одно уже разрешённое окно при
     /// возвращении к вкладке в текущем сеансе. После рестарта — явное открытие.
     pub fn request_active_large_text(&mut self) -> Effect {
-        if self.logs.active() {
+        if self.virtual_editor_active() {
             self.workspace.release_active_large_text();
             return Effect::None;
         }

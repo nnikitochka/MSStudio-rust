@@ -718,7 +718,7 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
-        self.plugin_board_open() || self.project_has_blocking_modal()
+        self.project_has_blocking_modal()
     }
 
     pub(super) fn project_has_blocking_modal(&self) -> bool {
@@ -1013,7 +1013,7 @@ impl Presentation {
     /// Загружаем вытесненную вкладку только в ответ на её активацию.
     /// Pending меняется на Loading до отправки задания; ошибка ждёт повтора.
     pub fn request_active_deferred(&mut self) -> Effect {
-        if self.project_busy() || self.project_is_modal() {
+        if self.project_busy() || self.project_is_modal() || self.virtual_editor_active() {
             return Effect::None;
         }
         let Some(id) = self.workspace.active_file() else {
@@ -1033,7 +1033,7 @@ impl Presentation {
     /// Восстановленная или вновь выбранная вкладка изображения получает
     /// пиксели только когда она активна. Никакого фонового предчтения.
     pub fn request_active_image(&mut self) -> Effect {
-        if self.project_busy() || self.project_is_modal() {
+        if self.project_busy() || self.project_is_modal() || self.virtual_editor_active() {
             return Effect::None;
         }
         let Some(id) = self.workspace.active_file() else {

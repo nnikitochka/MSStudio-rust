@@ -22,9 +22,11 @@ pub fn editor_analysis(source: &str, parsed: CodecAnalysis) -> SnbtAnalysis {
     let mut stack = Vec::new();
     let mut previous = 0;
     let mut line = 0;
-    // Ошибка числового значения или типа не меняет структуру скобок.
-    // При неполном синтаксисе оставляем лишь проверенный префикс цветов.
+    // Токены исходят из одного строгого типизированного разбора. Уже
+    // закрытые группы в проверенном префиксе не зависят от поздней ошибки;
+    // незакрытые группы и превышение бюджета не дают сворачиваний.
     let complete = parsed.structurally_complete;
+    let foldable = !parsed.resource_limited;
     result.highlights.reserve_exact(parsed.tokens.len());
     for token in parsed.tokens {
         let range = token.range();
@@ -41,7 +43,7 @@ pub fn editor_analysis(source: &str, parsed: CodecAnalysis) -> SnbtAnalysis {
                     if let Some((start, open_line)) = stack.pop() {
                         let group = start..range.end;
                         Structure::record(&mut ranges, group.clone(), false);
-                        if complete && line > open_line {
+                        if foldable && line > open_line {
                             let (kind, label) = match source.as_bytes()[start] {
                                 b'{' => (FoldKind::Object, "{...}"),
                                 _ => (FoldKind::Array, "[...]"),
@@ -109,6 +111,46 @@ mod tests {
         assert_eq!(folds[0].range(), 0..source.len());
         let string_brace = source.find("{ пример").unwrap();
         assert!(parsed.adjacent_brace(string_brace).is_none());
+    }
+
+    #[test]
+    fn closed_snbt_prefix_remains_foldable_before_fatal_syntax() {
+        let source = "{\n  before: {\n    nested: [\n      1,\n      2\n    ]\n  },\n  broken: 'unclosed\n  after: {x: 1}\n}";
+        let parsed = editor_analysis(source, analyze_snbt(source));
+        assert!(!parsed.has_structure());
+        assert!(!parsed.diagnostics.is_empty());
+        let folds = parsed.folds().regions();
+        assert_eq!(folds.len(), 2);
+        assert!(
+            folds
+                .iter()
+                .all(|region| region.range().end < source.find("broken").unwrap())
+        );
+        assert!(folds.iter().any(|region| region.kind == FoldKind::Object));
+        assert!(folds.iter().any(|region| region.kind == FoldKind::Array));
+        assert!(
+            !parsed
+                .highlights
+                .iter()
+                .any(|token| source[token.range.clone()].contains("after"))
+        );
+    }
+
+    #[test]
+    fn snbt_resource_limit_does_not_authorize_prefix_folds() {
+        let source = "{\n  before: {\n    value: 1\n  },\n  huge: 0\n}";
+        let mut codec = analyze_snbt(source);
+        // Моделируем поздний лимит после первой семантической ошибки:
+        // первая диагностика не заменяется, но префикс не сертифицируется.
+        codec.error = Some(NbtSnbtError::InvalidNumber(0));
+        codec.structurally_complete = false;
+        codec.resource_limited = true;
+        let parsed = editor_analysis(source, codec);
+        assert!(parsed.folds().regions().is_empty());
+        assert_eq!(
+            parsed.diagnostics[0].reason,
+            Some(DiagnosticReason::Snbt(NbtSnbtError::InvalidNumber(0)))
+        );
     }
 
     #[test]

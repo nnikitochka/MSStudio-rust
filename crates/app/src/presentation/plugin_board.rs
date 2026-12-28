@@ -3,18 +3,20 @@
 use crate::domain::projects::{BuildArtifacts, ServerRoot, ServerRootId, WatchScope};
 use crate::localization::Key;
 use msstudio_projects::plugin_graph::{
-    DependencyGraph, FocusedBoard, GraphBoard, GraphError, GraphIssueKind, layout::LayoutError,
+    DependencyGraph, FocusedBoard, GraphBoard, GraphError, GraphIssueKind, GraphSignature,
+    layout::LayoutError,
 };
 use sha2::{Digest, Sha256};
 use std::{
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use super::{Effect, NotificationSource, Presentation};
+use super::{Effect, FocusTarget, NotificationSource, Presentation};
+use crate::workspace::TabGroup;
 
 const MEMORY_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -184,7 +186,8 @@ impl ReadyBoard {
 
 struct Cached {
     scope: BoardScope,
-    source: Arc<BuildArtifacts>,
+    // Идентичность инвентаря не требует владения старым снимком JAR.
+    source: Weak<BuildArtifacts>,
     ready: ReadyBoard,
 }
 
@@ -203,13 +206,17 @@ impl Pending {
 #[derive(Default)]
 pub(super) struct PluginBoard {
     open: Option<BoardScope>,
+    active: bool,
+    return_to_log: Option<u64>,
     cached: Option<Cached>,
+    signature: Option<GraphSignature>,
     deadline: Option<Instant>,
     confirmed: Option<Arc<BuildArtifacts>>,
     pending: Option<Pending>,
     serial: u64,
     failed: Option<Key>,
     selected: Option<usize>,
+    selected_edge: Option<usize>,
     focused: Option<Result<Arc<FocusedBoard>, LayoutError>>,
     reported: Option<(BoardScope, [u8; 32])>,
 }
@@ -222,6 +229,10 @@ impl PluginBoard {
     }
 
     fn open(&mut self, scope: BoardScope) {
+        if self.open.as_ref() == Some(&scope) {
+            return;
+        }
+        self.cancel();
         if self
             .cached
             .as_ref()
@@ -231,25 +242,51 @@ impl PluginBoard {
         }
         self.deadline = None;
         self.open = Some(scope);
+        self.signature = self
+            .cached
+            .as_ref()
+            .map(|cache| cache.ready.board.signature);
+        self.active = false;
+        self.return_to_log = None;
         self.failed = None;
         self.confirmed = None;
         self.selected = None;
+        self.selected_edge = None;
         self.focused = None;
     }
 
-    fn close(&mut self, now: Instant) {
+    fn blur(&mut self, now: Instant) -> bool {
+        if !std::mem::replace(&mut self.active, false) {
+            return false;
+        }
         self.cancel();
-        self.open = None;
         self.confirmed = None;
         self.failed = None;
-        self.selected = None;
-        self.focused = None;
+        // Вкладка под другим редактором так же не требует резидентной карты.
         self.deadline = self.cached.as_ref().map(|_| now + MEMORY_TTL);
+        true
+    }
+
+    fn close(&mut self, now: Instant) -> bool {
+        if self.open.take().is_none() {
+            return false;
+        }
+        self.blur(now);
+        self.return_to_log = None;
+        self.selected = None;
+        self.selected_edge = None;
+        self.focused = None;
+        self.deadline = self
+            .cached
+            .as_ref()
+            .map(|_| self.deadline.unwrap_or(now + MEMORY_TTL));
+        true
     }
 
     fn expire(&mut self, now: Instant) {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             self.cached = None;
+            self.focused = None;
             self.deadline = None;
         }
     }
@@ -271,11 +308,11 @@ impl PluginBoard {
         self.cached
             .as_ref()
             .zip(self.confirmed.as_ref())
-            .is_some_and(|(cache, source)| Arc::ptr_eq(&cache.source, source))
+            .is_some_and(|(cache, source)| cache.source.as_ptr() == Arc::as_ptr(source))
     }
 
     fn take_request(&mut self) -> Option<PluginBoardRequest> {
-        if self.pending.is_some() || self.failed.is_some() {
+        if !self.active || self.pending.is_some() || self.failed.is_some() {
             return None;
         }
         let scope = self.open.clone()?;
@@ -311,7 +348,8 @@ impl PluginBoard {
     }
 
     fn accepts(&self, request: &PluginBoardRequest) -> bool {
-        self.open.as_ref() == Some(&request.scope)
+        self.active
+            && self.open.as_ref() == Some(&request.scope)
             && self
                 .pending
                 .as_ref()
@@ -330,17 +368,15 @@ impl PluginBoard {
         self.pending = None;
         match result.outcome {
             BoardOutcome::Full(Ok(ready)) => {
-                if !self
-                    .cached
-                    .as_ref()
-                    .is_some_and(|cache| cache.ready.board.signature == ready.board.signature)
-                {
+                if self.signature != Some(ready.board.signature) {
                     self.selected = None;
+                    self.selected_edge = None;
                     self.focused = None;
                 }
+                self.signature = Some(ready.board.signature);
                 self.cached = Some(Cached {
                     scope: result.request.scope,
-                    source: result.request.source,
+                    source: Arc::downgrade(&result.request.source),
                     ready,
                 });
                 false
@@ -360,10 +396,14 @@ impl PluginBoard {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PluginBoardAction {
+    Activate,
     Close,
+    CloseGroup(TabGroup),
     Select(Option<usize>),
+    SelectEdge(Option<usize>),
+    ClearSelection,
 }
 
 pub struct PluginBoardModel {
@@ -373,6 +413,7 @@ pub struct PluginBoardModel {
     pub updating: bool,
     pub failure: Option<Key>,
     pub selected: Option<usize>,
+    pub selected_edge: Option<usize>,
     pub focused: Option<Result<Arc<FocusedBoard>, LayoutError>>,
     pub focus_pending: bool,
 }
@@ -402,6 +443,60 @@ impl Presentation {
         self.plugin_board.open.is_some()
     }
 
+    pub fn plugin_board_active(&self) -> bool {
+        self.plugin_board.active && self.plugin_board_open()
+    }
+
+    pub(super) fn virtual_editor_active(&self) -> bool {
+        self.log_active() || self.plugin_board_active()
+    }
+
+    pub(super) fn plugin_board_root(&self) -> Option<ServerRootId> {
+        self.plugin_board
+            .open
+            .as_ref()
+            .map(|scope| scope.watch.binding.id())
+    }
+
+    pub(super) fn blur_plugin_board(&mut self) -> bool {
+        self.plugin_board.blur(Instant::now())
+    }
+
+    pub(super) fn close_plugin_board(&mut self) -> bool {
+        let log = self
+            .plugin_board
+            .active
+            .then_some(self.plugin_board.return_to_log)
+            .flatten();
+        let changed = self.plugin_board.close(Instant::now());
+        if let Some(log) = log {
+            self.activate_log(log);
+        }
+        changed
+    }
+
+    fn activate_plugin_board_tab(&mut self) -> bool {
+        let Some(scope) = self.board_scope() else {
+            return false;
+        };
+        if self.plugin_board.open.as_ref() != Some(&scope) {
+            return false;
+        }
+        let changed = !self.plugin_board.active;
+        self.plugin_board.expire(Instant::now());
+        self.plugin_board.deadline = None;
+        if changed {
+            self.plugin_board.return_to_log = self.logs.active_viewer_id();
+        }
+        self.logs.blur();
+        self.close_search();
+        self.switcher = None;
+        self.maximized_panel = None;
+        self.workspace.end_editor_typing();
+        self.plugin_board.active = true;
+        self.set_focus(FocusTarget::Editor) || changed
+    }
+
     pub(super) fn open_plugin_board(&mut self, root: ServerRootId) -> Effect {
         if self.project_busy()
             || self.project_is_modal()
@@ -420,23 +515,56 @@ impl Presentation {
         let Some(scope) = self.board_scope() else {
             return Effect::None;
         };
-        self.logs.blur();
-        self.close_search();
         self.plugin_board.expire(Instant::now());
         self.plugin_board.open(scope);
+        self.activate_plugin_board_tab();
         Effect::Changed
+    }
+
+    pub(super) fn clear_plugin_board_selection(&mut self) -> bool {
+        let state = &mut self.plugin_board;
+        let edge = state.selected_edge.take().is_some();
+        let full = state
+            .cached
+            .as_ref()
+            .is_some_and(|cache| cache.ready.board.layout.is_ok());
+        let node = full && state.selected.take().is_some();
+        edge || node
     }
 
     pub fn dispatch_plugin_board(&mut self, action: PluginBoardAction) -> Effect {
         if !self.plugin_board_open() {
             return Effect::None;
         }
-        match action {
-            PluginBoardAction::Close => {
-                self.plugin_board.close(Instant::now());
-                Effect::Changed
+        let changed = match action {
+            PluginBoardAction::Activate => self.activate_plugin_board_tab(),
+            PluginBoardAction::Close => self.close_plugin_board(),
+            PluginBoardAction::CloseGroup(group) => {
+                if group == TabGroup::Right
+                    || self
+                        .workspace
+                        .open_files()
+                        .iter()
+                        .any(|&id| self.workspace.nbt_pending(id))
+                {
+                    return Effect::None;
+                }
+                let files = self.workspace.open_files().to_vec();
+                let mut changed = self.logs.close();
+                for file in files {
+                    changed |= self.workspace.close(file);
+                }
+                if group == TabGroup::All {
+                    changed |= self.close_plugin_board();
+                } else {
+                    changed |= self.activate_plugin_board_tab();
+                }
+                changed
             }
-            PluginBoardAction::Select(selected) => {
+            PluginBoardAction::ClearSelection if self.plugin_board_active() => {
+                self.clear_plugin_board_selection()
+            }
+            PluginBoardAction::Select(selected) if self.plugin_board_active() => {
                 if !self.plugin_board.ready()
                     || selected.is_some_and(|index| {
                         self.plugin_board
@@ -444,9 +572,16 @@ impl Presentation {
                             .as_ref()
                             .is_none_or(|cache| index >= cache.ready.board.graph.nodes.len())
                     })
-                    || self.plugin_board.selected == selected
                 {
                     return Effect::None;
+                }
+                let changed_edge = self.plugin_board.selected_edge.take().is_some();
+                if self.plugin_board.selected == selected {
+                    return if changed_edge {
+                        Effect::Changed
+                    } else {
+                        Effect::None
+                    };
                 }
                 if self
                     .plugin_board
@@ -458,8 +593,42 @@ impl Presentation {
                 }
                 self.plugin_board.selected = selected;
                 self.plugin_board.focused = None;
-                Effect::Changed
+                true
             }
+            PluginBoardAction::SelectEdge(edge) if self.plugin_board_active() => {
+                if !self.plugin_board.ready() {
+                    return Effect::None;
+                }
+                let Some(cache) = self.plugin_board.cached.as_ref() else {
+                    return Effect::None;
+                };
+                let board = &cache.ready.board;
+                let visible = if board.layout.is_ok() {
+                    Some(board.graph.displayed.as_slice())
+                } else {
+                    self.plugin_board
+                        .focused
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .map(|focused| focused.relations.as_slice())
+                };
+                if edge.is_some_and(|index| visible.is_none_or(|visible| !visible.contains(&index)))
+                {
+                    return Effect::None;
+                }
+                let changed = self.plugin_board.selected_edge != edge;
+                self.plugin_board.selected_edge = edge;
+                if edge.is_some() && board.layout.is_ok() {
+                    self.plugin_board.selected = None;
+                }
+                changed
+            }
+            _ => false,
+        };
+        if changed {
+            Effect::Changed
+        } else {
+            Effect::None
         }
     }
 
@@ -494,7 +663,9 @@ impl Presentation {
             self.plugin_board.close(now);
             return;
         }
-        if let Some(scope) = &self.plugin_board.open {
+        if self.plugin_board.active
+            && let Some(scope) = &self.plugin_board.open
+        {
             let source = self
                 .board_root(scope.watch.binding.id())
                 .and_then(ServerRoot::confirmed_artifacts_arc);
@@ -548,6 +719,9 @@ impl Presentation {
     }
 
     pub fn plugin_board_model(&self) -> Option<PluginBoardModel> {
+        if !self.plugin_board_active() {
+            return None;
+        }
         let scope = self.plugin_board.open.as_ref()?;
         let root = self.board_root(scope.watch.binding.id())?;
         let state = &self.plugin_board;
@@ -561,6 +735,7 @@ impl Presentation {
             updating: !state.ready() && state.failed.is_none(),
             failure: state.failed,
             selected: state.selected,
+            selected_edge: state.selected_edge,
             focused: state.focused.clone(),
             focus_pending: state.ready()
                 && state.selected.is_some()
@@ -577,6 +752,135 @@ impl Presentation {
 mod tests {
     use super::*;
     use crate::{presentation::Action, project_io::fixtures::EditingFixture};
+
+    #[test]
+    fn board_tab_switches_without_mutating_or_closing_hidden_file() {
+        let fixture = EditingFixture::config();
+        let mut state = fixture.state;
+        let root = state.workspace.active_root().unwrap();
+        let file = state.workspace.active_file().unwrap();
+        let now = Instant::now();
+        let old_caret = state.workspace.caret(file);
+        let token = state.editor_input_target().unwrap().0;
+        assert_eq!(
+            state.dispatch(Action::OpenPluginDependencies(root)),
+            Effect::Changed
+        );
+        state.sync_plugin_board(now);
+        let model = state.model();
+        assert!(model.editor.plugin_board.as_ref().unwrap().selected);
+        assert!(model.editor.plugin_board.as_ref().unwrap().model.is_some());
+        assert!(model.editor.tabs.iter().all(|tab| !tab.selected));
+        assert!(model.editor.document.is_none());
+        assert!(model.status.caret.is_none() && model.status.language.is_none());
+        assert!(state.visible_dialog_window_kind().is_none());
+        assert!(state.editor_input_target().is_none());
+        assert!(!state.apply_editor_batch(token, now).changed);
+        assert_eq!(state.dispatch(Action::SetCaret(file, 2, 1)), Effect::None);
+        assert_eq!(state.workspace.caret(file), old_caret);
+        let request = state.take_plugin_board_request().unwrap();
+
+        // Открытая, но неактивная вкладка остаётся в ленте; запрос отменён.
+        assert_eq!(state.dispatch(Action::OpenFile(file)), Effect::Changed);
+        assert!(request.cancel.load(Ordering::Relaxed));
+        state.sync_plugin_board(now);
+        assert!(state.take_plugin_board_request().is_none());
+        let model = state.model();
+        assert!(!model.editor.plugin_board.as_ref().unwrap().selected);
+        assert!(model.editor.plugin_board.as_ref().unwrap().model.is_none());
+        assert_eq!(model.editor.document.as_ref().unwrap().id, file);
+        assert!(state.editor_input_target().is_some());
+
+        assert_eq!(
+            state.dispatch(Action::PluginBoard(root, PluginBoardAction::Activate)),
+            Effect::Changed
+        );
+        assert!(state.plugin_board_active());
+        assert_eq!(state.dispatch(Action::NextFile), Effect::Changed);
+        assert!(!state.plugin_board_active());
+        assert_eq!(state.dispatch(Action::PreviousFile), Effect::Changed);
+        assert!(state.plugin_board_active());
+        assert_eq!(state.dispatch(Action::CloseFocusedContent), Effect::Changed);
+        assert!(!state.plugin_board_open());
+        assert!(state.workspace.open_files().contains(&file));
+        assert_eq!(state.workspace.active_file(), Some(file));
+    }
+
+    #[test]
+    fn inactive_tab_releases_board_at_deadline_and_cancels_deadline_on_return() {
+        let fixture = EditingFixture::config();
+        let mut state = fixture.state;
+        let root = state.workspace.active_root().unwrap();
+        let file = state.workspace.active_file().unwrap();
+        let now = Instant::now();
+        state.dispatch(Action::OpenPluginDependencies(root));
+        state.sync_plugin_board(now);
+        let request = state.take_plugin_board_request().unwrap();
+        let board = ReadyBoard::new(
+            fixture
+                .repo
+                .plugin_graph_board(&request.scope.watch, &request.source, &request.cancel)
+                .unwrap(),
+        );
+        let signature = board.board.signature;
+        let weak = Arc::downgrade(&board.board);
+        state.complete_plugin_board(PluginBoardCompleted {
+            request,
+            outcome: BoardOutcome::Full(Ok(board)),
+        });
+        state.dispatch(Action::OpenFile(file));
+        let expires = state.plugin_board.deadline.unwrap();
+        state.sync_plugin_board(expires - Duration::from_secs(1));
+        assert!(weak.upgrade().is_some());
+        assert!(state.take_plugin_board_request().is_none());
+        assert!(state.plugin_board_open() && !state.plugin_board_active());
+        state.dispatch(Action::PluginBoard(root, PluginBoardAction::Activate));
+        state.sync_plugin_board(now);
+        assert!(state.plugin_board.ready());
+        assert!(state.plugin_board.deadline.is_none());
+        state.dispatch(Action::OpenFile(file));
+        let expires = state.plugin_board.deadline.unwrap();
+        state.sync_plugin_board(expires);
+        assert!(weak.upgrade().is_none());
+        assert!(state.plugin_board_open() && !state.plugin_board_active());
+        assert!(state.plugin_board.focused.is_none());
+        assert_eq!(state.plugin_board.signature, Some(signature));
+        assert!(state.take_plugin_board_request().is_none());
+        state.dispatch(Action::PluginBoard(root, PluginBoardAction::Activate));
+        state.sync_plugin_board(now);
+        assert!(state.take_plugin_board_request().is_some());
+    }
+
+    #[test]
+    fn board_cache_does_not_own_replaced_artifact_snapshot() {
+        let fixture = EditingFixture::config();
+        let mut state = fixture.state;
+        let root = state.workspace.active_root().unwrap();
+        let now = Instant::now();
+        state.dispatch(Action::OpenPluginDependencies(root));
+        let source = Arc::new(BuildArtifacts::incomplete());
+        let weak_source = Arc::downgrade(&source);
+        state.plugin_board.update_confirmed(Some(source.clone()));
+        let request = state.take_plugin_board_request().unwrap();
+        let board = ReadyBoard::new(
+            fixture
+                .repo
+                .plugin_graph_board(&request.scope.watch, &source, &request.cancel)
+                .unwrap(),
+        );
+        let weak_board = Arc::downgrade(&board.board);
+        state.complete_plugin_board(PluginBoardCompleted {
+            request,
+            outcome: BoardOutcome::Full(Ok(board)),
+        });
+        drop(source);
+        assert!(weak_source.upgrade().is_some());
+        state.dispatch_plugin_board(PluginBoardAction::Close);
+        assert!(weak_source.upgrade().is_none());
+        assert!(weak_board.upgrade().is_some());
+        state.sync_plugin_board(now);
+        assert!(state.take_plugin_board_request().is_none());
+    }
 
     #[test]
     fn board_is_lazy_scoped_cancellable_and_has_one_closed_memory_deadline() {

@@ -114,6 +114,49 @@ pub fn analyze(source: &str) -> JsonAnalysis {
     }) {
         result.index_braces(source, JsonHighlightKind::Punctuation);
     }
+    if result.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.kind,
+            JsonDiagnosticKind::ResourceLimit | JsonDiagnosticKind::Unavailable
+        )
+    }) {
+        result
+            .structure
+            .set_folds(crate::folding::FoldIndex::default());
+    } else {
+        let invalid_lexical: Vec<_> = result
+            .highlights
+            .iter()
+            .filter(|span| span.kind == JsonHighlightKind::InvalidEscape)
+            .map(|span| span.range.clone())
+            .collect();
+        result.exclude_folds_at_ranges(source, invalid_lexical);
+        // Настоящие комментарии, как в IDEA, имеют собственные точные
+        // границы сворачивания, хотя RFC 8259 не допускает их в JSON.
+        // Сохраняем это визуальное поведение и строгую диагностику.
+        let diagnosed: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.kind,
+                    JsonDiagnosticKind::Syntax | JsonDiagnosticKind::InvalidEscape
+                ) && !result
+                    .highlights
+                    .get(
+                        result
+                            .highlights
+                            .partition_point(|span| span.range.end <= diagnostic.range.start),
+                    )
+                    .is_some_and(|span| {
+                        span.kind == JsonHighlightKind::Comment
+                            && span.range.contains(&diagnostic.range.start)
+                    })
+            })
+            .map(|diagnostic| diagnostic.range.clone())
+            .collect();
+        result.exclude_folds_at_ranges(source, diagnosed);
+    }
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);

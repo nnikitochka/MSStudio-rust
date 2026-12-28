@@ -250,6 +250,19 @@ fn semantic_error_does_not_remove_later_tokens_or_allow_save() {
 }
 
 #[test]
+fn an_earlier_semantic_error_does_not_hide_a_later_resource_limit_from_analysis() {
+    let source = format!(
+        "{{bad:300b, deep:{}0{}}}",
+        "[".repeat(super::super::MAX_DEPTH + 1),
+        "]".repeat(super::super::MAX_DEPTH + 1)
+    );
+    let analysis = analyze_snbt(&source);
+    assert_eq!(analysis.error, Some(NbtSnbtError::InvalidNumber(5)));
+    assert!(!analysis.structurally_complete);
+    assert!(analysis.resource_limited);
+}
+
+#[test]
 fn nonrepresentable_binary_is_readable_but_never_rewritten_as_snbt() {
     for (kind, name, value, limitation) in [
         (

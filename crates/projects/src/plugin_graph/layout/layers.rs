@@ -63,7 +63,7 @@ impl Topology {
             return columns;
         }
 
-        // Относительный порядок в соседних колонках, а не случайный порядок JAR-файлов.
+        // Относительный порядок во всех связанных колонках, в том числе дальних.
         // Число проходов фиксировано: это эвристика уменьшения пересечений, не поиск оптимума.
         let mut order = vec![0; self.rank.len()];
         for column in &columns {
@@ -75,7 +75,7 @@ impl Topology {
                     let adjacent = self.incoming[node]
                         .iter()
                         .map(|&edge| edges[edge].source)
-                        .filter(|&source| self.rank[source] + 1 == rank);
+                        .filter(|&source| self.rank[source] < rank);
                     (barycenter(adjacent, &order, order[node]), order[node], node)
                 });
                 update_order(column, &mut order);
@@ -85,7 +85,7 @@ impl Topology {
                     let adjacent = self.outgoing[node]
                         .iter()
                         .map(|&edge| edges[edge].target)
-                        .filter(|&target| self.rank[target] == rank + 1);
+                        .filter(|&target| self.rank[target] > rank);
                     (barycenter(adjacent, &order, order[node]), order[node], node)
                 });
                 update_order(column, &mut order);

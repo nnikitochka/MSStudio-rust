@@ -4,7 +4,7 @@
 use std::{cmp::Reverse, mem::size_of, ops::Range, sync::Arc};
 
 use crate::domain::{
-    folding::{FoldKind, FoldRegion},
+    folding::{FoldIndex, FoldKind, FoldRegion},
     hocon::HoconHighlightKind as H,
     json::JsonHighlightKind as J,
     toml::TomlHighlightKind as T,
@@ -50,7 +50,7 @@ struct Leading {
 struct Line {
     leading: Leading,
     role: Role,
-    // В частичном YAML идентификатор независимой подтверждённой области.
+    // В неполном снимке идентификатор независимой подтверждённой области.
     // 0 означает непроверенную строку (для полного снимка используется 0).
     scope: u16,
 }
@@ -59,49 +59,35 @@ impl IndentGuides {
     pub(super) fn build(analysis: &SyntaxAnalysis, text: &str) -> Option<Self> {
         use super::analysis::SyntaxDiagnosticKind as D;
         let mut syntax_errors = Vec::new();
+        let mut syntax_error = false;
         for diagnostic in analysis.diagnostics() {
             match diagnostic.kind {
                 D::ResourceLimit | D::Unavailable => return None,
-                D::Syntax => syntax_errors.push(diagnostic.range),
+                D::Syntax => {
+                    syntax_error = true;
+                    syntax_errors.push(diagnostic.range);
+                }
+                D::InvalidEscape => syntax_errors.push(diagnostic.range),
                 _ => {}
             }
         }
-        if let SyntaxAnalysis::Yaml(a) = analysis
-            && (!syntax_errors.is_empty() || !a.has_structure() && !a.folds().regions().is_empty())
-        {
-            // Только независимые корректные коллекции из точного индекса.
-            // Пробелы вне них сами по себе не доказывают новые уровни.
-            return Some(calculate(
-                text,
-                a.yaml_visual_scalar_ranges(),
-                a.highlights.iter().filter_map(|token| {
-                    let punctuation = token.kind == Y::Punctuation;
-                    (token.kind == Y::Comment || punctuation)
-                        .then_some((token.range.clone(), punctuation))
-                }),
-                Some((a.folds().regions(), &syntax_errors)),
-            ));
-        }
-        if !syntax_errors.is_empty() {
-            return None;
-        }
+        let format = analysis.format();
         macro_rules! guides {
             ($a:expr, $comment:expr, $punctuation:expr) => {{
                 let a = $a;
-                Some(if a.has_structure() {
-                    calculate(
-                        text,
-                        a.protected_scalar_ranges(),
-                        a.highlights.iter().filter_map(|token| {
-                            let punctuation = token.kind == $punctuation;
-                            (token.kind == $comment || punctuation)
-                                .then_some((token.range.clone(), punctuation))
-                        }),
-                        None,
-                    )
-                } else {
-                    Self::default()
-                })
+                let partial = !syntax_errors.is_empty() || !a.has_structure();
+                // Точный неполный индекс заменяет проекцию предыдущей
+                // ревизии, даже если ни одной коллекции не доказано.
+                Some(calculate(
+                    text,
+                    a.visual_scalar_ranges(),
+                    a.highlights.iter().filter_map(|token| {
+                        let punctuation = token.kind == $punctuation;
+                        (token.kind == $comment || punctuation)
+                            .then_some((token.range.clone(), punctuation))
+                    }),
+                    partial.then_some((format, a.folds(), syntax_errors.as_slice())),
+                ))
             }};
         }
         match analysis {
@@ -109,20 +95,20 @@ impl IndentGuides {
             SyntaxAnalysis::Json(a) => guides!(a, J::Comment, J::Punctuation),
             SyntaxAnalysis::Toml(a) => guides!(a, T::Comment, T::Punctuation),
             SyntaxAnalysis::Hocon(a) => guides!(a, H::Comment, H::Punctuation),
-            SyntaxAnalysis::Snbt(a) => Some(if a.has_structure() {
-                calculate(
-                    text,
-                    a.protected_scalar_ranges(),
-                    a.highlights.iter().filter_map(|token| {
-                        (token.kind == crate::domain::snbt::SnbtTokenKind::Punctuation)
-                            .then_some((token.range.clone(), true))
-                    }),
-                    None,
-                )
-            } else {
-                Self::default()
-            }),
-            SyntaxAnalysis::Properties(_) | SyntaxAnalysis::Script(..) => Some(Self::default()),
+            // В SNBT ошибка типа/значения может быть Syntax при полностью
+            // доказанной структуре скобок. Не скрываем в таком случае уровни.
+            SyntaxAnalysis::Snbt(a) => Some(calculate(
+                text,
+                a.visual_scalar_ranges(),
+                a.highlights.iter().filter_map(|token| {
+                    (token.kind == crate::domain::snbt::SnbtTokenKind::Punctuation)
+                        .then_some((token.range.clone(), true))
+                }),
+                (!a.has_structure()).then_some((format, a.folds(), syntax_errors.as_slice())),
+            )),
+            SyntaxAnalysis::Properties(_) | SyntaxAnalysis::Script(..) => {
+                (!syntax_error).then(Self::default)
+            }
         }
     }
 
@@ -144,7 +130,7 @@ impl IndentGuides {
         }
         let (first, old_end, new_end) = edited_lines(before, after);
         if self.partial {
-            return self.project_partial(before, after, first, old_end, new_end);
+            return self.project_partial(before, after, format, first, old_end, new_end);
         }
 
         let mut changed = Vec::with_capacity(new_end - first);
@@ -324,13 +310,14 @@ impl IndentGuides {
         Arc::new(Self::from_rows(rows, false))
     }
 
-    /// Не создаём новые доказательства в ожидающем анализа YAML. Локальная
+    /// Не создаём новые доказательства в ожидающем анализа конфиге. Локальная
     /// текстовая правка сохраняет геометрию, структурная снимает только
     /// затронутые области и потенциально зависимый суффикс.
     fn project_partial(
         self: &Arc<Self>,
         before: &PreviewText,
         after: &PreviewText,
+        format: SyntaxFormat,
         first: usize,
         old_end: usize,
         new_end: usize,
@@ -344,8 +331,9 @@ impl IndentGuides {
                 old.leading == leading(current)
                     && (old.role == Role::IndentScalar
                         || (quote_boundary_unchanged(previous, current)
-                            && profile(previous, SyntaxFormat::Yaml)
-                                == profile(current, SyntaxFormat::Yaml)))
+                            && (format != SyntaxFormat::Json
+                                || block_comment_boundary_unchanged(previous, current))
+                            && profile(previous, format) == profile(current, format)))
             })
         {
             return self.clone();
@@ -380,6 +368,30 @@ impl IndentGuides {
             (first..old_end).any(|row| has_quote(before.line(row)))
                 || (first..new_end).any(|row| has_quote(after.line(row)))
         };
+        // В скобочных форматах dedent не закрывает контейнер. Если
+        // изменилась скобочная граница, прежний суффикс не сертифицирован.
+        let block_comment = format == SyntaxFormat::Json
+            && if same_lines {
+                (first..new_end)
+                    .any(|row| !block_comment_boundary_unchanged(before.line(row), after.line(row)))
+            } else {
+                (first..old_end).any(|row| has_block_comment_boundary(before.line(row)))
+                    || (first..new_end).any(|row| has_block_comment_boundary(after.line(row)))
+            };
+        let uncertain = quoted
+            || block_comment
+            || (format != SyntaxFormat::Yaml
+                && if same_lines {
+                    (first..new_end).any(|row| {
+                        !matches!(self.rows[row].role, Role::IndentScalar | Role::QuoteScalar)
+                            && profile(before.line(row), format).flow
+                                != profile(after.line(row), format).flow
+                    })
+                } else {
+                    (first..old_end).any(|row| !profile(before.line(row), format).flow.is_empty())
+                        || (first..new_end)
+                            .any(|row| !profile(after.line(row), format).flow.is_empty())
+                });
         let affected_indent = self.rows[first..old_end]
             .iter()
             .filter(|line| !line.leading.empty)
@@ -403,10 +415,11 @@ impl IndentGuides {
             let line = rows[suffix];
             let new_scope =
                 line.scope > 0 && (suffix == new_end || rows[suffix - 1].scope != line.scope);
-            if !quoted
+            if !uncertain
                 && new_scope
                 && last_scope.is_none_or(|last| line.scope > last)
-                && affected_indent.is_none_or(|column| line.leading.visual <= column)
+                && (format != SyntaxFormat::Yaml
+                    || affected_indent.is_none_or(|column| line.leading.visual <= column))
             {
                 break;
             }
@@ -498,6 +511,17 @@ fn quote_boundary_unchanged(before: &str, after: &str) -> bool {
         .all(|byte| !matches!(byte, b'\'' | b'"' | b'\\'))
 }
 
+// Даже в строгом JSON редактор распознаёт /* */ как лексические комментарии.
+// До точного разбора изменение их границы делает прежний суффикс ненадёжным.
+fn has_block_comment_boundary(line: &str) -> bool {
+    line.contains("/*") || line.contains("*/")
+}
+
+fn block_comment_boundary_unchanged(before: &str, after: &str) -> bool {
+    before.match_indices("/*").eq(after.match_indices("/*"))
+        && before.match_indices("*/").eq(after.match_indices("*/"))
+}
+
 fn has_quote(line: &str) -> bool {
     line.bytes()
         .any(|byte| matches!(byte, b'\'' | b'"' | b'\\'))
@@ -584,11 +608,64 @@ fn intersects_diagnostic(scope: &Range<usize>, error: &Range<usize>) -> bool {
     }
 }
 
+/// Объединяем границы точного контейнера и его доказанного владельца.
+/// Заголовки TOML-таблиц, JSON/HOCON-пар входят именно в sticky-область.
+fn certified_scopes(index: &FoldIndex, syntax_errors: &[&Range<usize>]) -> Vec<Range<usize>> {
+    let mut scopes: Vec<_> = index
+        .regions()
+        .iter()
+        .filter(|region| {
+            matches!(
+                region.kind,
+                FoldKind::Object | FoldKind::Array | FoldKind::Table
+            )
+        })
+        .map(FoldRegion::range)
+        .chain(index.sticky().scopes().iter().map(|scope| scope.range()))
+        .filter(|range| {
+            !syntax_errors
+                .iter()
+                .any(|error| intersects_diagnostic(range, error))
+        })
+        .collect();
+    scopes.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
+    scopes.dedup();
+    scopes
+}
+
+/// В скобочных форматах разделитель после доказанного закрытия не меняет
+/// уровень ряда. Любой иной посторонний текст либо синтаксическая ошибка
+/// за пределами контейнера оставляют этот ряд скрытым.
+fn certified_row_end(
+    text: &str,
+    format: SyntaxFormat,
+    scope_end: usize,
+    content_end: usize,
+    syntax_errors: &[&Range<usize>],
+) -> bool {
+    if content_end <= scope_end {
+        return true;
+    }
+    matches!(
+        format,
+        SyntaxFormat::Json | SyntaxFormat::Hocon | SyntaxFormat::Toml | SyntaxFormat::Snbt
+    ) && scope_end
+        .checked_sub(1)
+        .and_then(|at| text.as_bytes().get(at))
+        .is_some_and(|byte| matches!(byte, b'}' | b']'))
+        && text
+            .get(scope_end..content_end)
+            .is_some_and(|tail| tail.trim_matches([' ', '\t']) == ",")
+        && !syntax_errors
+            .iter()
+            .any(|error| intersects_diagnostic(&(scope_end..content_end), error))
+}
+
 fn calculate(
     text: &str,
     scalar_ranges: impl Iterator<Item = Range<usize>>,
     tokens: impl Iterator<Item = (Range<usize>, bool)>,
-    regions: Option<(&[FoldRegion], &[&Range<usize>])>,
+    partial: Option<(SyntaxFormat, &FoldIndex, &[&Range<usize>])>,
 ) -> IndentGuides {
     let mut scalars: Vec<_> = scalar_ranges.collect();
     scalars.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
@@ -596,21 +673,22 @@ fn calculate(
     let mut scalar_end = 0;
     let mut scalar_role = Role::IndentScalar;
     let mut tokens = tokens.peekable();
-    // Отсортированные невзаимопересекающиеся диапазоны; внешняя уже
-    // принятая коллекция покрывает вложенные. Движемся вместе со строками,
-    // не сканируя один и тот же префикс текста для каждой коллекции.
-    let syntax_errors = regions.map_or(&[][..], |(_, diagnostics)| diagnostics);
-    let mut regions_iter = regions
-        .into_iter()
-        .flat_map(|(regions, _)| regions)
-        .filter(|region| matches!(region.kind, FoldKind::Object | FoldKind::Array))
-        .map(FoldRegion::range)
-        .filter(|range| {
-            !syntax_errors
-                .iter()
-                .any(|error| intersects_diagnostic(range, error))
+    // Отсортированные границы обрабатываем вместе с физическими рядами.
+    // Если начало группы находится посреди недоказанного ряда, первая
+    // строка скрывается; вложенные строки сохраняют собственную геометрию.
+    let mut scopes = partial
+        .map_or_else(Vec::new, |(_, index, errors)| {
+            certified_scopes(index, errors)
         })
+        .into_iter()
         .peekable();
+    if partial.is_some() && scopes.peek().is_none() {
+        return IndentGuides {
+            partial: true,
+            ..IndentGuides::default()
+        };
+    }
+    let mut scope_start = 0;
     let mut scope_end = 0;
     let mut scope_id = 0u16;
     let mut lines = Vec::new();
@@ -623,22 +701,23 @@ fn calculate(
         let leading = leading(line);
         let spaces = leading.chars as usize;
         let token_start = offset + spaces;
-        let scope = if regions.is_some() {
+        let scope = if let Some((format, _, syntax_errors)) = partial {
             let line_end = offset + line.len();
-            while regions_iter
-                .peek()
-                .is_some_and(|range| range.start < line_end)
-            {
-                let range = regions_iter.next().unwrap();
-                // Не считаем доказанным целый ряд из-за корректного
-                // flow-элемента после постороннего текста на той же строке.
-                if range.start == token_start && range.start >= scope_end {
+            while scopes.peek().is_some_and(|range| range.start < line_end) {
+                let range = scopes.next().unwrap();
+                // Внешняя доказанная область покрывает вложенные;
+                // пересечения не соединяем и не продолжаем через границу.
+                if range.start >= scope_end {
                     scope_id += 1;
+                    scope_start = range.start;
                     scope_end = range.end;
                 }
             }
             let content_end = offset + line.trim_end_matches([' ', '\t']).len();
-            if offset < scope_end && content_end <= scope_end {
+            if offset < scope_end
+                && scope_start <= token_start
+                && certified_row_end(text, format, scope_end, content_end, syntax_errors)
+            {
                 scope_id
             } else {
                 0
@@ -670,7 +749,7 @@ fn calculate(
         let token = tokens
             .peek()
             .filter(|(range, _)| range.contains(&token_start));
-        let role = if regions.is_some() && scope == 0 {
+        let role = if partial.is_some() && scope == 0 {
             Role::Hidden
         } else if scalar_end > token_start {
             scalar_role
@@ -693,7 +772,7 @@ fn calculate(
         });
         offset += raw.len() + 1;
     }
-    IndentGuides::from_rows(lines, regions.is_some())
+    IndentGuides::from_rows(lines, partial.is_some())
 }
 
 impl IndentGuides {
@@ -965,6 +1044,163 @@ mod tests {
         assert!(columns(index, 3).is_empty());
         assert_eq!(columns(index, 13), vec![2]);
         assert!(index.guides.iter().all(|guide| guide.header >= 10));
+    }
+
+    const PARTIAL_JSON: &str = r#"{
+  "before": {
+    "list": [
+      1,
+      2
+    ]
+  },
+  "broken": ,
+  "after": {
+    "list": [
+      3,
+      4
+    ]
+  }
+}"#;
+
+    #[test]
+    fn json_partial_guides_keep_owned_collections_and_closing_comma() {
+        let index = guides(PARTIAL_JSON, "x.json");
+        assert!(index.partial);
+        for row in [3, 4, 10, 11] {
+            assert_eq!(columns(&index, row), vec![4, 2], "row={row}");
+        }
+        assert_eq!(index.rows[6].role, Role::Closing);
+        assert!(index.rows[6].scope > 0);
+        assert_eq!(index.rows[7].role, Role::Hidden);
+        assert!(columns(&index, 7).is_empty());
+        assert!(
+            index
+                .guides
+                .iter()
+                .all(|guide| guide.end <= 7 || guide.header >= 8)
+        );
+        // Проекция использует роли JSON; новая скобка в непроверенном
+        // ряду не разрешает сохранить зависимый от неё суффикс.
+        let doc = PreviewText::for_path(PARTIAL_JSON.into(), Path::new("x.json"));
+        let base = doc.metadata.indent_guides.as_ref().unwrap();
+        let same = doc.projected_for_test(PARTIAL_JSON.replace("broken", "broken2").into());
+        assert!(Arc::ptr_eq(
+            base,
+            same.metadata.indent_guides.as_ref().unwrap()
+        ));
+        let changed = doc.projected_for_test(PARTIAL_JSON.replace(": ,", ": {,").into());
+        let index = changed.indent_guides().unwrap();
+        assert_eq!(columns(index, 3), vec![4, 2]);
+        assert!(columns(index, 10).is_empty());
+        let changed = doc.projected_for_test(PARTIAL_JSON.replace(": ,", ": /*,").into());
+        let index = changed.indent_guides().unwrap();
+        assert_eq!(columns(index, 3), vec![4, 2]);
+        assert!(columns(index, 10).is_empty());
+    }
+
+    #[test]
+    fn certified_closing_comma_does_not_authorize_foreign_suffix() {
+        let format = SyntaxFormat::Json;
+        assert!(certified_row_end("},", format, 1, 2, &[]));
+        assert!(certified_row_end("}  ,", format, 1, 4, &[]));
+        assert!(!certified_row_end("},", format, 1, 2, &[&(1..2)]));
+        assert!(!certified_row_end("}, bad", format, 1, 6, &[]));
+        assert!(!certified_row_end("x,", format, 1, 2, &[]));
+    }
+
+    #[test]
+    fn toml_partial_guides_keep_independent_table_and_protect_multiline_scalar() {
+        let source = r#"[before]
+message = """
+  first
+        fake
+  third
+"""
+value = [
+  [
+    1,
+    2,
+  ],
+]
+[broken]
+oops = ]
+[after]
+value = [
+  [
+    3,
+    4,
+  ],
+]
+"#;
+        let index = guides(source, "x.toml");
+        assert!(index.partial);
+        assert!(columns(&index, 3).is_empty());
+        assert!(index.rows[3].role.scalar());
+        assert_eq!(columns(&index, 8), vec![2]);
+        assert_eq!(columns(&index, 9), vec![2]);
+        assert!(columns(&index, 12).is_empty());
+        assert!(columns(&index, 13).is_empty());
+        assert_eq!(columns(&index, 17), vec![2]);
+        assert_eq!(columns(&index, 18), vec![2]);
+        assert!(
+            index
+                .guides
+                .iter()
+                .all(|guide| guide.end <= 12 || guide.header >= 14)
+        );
+    }
+
+    #[test]
+    fn hocon_partial_guides_keep_both_sides_of_lexical_error_and_closed_prefix() {
+        let source = r#"before {
+  message = """first
+        fake
+    second"""
+  child {
+    x=1
+  }
+}
+broken = "bad\q"
+after {
+  child {
+    x=2
+  }
+}"#;
+        let index = guides(source, "x.conf");
+        assert!(index.partial);
+        assert!(columns(&index, 2).is_empty());
+        assert!(index.rows[2].role.scalar());
+        assert_eq!(columns(&index, 5), vec![2]);
+        assert!(columns(&index, 8).is_empty());
+        assert_eq!(columns(&index, 11), vec![2]);
+        let fatal = format!("{}\nbroken = ", &source[..source.find("\nbroken").unwrap()]);
+        let index = guides(&fatal, "x.conf");
+        assert!(index.partial);
+        assert_eq!(columns(&index, 5), vec![2]);
+        assert!(columns(&index, 8).is_empty());
+    }
+
+    #[test]
+    fn snbt_partial_guides_keep_closed_prefix_but_semantic_errors_keep_complete_geometry() {
+        let source =
+            "{\n  before: {\n    child: {\n      value: 1\n    }\n  },\n  broken: 'unclosed";
+        let analyze = |source: &str| {
+            SyntaxAnalysis::Snbt(crate::domain::snbt::editor_analysis(
+                source,
+                crate::domain::nbt::analyze_snbt(source),
+            ))
+        };
+        let index = IndentGuides::build(&analyze(source), source).unwrap();
+        assert!(index.partial);
+        // SNBT не утверждает владельца открывающего разделителя посреди
+        // ряда: непроверенный заголовок остаётся скрытым.
+        assert_eq!(index.rows[1].role, Role::Hidden);
+        assert_eq!(columns(&index, 3), vec![4]);
+        assert!(columns(&index, 6).is_empty());
+        let source = "{\n  before: {\n    child: {\n      value: [I; 4, 5L]\n    }\n  }\n}";
+        let index = IndentGuides::build(&analyze(source), source).unwrap();
+        assert!(!index.partial);
+        assert_eq!(columns(&index, 3), vec![4, 2]);
     }
 
     #[test]
