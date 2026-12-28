@@ -331,7 +331,7 @@ impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
                 Some(Diagnostic {
                     range: change.unchanged(error.range.clone())?,
                     kind: error.kind,
-                    reason: error.reason,
+                    reason: error.reason.clone(),
                 })
             })
             .collect();
