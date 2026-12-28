@@ -269,7 +269,7 @@ impl Studio {
             );
             let response = control_response(
                 ui,
-                "download-progress-stop",
+                ("download-progress-stop", task.widget_id()),
                 stop,
                 self.localization.text(Key::DownloadProgressCancel),
                 true,
