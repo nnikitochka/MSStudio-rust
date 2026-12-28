@@ -15,6 +15,7 @@ const MAX_MAPPING_DEPTH: usize = 16;
 const MAX_ANCESTRY_NODES: usize = 128;
 const PROBE_ENTRY: &str = "msstudio_completion_probe:";
 const PROBE_KEY_LEN: usize = PROBE_ENTRY.len() - 1;
+const MATERIAL_KEY: &str = "material";
 
 /// Диапазон заменяемого ключа и путь содержащего его mapping. Все
 /// координаты относятся к исходному UTF-8 тексту, а не к пробному CST.
@@ -118,10 +119,20 @@ pub fn material_value_context(source: &str, caret: usize) -> Option<YamlMaterial
     }
     let line = Line::at(source, caret)?;
     let leading = source.get(line.content..caret)?;
-    // Дешёвый предварительный отбор; принадлежность ключа подтверждает CST.
-    if !leading.contains("material") {
-        return None;
-    }
+    // Дешёвый предварительный отбор без копирования и смены координат UTF-8;
+    // точное имя ключа и принадлежность значения подтверждает CST.
+    let mut candidates = leading
+        .as_bytes()
+        .windows(MATERIAL_KEY.len())
+        .enumerate()
+        .rev()
+        .filter_map(|(offset, bytes)| {
+            bytes
+                .eq_ignore_ascii_case(MATERIAL_KEY.as_bytes())
+                .then_some(offset)
+        })
+        .peekable();
+    candidates.peek()?;
     let deadline = Instant::now() + PHASE_BUDGET;
     let mut parser = Parser::new();
     parser
@@ -133,15 +144,16 @@ pub fn material_value_context(source: &str, caret: usize) -> Option<YamlMaterial
     if root.has_error() {
         return None;
     }
-    for (offset, _) in leading.rmatch_indices("material").take(MAX_VISITED_NODES) {
+    for offset in candidates.take(MAX_VISITED_NODES) {
         if Instant::now() >= deadline {
             return None;
         }
         let start = line.content + offset;
-        let mut node = root.descendant_for_byte_range(start, start + "material".len())?;
+        let mut node = root.descendant_for_byte_range(start, start + MATERIAL_KEY.len())?;
         for _ in 0..MAX_ANCESTRY_NODES {
             if matches!(node.kind(), "block_mapping_pair" | "flow_pair") {
-                if let Some((key, "material")) = simple_pair_key(node, &input, true)
+                if let Some((key, name)) = simple_pair_key(node, &input, true)
+                    && name.eq_ignore_ascii_case(MATERIAL_KEY)
                     && key.byte_range().contains(&start)
                     && let Some(range) = material_range(node, key, source, caret, line.physical_end)
                     && material_ancestry(node, &input, deadline)
@@ -485,6 +497,15 @@ mod tests {
     fn material_value_context_preserves_scalar_and_separator() {
         for (input, token, prefix) in [
             ("material: DIA<caret>MOND # keep", "DIAMOND", "DIA"),
+            ("MATERIAL: diA<caret>xyz # keep", "diAxyz", "diA"),
+            ("Material: DIa<caret>", "DIa", "DIa"),
+            ("mAtErIaL: <caret>", "", ""),
+            ("material: DIRT\nMATERIAL: DI<caret>", "DI", "DI"),
+            ("'mAterial': 'di<caret>amond'", "diamond", "di"),
+            ("\"MATERIAL\": \"<caret>\"", "", ""),
+            ("items: {MaTeRiAl: DI<caret>A, count: 1}", "DIA", "DI"),
+            ("предметы: [ {MATERIAL: <caret>, count: 1} ]", "", ""),
+            ("items:\n  - mAtErIaL: D<caret>IA", "DIA", "D"),
             ("groups:\n  red:\n    material: <caret>\n", "", ""),
             ("groups:\r\n  material: <caret> # keep\r\n", "", ""),
             ("groups:\n  material: 'di<caret>amond'", "diamond", "di"),
@@ -509,7 +530,13 @@ mod tests {
             "materials: S<caret>",
             "item-material: S<caret>",
             "material_name: S<caret>",
-            "Material: S<caret>",
+            "MATERIALS: S<caret>",
+            "premAtErIaL: S<caret>",
+            "item-Material: S<caret>",
+            "materıal: S<caret>",
+            "# MATERIAL: S<caret>",
+            "text: 'MATERIAL: ST<caret>ONE'",
+            "MATERIAL: S<caret>\n'MATERIAL': DIRT",
             "# material: S<caret>",
             "text: 'material: ST<caret>ONE'",
             "text: |\n  material: ST<caret>ONE",

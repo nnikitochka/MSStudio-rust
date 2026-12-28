@@ -606,7 +606,10 @@ mod tests {
             panic!("exact active SDK manifest must win");
         };
         let provider = CompletionProvider::Extension(active);
-        assert!(provider.plan("material: S", 11).is_none());
+        for key in ["material", "MATERIAL", "Material", "mAtErIaL"] {
+            let text = format!("{key}: S");
+            assert!(provider.plan(&text, text.len()).is_none());
+        }
         let sdk = provider.plan("items:\n  DI", 11).unwrap();
         assert!(sdk.needs_colon && sdk.default_lowercase);
         assert!(matches!(
@@ -623,12 +626,13 @@ mod tests {
         registry.register(manifest()).unwrap();
         assert!(completion_provider(&registry, target, Some(&plugins)).is_none());
         assert!(completion_provider(&registry, relative, Some(&plugins)).is_none());
-        let value = CompletionProvider::MaterialValue
-            .plan("material: DiAM # keep", 12)
-            .unwrap();
-        assert!(!value.needs_colon && !value.default_lowercase);
-        assert_eq!(value.range, 10..14);
-        assert_eq!(value.prefix, "Di");
+        for key in ["material", "MATERIAL", "Material", "mAtErIaL"] {
+            let text = format!("{key}: DiAM # keep");
+            let value = CompletionProvider::MaterialValue.plan(&text, 12).unwrap();
+            assert!(!value.needs_colon && !value.default_lowercase);
+            assert_eq!(value.range, 10..14);
+            assert_eq!(value.prefix, "Di");
+        }
     }
 
     #[test]
