@@ -144,6 +144,43 @@ impl PinnedDir {
         self.child_with(name, FILE_CREATE, std::ptr::null())
     }
 
+    /// Новый только пользовательский каталог: не наследует общий доступ
+    /// к записи от выбранного тома. Содержимое наследует закрытый DACL.
+    pub(crate) fn create_private_child(&self, name: &OsStr) -> io::Result<Self> {
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+        };
+        struct Descriptor(*mut std::ffi::c_void);
+        impl Drop for Descriptor {
+            fn drop(&mut self) {
+                // SAFETY: память выделена ConvertStringSecurityDescriptorToSecurityDescriptorW.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = Descriptor(std::ptr::null_mut());
+        // SAFETY: SDDL с NUL, действительный выходной указатель.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor.0,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: descriptor владеет действительным DACL до возврата.
+        unsafe { self.create_child_with_security(name, descriptor.0.cast()) }
+    }
+
     /// SAFETY: descriptor должен указывать на валидный security descriptor
     /// в течение вызова. ACL применяется атомарно при создании.
     pub(crate) unsafe fn create_child_with_security(
