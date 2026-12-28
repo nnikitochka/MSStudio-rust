@@ -557,6 +557,9 @@ impl Studio {
         }
         self.reconcile_restart(context);
         self.reconcile_server_preflight(context);
+        // Отмена старого аудио выполняется сразу после переключения панели
+        // или сборки, ещё до следующей публикации результатов worker.
+        self.presentation.sync_resources_scope();
     }
 
     fn reconcile_restart(&mut self, context: &Context) {

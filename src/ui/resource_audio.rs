@@ -1,0 +1,254 @@
+//! Ленивые рабочие потоки каталога и единственного звукового эффекта.
+//! Создание Studio не запускает аудиоустройство, сеть, таймер или worker.
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    time::Duration,
+};
+
+use eframe::egui::Context;
+use msstudio_projects::resource_browser::{SoundCatalog, SoundError, SoundRepository};
+
+use crate::presentation::{Presentation, ResourceCatalogRequest, ResourcePlayRequest};
+
+struct CatalogJob {
+    request: ResourceCatalogRequest,
+    receiver: Receiver<Result<Option<SoundCatalog>, SoundError>>,
+}
+
+#[derive(Clone, Copy)]
+enum PlayEvent {
+    Started,
+    Finished(bool),
+}
+
+struct PlayJob {
+    request: ResourcePlayRequest,
+    volume: Arc<AtomicU8>,
+    receiver: Receiver<PlayEvent>,
+}
+
+#[derive(Default)]
+pub(super) struct Runtime {
+    catalogue: Option<CatalogJob>,
+    playback: Option<PlayJob>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(job) = &self.catalogue {
+            job.request.cancel.store(true, Ordering::Release);
+        }
+        if let Some(job) = &self.playback {
+            job.request.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Runtime {
+    pub(super) fn sync(&mut self, ctx: &Context, state: &mut Presentation) {
+        state.sync_resources_scope();
+        if let Some(job) = &self.catalogue {
+            if !state.resource_catalog_current(&job.request) {
+                job.request.cancel.store(true, Ordering::Release);
+            }
+            let result = match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(SoundError::Storage)),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let job = self.catalogue.take().unwrap();
+                state.complete_resource_catalog(&job.request, result);
+                ctx.request_repaint();
+            }
+        }
+        if let Some(job) = &self.playback {
+            if !state.resource_play_current(&job.request) {
+                job.request.cancel.store(true, Ordering::Release);
+            }
+            job.volume.store(state.resource_volume(), Ordering::Release);
+            let mut finished = None;
+            loop {
+                match job.receiver.try_recv() {
+                    Ok(PlayEvent::Started) => {
+                        state.resource_started(&job.request);
+                        ctx.request_repaint();
+                    }
+                    Ok(PlayEvent::Finished(failed)) => {
+                        finished = Some(failed);
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(true);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+            if let Some(failed) = finished {
+                let job = self.playback.take().unwrap();
+                state.resource_finished(&job.request, failed);
+                ctx.request_repaint();
+            }
+        }
+
+        // Отменённая работа завершается до следующей работы того же рода.
+        // Быстрые переключения не размножают сетевые потоки/аудиовыходы.
+        if self.catalogue.is_none()
+            && let Some(request) = state.take_resource_catalog_request()
+        {
+            self.load_catalog(ctx, state, request);
+        }
+        if self.playback.is_none()
+            && let Some(request) = state.take_resource_play_request()
+        {
+            self.play_sound(ctx, state, request);
+        }
+    }
+
+    fn load_catalog(
+        &mut self,
+        ctx: &Context,
+        state: &mut Presentation,
+        request: ResourceCatalogRequest,
+    ) {
+        let worker_request = request.clone();
+        let wake = ctx.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("msstudio-sound-catalog".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let repository = SoundRepository::local().ok_or(SoundError::Storage)?;
+                    if worker_request.refresh {
+                        repository
+                            .refresh(worker_request.version(), &worker_request.cancel)
+                            .map(Some)
+                    } else {
+                        repository.load(worker_request.version(), &worker_request.cancel)
+                    }
+                }))
+                .unwrap_or(Err(SoundError::Storage));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.catalogue = Some(CatalogJob { request, receiver });
+        } else {
+            state.complete_resource_catalog(&request, Err(SoundError::Storage));
+            ctx.request_repaint();
+        }
+    }
+
+    fn play_sound(
+        &mut self,
+        ctx: &Context,
+        state: &mut Presentation,
+        request: ResourcePlayRequest,
+    ) {
+        let worker_request = request.clone();
+        let volume = Arc::new(AtomicU8::new(state.resource_volume()));
+        let worker_volume = Arc::clone(&volume);
+        let wake = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("msstudio-sound-preview".into())
+            .spawn(move || {
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let Ok(file) = SoundRepository::local()
+                        .ok_or(SoundError::Storage)
+                        .and_then(|repository| {
+                            repository
+                                .open_preview(worker_request.preview(), &worker_request.cancel)
+                        })
+                    else {
+                        return !worker_request.cancel.load(Ordering::Acquire);
+                    };
+                    if worker_request.cancel.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    play(file, &worker_request.cancel, &worker_volume, || {
+                        let _ = sender.send(PlayEvent::Started);
+                        wake.request_repaint();
+                    })
+                }))
+                .unwrap_or(true);
+                let _ = sender.send(PlayEvent::Finished(failed));
+                wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.playback = Some(PlayJob {
+                request,
+                volume,
+                receiver,
+            });
+        } else {
+            state.resource_finished(&request, true);
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// true = ошибка, false = естественное окончание или явная отмена.
+/// Никакого сохранения декодированного образца; один поток Vorbis и
+/// ленивое системное устройство на время единственного preview.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn play(
+    file: std::fs::File,
+    cancel: &AtomicBool,
+    volume: &AtomicU8,
+    started: impl FnOnce(),
+) -> bool {
+    use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+    let Ok(source) = Decoder::new_vorbis(std::io::BufReader::new(file)) else {
+        return true;
+    };
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut output) = DeviceSinkBuilder::open_default_sink() else {
+        return true;
+    };
+    output.log_on_drop(false);
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let player = Player::connect_new(output.mixer());
+    let mut previous = volume.load(Ordering::Acquire);
+    player.set_volume(previous as f32 / 100.);
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    player.append(source.take_duration(Duration::from_secs(30)));
+    if cancel.load(Ordering::Acquire) {
+        player.stop();
+        return false;
+    }
+    started();
+    // Ограниченное ожидание только пока активна запись; после Stop/EOF
+    // уничтожаются очередь, декодер, File и сам системный аудиовыход.
+    while !player.empty() {
+        if cancel.load(Ordering::Acquire) {
+            player.stop();
+            break;
+        }
+        let current = volume.load(Ordering::Acquire);
+        if current != previous {
+            player.set_volume(current as f32 / 100.);
+            previous = current;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn play(_: std::fs::File, _: &AtomicBool, _: &AtomicU8, _: impl FnOnce()) -> bool {
+    true
+}

@@ -95,7 +95,8 @@ pub use projects::{
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::{ProjectListEntry, RootDialog};
 pub use resource_browser::{
-    ResourceAction, ResourceHandle, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
+    ResourceAction, ResourceCatalogRequest, ResourceHandle, ResourcePlayRequest, ResourceRow,
+    ResourceTab, ResourceVariantRow, ResourcesModel,
 };
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,

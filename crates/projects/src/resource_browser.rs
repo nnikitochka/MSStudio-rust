@@ -218,12 +218,19 @@ fn forbidden(id: &str) -> bool {
                 | "songs"
                 | "melody"
                 | "menu"
-                | "ambient"
-                | "ambience"
                 | "horn"
                 | "allay"
+                | "fanfare"
         )
     })
+}
+
+// Музыкальная заставка достижения не является обычным сигналом UI.
+fn musical_jingle(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:ui.toast.challenge_complete" | "ui/toast/challenge_complete"
+    )
 }
 
 fn effect_event(id: &str) -> bool {
@@ -231,9 +238,18 @@ fn effect_event(id: &str) -> bool {
         return false;
     };
     !forbidden(id)
-        && ["block.", "entity.", "item.", "ui.", "weather.", "enchant."]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        && !musical_jingle(id)
+        && [
+            "block.",
+            "entity.",
+            "item.",
+            "ui.",
+            "weather.",
+            "enchant.",
+            "particle.",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 fn effect_leaf(name: &str) -> bool {
@@ -244,6 +260,7 @@ fn effect_leaf(name: &str) -> bool {
         return false;
     };
     !forbidden(path)
+        && !musical_jingle(path)
         && [
             "block/",
             "entity/",
@@ -259,6 +276,11 @@ fn effect_leaf(name: &str) -> bool {
             "liquid/",
             "portal/",
             "minecart/",
+            "ambient/weather/",
+            "fireworks/",
+            "tile/piston/",
+            "enchant/thorns/",
+            "enchant/soulspeed/",
         ]
         .iter()
         .any(|prefix| path.starts_with(prefix))
@@ -292,6 +314,7 @@ impl Resolver<'_> {
         &mut self,
         id: &str,
         permitted: bool,
+        imitation_only: bool,
         depth: usize,
         output: &mut BTreeMap<String, Candidate>,
     ) -> Result<(), SoundError> {
@@ -314,7 +337,20 @@ impl Resolver<'_> {
                 continue;
             };
             if alias {
-                self.variants(&name, permitted && !excluded, depth + 1, output)?;
+                // Нотное событие imitation никогда не становится доступным.
+                // Но его точная ссылка на обычный звуковой эффект не
+                // превращает сам исходный эффект в музыку (например fuse).
+                let approved_imitation = (imitation_only
+                    || (depth == 0 && id.starts_with("minecraft:block.note_block.imitate.")))
+                    && !excluded
+                    && effect_event(&name);
+                self.variants(
+                    &name,
+                    permitted && !excluded,
+                    approved_imitation,
+                    depth + 1,
+                    output,
+                )?;
                 continue;
             }
             let Some(path) = asset_name(&name) else {
@@ -326,7 +362,12 @@ impl Resolver<'_> {
                 .filter(|asset| valid_asset(asset))
                 .cloned();
             let allowed = permitted && !excluded && effect_leaf(&path) && asset.is_some();
-            if !allowed && let Some(asset) = &asset {
+            let denied_only_as_imitation =
+                imitation_only && !excluded && effect_event(id) && effect_leaf(&path);
+            if !allowed
+                && !denied_only_as_imitation
+                && let Some(asset) = &asset
+            {
                 // Один объект, доступный через запрещённый псевдоним или
                 // классификацию, не сможет загружаться под другим именем.
                 self.blocked_hashes.insert(asset.hash.clone());
@@ -377,7 +418,7 @@ fn catalog(
     let mut events = Vec::with_capacity(definitions.len());
     for id in definitions.keys() {
         let mut output = BTreeMap::new();
-        resolver.variants(id, true, 0, &mut output)?;
+        resolver.variants(id, true, false, 0, &mut output)?;
         events.push((id, output));
     }
     let events = events
@@ -402,4 +443,143 @@ fn catalog(
         events,
         verified_in_process,
     })
+}
+
+/// Синтетическая метаинформация для проверок UI/состояния. Не авторизует
+/// сетевую загрузку: любая отсутствующая запись требует свежего каталога.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_catalog(version: &str) -> SoundCatalog {
+    let objects = BTreeMap::from([
+        (
+            "minecraft/sounds/random/eat1.ogg".into(),
+            Asset {
+                hash: "1".repeat(40),
+                size: 128,
+            },
+        ),
+        (
+            "minecraft/sounds/random/drink.ogg".into(),
+            Asset {
+                hash: "2".repeat(40),
+                size: 128,
+            },
+        ),
+    ]);
+    catalog(version, r#"{"entity.generic.eat":{"sounds":["random/eat1"]},"entity.generic.drink":{"sounds":["random/drink"]}}"#, &objects, false).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(marker: char) -> Asset {
+        Asset {
+            hash: marker.to_string().repeat(40),
+            size: 128,
+        }
+    }
+
+    #[test]
+    fn explicit_event_variants_copy_event_ids_and_never_resolve_music_aliases() {
+        let objects = BTreeMap::from([
+            ("minecraft/sounds/random/eat1.ogg".into(), object('1')),
+            ("minecraft/sounds/random/eat2.ogg".into(), object('2')),
+            ("minecraft/sounds/random/drink.ogg".into(), object('3')),
+            ("minecraft/sounds/random/fuse.ogg".into(), object('4')),
+            ("minecraft/sounds/music/menu.ogg".into(), object('5')),
+            ("minecraft/sounds/random/disguised.ogg".into(), object('5')),
+            (
+                "minecraft/sounds/ambient/weather/thunder.ogg".into(),
+                object('6'),
+            ),
+            (
+                "minecraft/sounds/mob/cat/stray_meow.ogg".into(),
+                object('7'),
+            ),
+            ("minecraft/sounds/random/stream.ogg".into(), object('8')),
+        ]);
+        let data = r#"{
+            "entity.generic.eat":{"sounds":["random/eat1","random/eat2","random/eat1"]},
+            "entity.generic.drink":{"sounds":["random/drink"]},
+            "entity.creeper.primed":{"sounds":["random/fuse"]},
+            "block.note_block.imitate.creeper":{"sounds":[{"name":"entity.creeper.primed","type":"event"}]},
+            "music.menu":{"sounds":["music/menu"]},
+            "entity.fake":{"sounds":[{"name":"music.menu","type":"event"},"random/disguised"]},
+            "entity.lightning_bolt.thunder":{"sounds":["ambient/weather/thunder"]},
+            "entity.cat.ambient":{"sounds":["mob/cat/stray_meow"]},
+            "entity.example.stream":{"sounds":[{"name":"random/stream","stream":true}]},
+            "entity.example.cycle":{"sounds":[{"name":"entity.example.cycle","type":"event"}]}
+        }"#;
+        let catalog = catalog("26.2", data, &objects, true).unwrap();
+        let eat = catalog.event("minecraft:entity.generic.eat").unwrap();
+        assert_eq!(eat.id.as_ref(), "minecraft:entity.generic.eat");
+        assert_eq!(eat.variants.len(), 2);
+        assert!(eat.available());
+        for id in [
+            "entity.generic.eat",
+            "entity.generic.drink",
+            "entity.creeper.primed",
+            "entity.lightning_bolt.thunder",
+            "entity.cat.ambient",
+        ] {
+            assert!(
+                catalog.preview(&format!("minecraft:{id}"), 0).is_some(),
+                "{id}"
+            );
+        }
+        for id in [
+            "block.note_block.imitate.creeper",
+            "music.menu",
+            "entity.fake",
+            "entity.example.stream",
+            "entity.example.cycle",
+        ] {
+            let id = format!("minecraft:{id}");
+            assert!(!catalog.event(&id).unwrap().available());
+            assert!(catalog.preview(&id, 0).is_none());
+        }
+        assert!(catalog.preview("minecraft:entity.generic.eat", 2).is_none());
+    }
+
+    #[test]
+    fn favorites_and_identifiers_are_bounded_canonical_nonpaths() {
+        assert!(valid_favorite_ids(&[
+            "minecraft:entity.generic.eat".into(),
+            "minecraft:entity.generic.drink".into()
+        ]));
+        for invalid in [
+            "entity.generic.eat",
+            "Minecraft:entity.generic.eat",
+            "minecraft:../music",
+            "minecraft:a//b",
+            "minecraft:a\\b",
+            "minecraft:a:b",
+            "minecraft:",
+        ] {
+            assert!(!valid_favorite_ids(&[invalid.into()]), "{invalid}");
+        }
+        assert!(!valid_favorite_ids(&vec![
+            "minecraft:entity.generic.eat"
+                .into();
+            2
+        ]));
+        assert!(
+            catalog(
+                "26.2",
+                r#"{"bad/../id":{"sounds":[]}}"#,
+                &BTreeMap::new(),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            catalog(
+                "26.2",
+                r#"{"same":{"sounds":[]},"minecraft:same":{"sounds":[]}}"#,
+                &BTreeMap::new(),
+                true
+            )
+            .is_err()
+        );
+    }
 }
