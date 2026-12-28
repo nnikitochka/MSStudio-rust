@@ -183,15 +183,38 @@ fn extensions_page(
     t: Localization,
     model: &SettingsModel<'_>,
     actions: &mut Vec<SettingsAction>,
+    viewport_height: f32,
 ) {
-    // Постоянная геометрия: переключение не сдвигает сам флажок.
     let restart = t.text(Key::SettingsExtensionsRestart);
-    if model.extensions_restart_required {
-        ui.label(restart);
-    } else {
-        ui.weak(restart);
+    let restart_height = ui
+        .painter()
+        .layout(
+            restart.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+            ui.available_width(),
+        )
+        .size()
+        .y;
+    let notice_first = model.extensions.is_empty()
+        || viewport_height
+            >= restart_height
+                + 2. * ui.spacing().item_spacing.y
+                + 8.
+                + metrics::DIALOG_CONTROL_HEIGHT;
+    let notice = |ui: &mut Ui| {
+        if model.extensions_restart_required {
+            ui.label(restart);
+        } else {
+            ui.weak(restart);
+        }
+    };
+    // Там, где подсказка вытеснила бы все флажки, ставим её под списком.
+    // Само изменение флажка не меняет порядок и высоту элементов.
+    if notice_first {
+        notice(ui);
+        ui.add_space(8.);
     }
-    ui.add_space(8.);
     if model.extensions.is_empty() {
         ui.weak(t.text(Key::SettingsExtensionsEmpty));
         return;
@@ -220,6 +243,9 @@ fn extensions_page(
             }));
             ui.separator();
         });
+    }
+    if !notice_first {
+        notice(ui);
     }
 }
 
@@ -519,7 +545,9 @@ impl Studio {
                         actions.push(SettingsAction::ResetSearch);
                     }
                 }
-                let nav_rect = side.with_min_y((search.bottom() + 10.).min(side.bottom()));
+                let nav_height = NAV_PAGES.len() as f32 * metrics::TREE_ROW_HEIGHT;
+                let nav_gap = (side.bottom() - search.bottom() - nav_height).clamp(0., 10.);
+                let nav_rect = side.with_min_y((search.bottom() + nav_gap).min(side.bottom()));
                 let mut navigation = section(
                     ui,
                     id.with("navigation"),
@@ -774,12 +802,15 @@ impl Studio {
                     modal_action::dialog_style(&mut page);
                     modal_action::title(&mut page, t.text(Key::SettingsExtensions));
                     page.separator();
+                    let viewport_height = page.available_height();
                     ScrollArea::vertical()
                         .id_salt(id.with("extensions-scroll"))
-                        .max_height(page.available_height())
+                        .max_height(viewport_height)
                         .min_scrolled_height(0.)
                         .auto_shrink([false, true])
-                        .show_island(&mut page, |ui| extensions_page(ui, t, &model, &mut actions));
+                        .show_island(&mut page, |ui| {
+                            extensions_page(ui, t, &model, &mut actions, viewport_height);
+                        });
                 } else {
                     text(
                         ui.painter(),

@@ -199,7 +199,7 @@ impl Studio {
     }
 }
 
-const RESIZE_EDGE: f32 = 4.0;
+pub(in crate::ui) const RESIZE_EDGE: f32 = 4.0;
 
 #[derive(Clone, Copy)]
 struct ResizeRegion {

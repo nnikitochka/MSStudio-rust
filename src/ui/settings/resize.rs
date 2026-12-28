@@ -92,14 +92,22 @@ struct Limits {
 
 impl Limits {
     fn new(viewport: Rect, frame: Vec2) -> Self {
-        let bounds = viewport.shrink2(INSET.min(viewport.size() / 4.));
+        let inset = INSET.min(viewport.size() / 4.);
+        let bounds = viewport.shrink2(inset);
         // Нативный заголовок сохраняет управление даже под модалью:
         // внутренние зоны захвата не должны пересекать его хитбоксы.
         let top = bounds
             .top()
             .max((viewport.top() + metrics::HEADER_HEIGHT + 1.).min(viewport.center().y));
+        // В тесном окне используем свободное место между диалогом и
+        // нативной нижней зоной захвата, не сжимая содержимое раньше времени.
+        let min_bottom = (crate::ui::window::RESIZE_EDGE + 1.).min(inset.y);
+        let bottom = (viewport.bottom() - top - f32::from(SettingsWindowSize::MIN[1]) - frame.y)
+            .clamp(min_bottom, inset.y);
         Self {
-            bounds: bounds.with_min_y(top),
+            bounds: bounds
+                .with_min_y(top)
+                .with_max_y(viewport.bottom() - bottom),
             center: viewport.center(),
             frame,
         }
