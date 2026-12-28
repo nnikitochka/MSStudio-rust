@@ -21,6 +21,7 @@ use eframe::egui::{
 use msstudio::appearance::{AppearanceScale, ColorPreviewFont, InterfaceFont, MonoFont};
 
 mod keymap;
+mod storage;
 pub(super) use keymap::take_keymap_capture;
 
 fn dialog_id() -> Id {
@@ -50,11 +51,12 @@ const FOOTER_MARGIN: f32 = 16.;
 const HEADER_HEIGHT: f32 = 38.;
 const NAV_ROW_MARGIN: f32 = 8.;
 const NAV_LABEL_INSET: f32 = 8.;
-const NAV_PAGES: [(SettingsPage, Key); 4] = [
+const NAV_PAGES: [(SettingsPage, Key); 5] = [
     (SettingsPage::Appearance, Key::SettingsAppearance),
     (SettingsPage::Keymap, Key::SettingsKeymap),
     (SettingsPage::ColorPreview, Key::SettingsColorPreview),
     (SettingsPage::Extensions, Key::SettingsExtensions),
+    (SettingsPage::Storage, Key::SettingsStorage),
 ];
 
 fn preferred_side_width(ui: &Ui, t: Localization) -> f32 {
@@ -397,6 +399,8 @@ impl Studio {
     ) -> Vec<SettingsAction> {
         let t = self.localization;
         let palette = self.palette;
+        let confirmation = model.storage.confirmation;
+        let frozen = confirmation.is_some();
         let id = dialog_id();
         let ctx = ui.ctx();
         let frame = Frame::popup(ui.style()).inner_margin(0);
@@ -412,7 +416,7 @@ impl Studio {
             frame.total_margin().sum(),
         );
         let mut actions = Vec::new();
-        if let Some(commit) = geometry.commit {
+        if !frozen && let Some(commit) = geometry.commit {
             actions.push(match commit {
                 geometry::Commit::Window { size, position } => {
                     SettingsAction::WindowGeometry { size, position }
@@ -420,475 +424,488 @@ impl Studio {
                 geometry::Commit::Sidebar(width) => SettingsAction::ResizeSidebar(width),
             });
         }
-        geometry.suppress_confirmation(ctx);
-        let result = modal_action::show(
-            Modal::new(id).area(geometry.area(id)).frame(frame),
-            ctx,
-            Some(id),
-            Fields::Preserve,
-            |ui, primary| {
-                let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
-                let handles = frame.outer_rect(rect);
-                ui.set_clip_rect(ui.clip_rect().intersect(handles));
-                #[cfg(test)]
-                crate::ui::test_support::ui_lab::observe::region(ui, "workbench.settings", rect);
-                let SettingsLayout {
-                    header,
-                    footer,
-                    side,
-                    divider,
-                    main,
-                    buttons,
-                } = settings_layout(rect, geometry.sidebar.expect("В настройках есть категории"));
-                text(
-                    ui.painter(),
-                    header.left_center() + vec2(16., 0.),
-                    Align2::LEFT_CENTER,
-                    t.text(Key::SettingsTitle),
-                    15.,
-                    palette.primary,
+        if !frozen {
+            geometry.suppress_confirmation(ctx);
+        }
+        let modal = Modal::new(id).area(geometry.area(id)).frame(frame);
+        let content = |ui: &mut Ui, primary: &mut modal_action::Primary| {
+            let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+            let handles = frame.outer_rect(rect);
+            ui.set_clip_rect(ui.clip_rect().intersect(handles));
+            #[cfg(test)]
+            crate::ui::test_support::ui_lab::observe::region(ui, "workbench.settings", rect);
+            let SettingsLayout {
+                header,
+                footer,
+                side,
+                divider,
+                main,
+                buttons,
+            } = settings_layout(rect, geometry.sidebar.expect("В настройках есть категории"));
+            text(
+                ui.painter(),
+                header.left_center() + vec2(16., 0.),
+                Align2::LEFT_CENTER,
+                t.text(Key::SettingsTitle),
+                15.,
+                palette.primary,
+            );
+            for y in [header.bottom(), footer.top()] {
+                ui.painter().line_segment(
+                    [pos2(rect.left(), y), pos2(rect.right(), y)],
+                    Stroke::new(1., color(palette.outline)),
                 );
-                for y in [header.bottom(), footer.top()] {
-                    ui.painter().line_segment(
-                        [pos2(rect.left(), y), pos2(rect.right(), y)],
-                        Stroke::new(1., color(palette.outline)),
-                    );
-                }
-                ui.painter().rect_filled(side, 0., color(palette.island));
-                super::widgets::vertical_splitter_line(ui, divider, &palette);
-                let search = Rect::from_min_max(
-                    side.left_top() + vec2(10., 10.),
-                    pos2(
-                        side.right() - 10.,
-                        side.top() + 10. + metrics::DIALOG_CONTROL_HEIGHT,
-                    ),
-                );
-                let mut query = model.query.to_owned();
-                let editing = search
-                    .with_min_x(search.left() + 27.)
-                    .with_max_x(search.right() - if query.is_empty() { 7. } else { 23. });
-                ui.painter()
-                    .rect_filled(search, metrics::CONTROL_RADIUS, color(palette.alternate));
+            }
+            ui.painter().rect_filled(side, 0., color(palette.island));
+            super::widgets::vertical_splitter_line(ui, divider, &palette);
+            let search = Rect::from_min_max(
+                side.left_top() + vec2(10., 10.),
+                pos2(
+                    side.right() - 10.,
+                    side.top() + 10. + metrics::DIALOG_CONTROL_HEIGHT,
+                ),
+            );
+            let mut query = model.query.to_owned();
+            let editing = search
+                .with_min_x(search.left() + 27.)
+                .with_max_x(search.right() - if query.is_empty() { 7. } else { 23. });
+            ui.painter()
+                .rect_filled(search, metrics::CONTROL_RADIUS, color(palette.alternate));
+            glyph(
+                ui.painter(),
+                Icon::Search,
+                search.left_center() + vec2(14., 0.),
+                16.,
+                palette.muted,
+            );
+            let mut search_ui = section(
+                ui,
+                id.with("search-field"),
+                editing,
+                Layout::top_down(Align::Min),
+            );
+            search_ui.visuals_mut().text_cursor.blink = false;
+            let response = search_ui.put(
+                editing,
+                TextEdit::singleline(&mut query)
+                    .id(id.with("search"))
+                    .hint_text(t.text(Key::SettingsSearch))
+                    .frame(Frame::NONE)
+                    .margin(0)
+                    .align(Align2::LEFT_CENTER)
+                    .desired_width(editing.width())
+                    .min_size(editing.size())
+                    .char_limit(256),
+            );
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::response(
+                &search_ui,
+                "settings.search",
+                &response,
+            );
+            let border = if response.has_focus() {
+                palette.accent
+            } else {
+                palette.toolbar_border
+            };
+            ui.painter().rect_stroke(
+                search,
+                metrics::CONTROL_RADIUS,
+                Stroke::new(1., color(border)),
+                StrokeKind::Inside,
+            );
+            if !frozen && model.focus_search {
+                response.request_focus();
+                actions.push(SettingsAction::SearchFocused);
+            }
+            if response.changed() {
+                actions.push(SettingsAction::Search(query));
+            }
+            if !model.query.is_empty() {
+                let clear = search.with_min_x(editing.right());
+                let response = ui.interact(clear, id.with("clear"), Sense::click());
                 glyph(
                     ui.painter(),
-                    Icon::Search,
-                    search.left_center() + vec2(14., 0.),
-                    16.,
-                    palette.muted,
+                    Icon::X,
+                    clear.center(),
+                    14.,
+                    if response.hovered() {
+                        palette.primary
+                    } else {
+                        palette.muted
+                    },
                 );
-                let mut search_ui = section(
-                    ui,
-                    id.with("search-field"),
-                    editing,
-                    Layout::top_down(Align::Min),
-                );
-                search_ui.visuals_mut().text_cursor.blink = false;
-                let response = search_ui.put(
-                    editing,
-                    TextEdit::singleline(&mut query)
-                        .id(id.with("search"))
-                        .hint_text(t.text(Key::SettingsSearch))
-                        .frame(Frame::NONE)
-                        .margin(0)
-                        .align(Align2::LEFT_CENTER)
-                        .desired_width(editing.width())
-                        .min_size(editing.size())
-                        .char_limit(256),
-                );
-                #[cfg(test)]
-                super::test_support::ui_lab::observe::response(
-                    &search_ui,
-                    "settings.search",
-                    &response,
-                );
-                let border = if response.has_focus() {
-                    palette.accent
-                } else {
-                    palette.toolbar_border
-                };
-                ui.painter().rect_stroke(
-                    search,
-                    metrics::CONTROL_RADIUS,
-                    Stroke::new(1., color(border)),
-                    StrokeKind::Inside,
-                );
-                if model.focus_search {
-                    response.request_focus();
-                    actions.push(SettingsAction::SearchFocused);
+                if response
+                    .on_hover_text(t.text(Key::SettingsClearSearch))
+                    .clicked()
+                {
+                    actions.push(SettingsAction::ResetSearch);
                 }
-                if response.changed() {
-                    actions.push(SettingsAction::Search(query));
-                }
-                if !model.query.is_empty() {
-                    let clear = search.with_min_x(editing.right());
-                    let response = ui.interact(clear, id.with("clear"), Sense::click());
-                    glyph(
-                        ui.painter(),
-                        Icon::X,
-                        clear.center(),
-                        14.,
-                        if response.hovered() {
-                            palette.primary
-                        } else {
-                            palette.muted
-                        },
-                    );
-                    if response
-                        .on_hover_text(t.text(Key::SettingsClearSearch))
-                        .clicked()
-                    {
-                        actions.push(SettingsAction::ResetSearch);
-                    }
-                }
-                let nav_height = NAV_PAGES.len() as f32 * metrics::TREE_ROW_HEIGHT;
-                let nav_gap = (side.bottom() - search.bottom() - nav_height).clamp(0., 10.);
-                let nav_rect = side.with_min_y((search.bottom() + nav_gap).min(side.bottom()));
-                let mut navigation = section(
-                    ui,
-                    id.with("navigation"),
-                    nav_rect,
-                    Layout::top_down(Align::Min),
-                );
-                ScrollArea::vertical()
-                    .id_salt(id.with("navigation-scroll"))
-                    .max_height(nav_rect.height())
-                    .min_scrolled_height(0.)
-                    .auto_shrink([false, false])
-                    .show_island(&mut navigation, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        for ((page, label), visible) in NAV_PAGES.into_iter().zip([
-                            model.matches_appearance,
-                            model.matches_keymap,
-                            model.matches_color_preview,
-                            model.matches_extensions,
-                        ]) {
-                            if !visible {
-                                continue;
-                            }
-                            let (slot, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), metrics::TREE_ROW_HEIGHT),
-                                Sense::hover(),
-                            );
-                            let row = slot.shrink2(vec2(NAV_ROW_MARGIN.min(slot.width() / 4.), 0.));
-                            let response =
-                                ui.interact(row, id.with(("page", page)), Sense::click());
-                            #[cfg(test)]
-                            if page == SettingsPage::ColorPreview {
-                                super::test_support::ui_lab::observe::response(
-                                    ui,
-                                    "settings.color-preview.page",
-                                    &response,
-                                );
-                            }
-                            #[cfg(test)]
-                            if page == SettingsPage::Keymap {
-                                super::test_support::ui_lab::observe::response(
-                                    ui,
-                                    "settings.keymap.page",
-                                    &response,
-                                );
-                            }
-                            #[cfg(test)]
-                            if page == SettingsPage::Extensions {
-                                super::test_support::ui_lab::observe::response(
-                                    ui,
-                                    "settings.extensions.page",
-                                    &response,
-                                );
-                            }
-                            if model.page == Some(page) || response.hovered() {
-                                ui.painter().rect_filled(
-                                    row,
-                                    metrics::CONTROL_RADIUS,
-                                    color(if model.page == Some(page) {
-                                        palette.selection
-                                    } else {
-                                        palette.row_hover
-                                    }),
-                                );
-                            }
-                            let label = t.text(label);
-                            let label_rect = row.shrink2(vec2(NAV_LABEL_INSET, 0.));
-                            let tint = color(palette.primary);
-                            let galley = nav_label(ui, label, label_rect.width(), tint);
-                            ui.painter().with_clip_rect(label_rect).galley(
-                                label_rect.left_center() - vec2(0., galley.size().y / 2.),
-                                galley,
-                                tint,
-                            );
-                            response.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::Role::Tab,
-                                    ui.is_enabled(),
-                                    model.page == Some(page),
-                                    label,
-                                )
-                            });
-                            if response.on_hover_text(label).clicked() {
-                                actions.push(SettingsAction::Page(page));
-                            }
+            }
+            let nav_height = NAV_PAGES.len() as f32 * metrics::TREE_ROW_HEIGHT;
+            let nav_gap = (side.bottom() - search.bottom() - nav_height).clamp(0., 10.);
+            let nav_rect = side.with_min_y((search.bottom() + nav_gap).min(side.bottom()));
+            let mut navigation = section(
+                ui,
+                id.with("navigation"),
+                nav_rect,
+                Layout::top_down(Align::Min),
+            );
+            ScrollArea::vertical()
+                .id_salt(id.with("navigation-scroll"))
+                .max_height(nav_rect.height())
+                .min_scrolled_height(0.)
+                .auto_shrink([false, false])
+                .show_island(&mut navigation, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    for ((page, label), visible) in NAV_PAGES.into_iter().zip([
+                        model.matches_appearance,
+                        model.matches_keymap,
+                        model.matches_color_preview,
+                        model.matches_extensions,
+                        model.matches_storage,
+                    ]) {
+                        if !visible {
+                            continue;
                         }
-                    });
-                let page_rect = main.shrink2(vec2(20., 16.).min(main.size() / 4.));
-                if model.page == Some(SettingsPage::Appearance) {
-                    let mut page = section(
-                        ui,
-                        id.with("appearance"),
-                        page_rect,
-                        Layout::top_down(Align::Min),
-                    );
-                    modal_action::dialog_style(&mut page);
-                    modal_action::title(&mut page, t.text(Key::SettingsAppearance));
-                    page.separator();
-                    ScrollArea::vertical()
-                        .id_salt(id.with("appearance-scroll"))
-                        .max_height(page.available_height())
-                        .min_scrolled_height(0.)
-                        .auto_shrink([false, true])
-                        .show_island(&mut page, |ui| {
-                            field(ui, t.text(Key::SettingsTheme), |ui, width| {
-                                ui.add_enabled_ui(false, |ui| {
-                                    settings_combo("theme", width)
-                                        .selected_text(t.text(Key::SettingsThemeValue))
-                                        .show_ui(ui, |_| {});
-                                })
-                                .response
-                                .on_hover_text(t.text(Key::SettingsOnlyTheme));
-                            });
-                            field(ui, t.text(Key::SettingsLanguage), |ui, width| {
-                                ui.add_enabled_ui(false, |ui| {
-                                    settings_combo("language", width)
-                                        .selected_text(t.text(Key::SettingsLanguageValue))
-                                        .show_ui(ui, |_| {});
-                                })
-                                .response
-                                .on_hover_text(t.text(Key::SettingsOnlyLanguage));
-                            });
-                            field(ui, t.text(Key::SettingsInterfaceFont), |ui, width| {
-                                settings_combo("interface-font", width)
-                                    .selected_text(
-                                        t.text(interface_key(model.draft.interface_font)),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for font in
-                                            [InterfaceFont::Inter, InterfaceFont::UbuntuLight]
-                                        {
-                                            if ui
-                                                .selectable_label(
-                                                    model.draft.interface_font == font,
-                                                    t.text(interface_key(font)),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(SettingsAction::InterfaceFont(font));
-                                            }
-                                        }
-                                    });
-                            });
-                            field(ui, t.text(Key::SettingsMonoFont), |ui, width| {
-                                settings_combo("mono-font", width)
-                                    .selected_text(t.text(mono_key(model.draft.mono_font)))
-                                    .show_ui(ui, |ui| {
-                                        for font in [MonoFont::JetBrainsMono, MonoFont::Hack] {
-                                            if ui
-                                                .selectable_label(
-                                                    model.draft.mono_font == font,
-                                                    t.text(mono_key(font)),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(SettingsAction::MonoFont(font));
-                                            }
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(t.text(Key::SettingsMonoHint));
-                            });
-                            field(ui, t.text(Key::SettingsScale), |ui, width| {
-                                settings_combo("scale", width)
-                                    .selected_text(format!("{}%", model.draft.scale.percent()))
-                                    .show_ui(ui, |ui| {
-                                        for scale in AppearanceScale::ALL {
-                                            if ui
-                                                .selectable_label(
-                                                    model.draft.scale == scale,
-                                                    format!("{}%", scale.percent()),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(SettingsAction::Scale(scale));
-                                            }
-                                        }
-                                    });
-                            });
-                            field(ui, t.text(Key::SettingsEditorScale), |ui, width| {
-                                settings_combo("editor-scale", width)
-                                    .selected_text(format!(
-                                        "{}%",
-                                        model.draft.editor_scale.percent()
-                                    ))
-                                    .show_ui(ui, |ui| {
-                                        for scale in AppearanceScale::ALL {
-                                            if ui
-                                                .selectable_label(
-                                                    model.draft.editor_scale == scale,
-                                                    format!("{}%", scale.percent()),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(SettingsAction::EditorScale(scale));
-                                            }
-                                        }
-                                    });
-                            });
-                            let mut highlight = model.draft.highlight_selection_occurrences;
-                            if ui
-                                .checkbox(
-                                    &mut highlight,
-                                    t.text(Key::SettingsHighlightSelectionOccurrences),
-                                )
-                                .changed()
-                            {
-                                actions
-                                    .push(SettingsAction::HighlightSelectionOccurrences(highlight));
-                            }
-                            let mut group = model.draft.group_numeric_literals;
-                            if ui
-                                .checkbox(&mut group, t.text(Key::SettingsGroupNumericLiterals))
-                                .changed()
-                            {
-                                actions.push(SettingsAction::GroupNumericLiterals(group));
-                            }
-                        });
-                } else if model.page == Some(SettingsPage::ColorPreview) {
-                    let mut page = section(
-                        ui,
-                        id.with("color-preview"),
-                        page_rect,
-                        Layout::top_down(Align::Min),
-                    );
-                    modal_action::dialog_style(&mut page);
-                    modal_action::title(&mut page, t.text(Key::SettingsColorPreview));
-                    page.separator();
-                    ScrollArea::vertical()
-                        .id_salt(id.with("color-preview-scroll"))
-                        .max_height(page.available_height())
-                        .min_scrolled_height(0.)
-                        .auto_shrink([false, true])
-                        .show_island(&mut page, |ui| {
-                            color_preview_page(
+                        let (slot, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), metrics::TREE_ROW_HEIGHT),
+                            Sense::hover(),
+                        );
+                        let row = slot.shrink2(vec2(NAV_ROW_MARGIN.min(slot.width() / 4.), 0.));
+                        let response = ui.interact(row, id.with(("page", page)), Sense::click());
+                        #[cfg(test)]
+                        if page == SettingsPage::ColorPreview {
+                            super::test_support::ui_lab::observe::response(
                                 ui,
-                                t,
-                                palette,
-                                &model,
-                                &mut actions,
-                                &self.color_preview.progress,
+                                "settings.color-preview.page",
+                                &response,
+                            );
+                        }
+                        #[cfg(test)]
+                        if page == SettingsPage::Keymap {
+                            super::test_support::ui_lab::observe::response(
+                                ui,
+                                "settings.keymap.page",
+                                &response,
+                            );
+                        }
+                        #[cfg(test)]
+                        if page == SettingsPage::Extensions {
+                            super::test_support::ui_lab::observe::response(
+                                ui,
+                                "settings.extensions.page",
+                                &response,
+                            );
+                        }
+                        #[cfg(test)]
+                        if page == SettingsPage::Storage {
+                            super::test_support::ui_lab::observe::response(
+                                ui,
+                                "settings.storage.page",
+                                &response,
+                            );
+                        }
+                        if model.page == Some(page) || response.hovered() {
+                            ui.painter().rect_filled(
+                                row,
+                                metrics::CONTROL_RADIUS,
+                                color(if model.page == Some(page) {
+                                    palette.selection
+                                } else {
+                                    palette.row_hover
+                                }),
+                            );
+                        }
+                        let label = t.text(label);
+                        let label_rect = row.shrink2(vec2(NAV_LABEL_INSET, 0.));
+                        let tint = color(palette.primary);
+                        let galley = nav_label(ui, label, label_rect.width(), tint);
+                        ui.painter().with_clip_rect(label_rect).galley(
+                            label_rect.left_center() - vec2(0., galley.size().y / 2.),
+                            galley,
+                            tint,
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Tab,
+                                ui.is_enabled(),
+                                model.page == Some(page),
+                                label,
                             )
                         });
-                } else if model.page == Some(SettingsPage::Keymap) {
-                    let mut page = section(
-                        ui,
-                        id.with("keymap"),
-                        page_rect,
-                        Layout::top_down(Align::Min),
-                    );
-                    modal_action::dialog_style(&mut page);
-                    keymap::page(&mut page, t, palette, &model, &mut actions);
-                } else if model.page == Some(SettingsPage::Extensions) {
-                    let mut page = section(
-                        ui,
-                        id.with("extensions"),
-                        page_rect,
-                        Layout::top_down(Align::Min),
-                    );
-                    modal_action::dialog_style(&mut page);
-                    modal_action::title(&mut page, t.text(Key::SettingsExtensions));
-                    page.separator();
-                    let viewport_height = page.available_height();
-                    ScrollArea::vertical()
-                        .id_salt(id.with("extensions-scroll"))
-                        .max_height(viewport_height)
-                        .min_scrolled_height(0.)
-                        .auto_shrink([false, true])
-                        .show_island(&mut page, |ui| {
-                            extensions_page(ui, t, &model, &mut actions, viewport_height);
+                        if response.on_hover_text(label).clicked() {
+                            actions.push(SettingsAction::Page(page));
+                        }
+                    }
+                });
+            let page_rect = main.shrink2(vec2(20., 16.).min(main.size() / 4.));
+            if model.page == Some(SettingsPage::Appearance) {
+                let mut page = section(
+                    ui,
+                    id.with("appearance"),
+                    page_rect,
+                    Layout::top_down(Align::Min),
+                );
+                modal_action::dialog_style(&mut page);
+                modal_action::title(&mut page, t.text(Key::SettingsAppearance));
+                page.separator();
+                ScrollArea::vertical()
+                    .id_salt(id.with("appearance-scroll"))
+                    .max_height(page.available_height())
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, true])
+                    .show_island(&mut page, |ui| {
+                        field(ui, t.text(Key::SettingsTheme), |ui, width| {
+                            ui.add_enabled_ui(false, |ui| {
+                                settings_combo("theme", width)
+                                    .selected_text(t.text(Key::SettingsThemeValue))
+                                    .show_ui(ui, |_| {});
+                            })
+                            .response
+                            .on_hover_text(t.text(Key::SettingsOnlyTheme));
                         });
-                } else {
-                    text(
-                        ui.painter(),
-                        main.center(),
-                        Align2::CENTER_CENTER,
-                        t.text(Key::SettingsNoResults),
-                        metrics::BODY_SIZE,
-                        palette.muted,
-                    );
-                }
-                let mut controls =
-                    section(ui, id.with("footer"), footer, Layout::top_down(Align::Min));
-                modal_action::dialog_style(&mut controls);
-                // All three actions occupy identical, explicitly reserved
-                // rectangles. The compact layout reflows instead of clipping.
-                let [ok, cancel, apply] = buttons;
-                let mut ok_ui = section(
-                    &mut controls,
-                    "ok",
-                    ok,
-                    Layout::left_to_right(Align::Center),
+                        field(ui, t.text(Key::SettingsLanguage), |ui, width| {
+                            ui.add_enabled_ui(false, |ui| {
+                                settings_combo("language", width)
+                                    .selected_text(t.text(Key::SettingsLanguageValue))
+                                    .show_ui(ui, |_| {});
+                            })
+                            .response
+                            .on_hover_text(t.text(Key::SettingsOnlyLanguage));
+                        });
+                        field(ui, t.text(Key::SettingsInterfaceFont), |ui, width| {
+                            settings_combo("interface-font", width)
+                                .selected_text(t.text(interface_key(model.draft.interface_font)))
+                                .show_ui(ui, |ui| {
+                                    for font in [InterfaceFont::Inter, InterfaceFont::UbuntuLight] {
+                                        if ui
+                                            .selectable_label(
+                                                model.draft.interface_font == font,
+                                                t.text(interface_key(font)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::InterfaceFont(font));
+                                        }
+                                    }
+                                });
+                        });
+                        field(ui, t.text(Key::SettingsMonoFont), |ui, width| {
+                            settings_combo("mono-font", width)
+                                .selected_text(t.text(mono_key(model.draft.mono_font)))
+                                .show_ui(ui, |ui| {
+                                    for font in [MonoFont::JetBrainsMono, MonoFont::Hack] {
+                                        if ui
+                                            .selectable_label(
+                                                model.draft.mono_font == font,
+                                                t.text(mono_key(font)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::MonoFont(font));
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(t.text(Key::SettingsMonoHint));
+                        });
+                        field(ui, t.text(Key::SettingsScale), |ui, width| {
+                            settings_combo("scale", width)
+                                .selected_text(format!("{}%", model.draft.scale.percent()))
+                                .show_ui(ui, |ui| {
+                                    for scale in AppearanceScale::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                model.draft.scale == scale,
+                                                format!("{}%", scale.percent()),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::Scale(scale));
+                                        }
+                                    }
+                                });
+                        });
+                        field(ui, t.text(Key::SettingsEditorScale), |ui, width| {
+                            settings_combo("editor-scale", width)
+                                .selected_text(format!("{}%", model.draft.editor_scale.percent()))
+                                .show_ui(ui, |ui| {
+                                    for scale in AppearanceScale::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                model.draft.editor_scale == scale,
+                                                format!("{}%", scale.percent()),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::EditorScale(scale));
+                                        }
+                                    }
+                                });
+                        });
+                        let mut highlight = model.draft.highlight_selection_occurrences;
+                        if ui
+                            .checkbox(
+                                &mut highlight,
+                                t.text(Key::SettingsHighlightSelectionOccurrences),
+                            )
+                            .changed()
+                        {
+                            actions.push(SettingsAction::HighlightSelectionOccurrences(highlight));
+                        }
+                        let mut group = model.draft.group_numeric_literals;
+                        if ui
+                            .checkbox(&mut group, t.text(Key::SettingsGroupNumericLiterals))
+                            .changed()
+                        {
+                            actions.push(SettingsAction::GroupNumericLiterals(group));
+                        }
+                    });
+            } else if model.page == Some(SettingsPage::ColorPreview) {
+                let mut page = section(
+                    ui,
+                    id.with("color-preview"),
+                    page_rect,
+                    Layout::top_down(Align::Min),
                 );
-                if primary.sized_button(&mut ok_ui, t.text(Key::SettingsOk), true, ok.size()) {
-                    actions.push(SettingsAction::Ok);
-                }
-                let mut cancel_ui = section(
-                    &mut controls,
-                    "cancel",
-                    cancel,
-                    Layout::left_to_right(Align::Center),
+                modal_action::dialog_style(&mut page);
+                modal_action::title(&mut page, t.text(Key::SettingsColorPreview));
+                page.separator();
+                ScrollArea::vertical()
+                    .id_salt(id.with("color-preview-scroll"))
+                    .max_height(page.available_height())
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, true])
+                    .show_island(&mut page, |ui| {
+                        color_preview_page(
+                            ui,
+                            t,
+                            palette,
+                            &model,
+                            &mut actions,
+                            &self.color_preview.progress,
+                        )
+                    });
+            } else if model.page == Some(SettingsPage::Keymap) {
+                let mut page = section(
+                    ui,
+                    id.with("keymap"),
+                    page_rect,
+                    Layout::top_down(Align::Min),
                 );
-                let cancel_label = t.text(Key::SettingsCancel);
-                let (_cancel_response, cancel_clicked) = primary.secondary(
-                    &mut cancel_ui,
-                    cancel_label,
-                    true,
-                    egui::Button::new(cancel_label)
-                        .min_size(cancel.size())
-                        .truncate(),
+                modal_action::dialog_style(&mut page);
+                keymap::page(&mut page, t, palette, &model, &mut actions);
+            } else if model.page == Some(SettingsPage::Extensions) {
+                let mut page = section(
+                    ui,
+                    id.with("extensions"),
+                    page_rect,
+                    Layout::top_down(Align::Min),
                 );
-                #[cfg(test)]
-                super::test_support::ui_lab::observe::response(
-                    &cancel_ui,
-                    "settings.footer.cancel",
-                    &_cancel_response,
+                modal_action::dialog_style(&mut page);
+                modal_action::title(&mut page, t.text(Key::SettingsExtensions));
+                page.separator();
+                let viewport_height = page.available_height();
+                ScrollArea::vertical()
+                    .id_salt(id.with("extensions-scroll"))
+                    .max_height(viewport_height)
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, true])
+                    .show_island(&mut page, |ui| {
+                        extensions_page(ui, t, &model, &mut actions, viewport_height);
+                    });
+            } else if model.page == Some(SettingsPage::Storage) {
+                let mut page = section(
+                    ui,
+                    id.with("storage"),
+                    page_rect,
+                    Layout::top_down(Align::Min),
                 );
-                if cancel_clicked {
-                    actions.push(SettingsAction::Cancel);
-                }
-                let mut apply_ui = section(
-                    &mut controls,
-                    "apply",
-                    apply,
-                    Layout::left_to_right(Align::Center),
+                modal_action::dialog_style(&mut page);
+                storage::page(&mut page, t, palette, &model.storage, &mut actions);
+            } else {
+                text(
+                    ui.painter(),
+                    main.center(),
+                    Align2::CENTER_CENTER,
+                    t.text(Key::SettingsNoResults),
+                    metrics::BODY_SIZE,
+                    palette.muted,
                 );
-                let apply_label = t.text(Key::SettingsApply);
-                let (_apply_response, apply_clicked) = primary.secondary(
-                    &mut apply_ui,
-                    apply_label,
-                    model.dirty,
-                    egui::Button::new(apply_label)
-                        .min_size(apply.size())
-                        .truncate(),
-                );
-                #[cfg(test)]
-                super::test_support::ui_lab::observe::response(
-                    &apply_ui,
-                    "settings.footer.apply",
-                    &_apply_response,
-                );
-                if apply_clicked {
-                    actions.push(SettingsAction::Apply);
-                }
+            }
+            let mut controls = section(ui, id.with("footer"), footer, Layout::top_down(Align::Min));
+            modal_action::dialog_style(&mut controls);
+            // All three actions occupy identical, explicitly reserved
+            // rectangles. The compact layout reflows instead of clipping.
+            let [ok, cancel, apply] = buttons;
+            let mut ok_ui = section(
+                &mut controls,
+                "ok",
+                ok,
+                Layout::left_to_right(Align::Center),
+            );
+            if primary.sized_button(&mut ok_ui, t.text(Key::SettingsOk), true, ok.size()) {
+                actions.push(SettingsAction::Ok);
+            }
+            let mut cancel_ui = section(
+                &mut controls,
+                "cancel",
+                cancel,
+                Layout::left_to_right(Align::Center),
+            );
+            let cancel_label = t.text(Key::SettingsCancel);
+            let (_cancel_response, cancel_clicked) = primary.secondary(
+                &mut cancel_ui,
+                cancel_label,
+                true,
+                egui::Button::new(cancel_label)
+                    .min_size(cancel.size())
+                    .truncate(),
+            );
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::response(
+                &cancel_ui,
+                "settings.footer.cancel",
+                &_cancel_response,
+            );
+            if cancel_clicked {
+                actions.push(SettingsAction::Cancel);
+            }
+            let mut apply_ui = section(
+                &mut controls,
+                "apply",
+                apply,
+                Layout::left_to_right(Align::Center),
+            );
+            let apply_label = t.text(Key::SettingsApply);
+            let (_apply_response, apply_clicked) = primary.secondary(
+                &mut apply_ui,
+                apply_label,
+                model.dirty,
+                egui::Button::new(apply_label)
+                    .min_size(apply.size())
+                    .truncate(),
+            );
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::response(
+                &apply_ui,
+                "settings.footer.apply",
+                &_apply_response,
+            );
+            if apply_clicked {
+                actions.push(SettingsAction::Apply);
+            }
+            if !frozen {
                 let _ = geometry.handles(ui, id, handles, header, Some(divider));
-            },
-        );
+            }
+        };
+        if let Some(confirmation) = confirmation {
+            modal_action::show_frozen(modal, ctx, content);
+            keymap::close_capture(ui.ctx());
+            return storage::confirmation(ui, t, palette, confirmation);
+        }
+        let result = modal_action::show(modal, ctx, Some(id), Fields::Preserve, content);
         if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {
             keymap::capture_dialog(ui.ctx(), t, &model, &mut actions);
         } else if model.page != Some(SettingsPage::Keymap)
