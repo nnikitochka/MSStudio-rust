@@ -49,6 +49,13 @@ pub(super) enum Request {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameOwner {
+    None,
+    TakingFocus,
+    Active,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Close {
     Session(TabId),
     ForceServer(TabId),
