@@ -112,18 +112,11 @@ fn resource_preload_controls(
     model: &ResourcePreloadModel,
     t: Localization,
 ) -> Option<(Response, ResourceAction)> {
-    use ResourcePreloadPhase::{
-        Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
-    };
-    let (key, action) = match model.phase {
-        Idle => (Key::ResourcesPreloadStart, ResourceAction::StartPreload),
-        Preparing | Downloading | PausedForPlayback => {
-            (Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)
-        }
-        Paused => (Key::ResourcesPreloadResume, ResourceAction::ResumePreload),
-        Failed => (Key::ResourcesPreloadRetry, ResourceAction::ResumePreload),
-        Ready => return None,
-    };
+    if model.phase == ResourcePreloadPhase::Ready {
+        return None;
+    }
+    let key = Key::ReadinessOpen;
+    let action = ResourceAction::OpenReadiness;
     let label = t.text(key);
     let response = ui
         .push_id("resources-preload-action", |ui| {
@@ -223,13 +216,13 @@ impl Studio {
                 // заголовок или пустую строку; оставляем только возможность
                 // повторить неудавшееся получение метаданных.
                 if model.version.is_some() && !model.catalog_ready && !model.loading {
-                    let label = t.text(Key::ResourcesRetryCatalog);
+                    let label = t.text(Key::ReadinessOpen);
                     if controls
                         .add(Button::new(label).wrap())
                         .on_hover_text(label)
                         .clicked()
                     {
-                        actions.push(Action::Resource(ResourceAction::Refresh));
+                        actions.push(Action::Resource(ResourceAction::OpenReadiness));
                     }
                 }
                 let mut query = model.query.to_string();
@@ -658,13 +651,13 @@ mod tests {
         };
         let t = Localization::russian();
         let cases = [
-            (Idle, Some(ResourceAction::StartPreload)),
-            (Preparing, Some(ResourceAction::CancelPreload)),
-            (Downloading, Some(ResourceAction::CancelPreload)),
-            (Paused, Some(ResourceAction::ResumePreload)),
-            (PausedForPlayback, Some(ResourceAction::CancelPreload)),
+            (Idle, Some(ResourceAction::OpenReadiness)),
+            (Preparing, Some(ResourceAction::OpenReadiness)),
+            (Downloading, Some(ResourceAction::OpenReadiness)),
+            (Paused, Some(ResourceAction::OpenReadiness)),
+            (PausedForPlayback, Some(ResourceAction::OpenReadiness)),
             (Ready, None),
-            (Failed, Some(ResourceAction::ResumePreload)),
+            (Failed, Some(ResourceAction::OpenReadiness)),
         ];
         for width in [114., 198., 300.] {
             for (phase, expected) in cases {

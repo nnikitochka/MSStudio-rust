@@ -797,6 +797,18 @@ impl Studio {
         let painter = ui.painter().with_clip_rect(rect);
         let y = rect.center().y;
         let mut right = rect.right() - 8.;
+        if self.presentation.resource_readiness_available() {
+            let at = Rect::from_min_size(pos2(right - 24., y - 11.), vec2(24., 22.));
+            if self.resource_readiness_button(ui, at) {
+                let action = if self.presentation.resource_readiness_open() {
+                    crate::presentation::ResourceAction::CloseReadiness
+                } else {
+                    crate::presentation::ResourceAction::OpenReadiness
+                };
+                actions.push(Action::Resource(action));
+            }
+            right -= 28.;
+        }
 
         // Индикатор автосохранения открывает повторную попытку только после ошибки.
         let hit = Rect::from_min_size(pos2(right - 22., y - 11.), vec2(22., 22.));

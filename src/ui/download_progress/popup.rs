@@ -2,7 +2,7 @@
 //! что и status bar; при исчезновении последней открытое окно закрывается.
 use super::*;
 use crate::ui::{dialog_geometry::Geometry, scroll::IslandScrollArea, widgets::single_line};
-use egui::{Event, Key as EKey, ScrollArea, Vec2};
+use egui::{Key as EKey, ScrollArea, Vec2};
 use msstudio::session::DialogWindowKind;
 use std::borrow::Cow;
 
@@ -67,18 +67,6 @@ fn initial(screen: Rect, content_width: f32, content_height: f32) -> Rect {
     Rect::from_min_size(pos, size)
 }
 
-fn keyboard_event(e: &Event) -> bool {
-    matches!(
-        e,
-        Event::Key { .. }
-            | Event::Text(_)
-            | Event::Paste(_)
-            | Event::Copy
-            | Event::Cut
-            | Event::Ime(_)
-    )
-}
-
 impl Studio {
     /// Enter/Escape и текст не должны одновременно обрабатываться карточкой
     /// процесса и редактором/терминалом под ней. Клик снаружи немедленно
@@ -116,13 +104,16 @@ impl Studio {
             && self.terminal.confirm.is_none()
             && !self.terminal.closing_window
             && !self.color_preview.progress.opened();
-        if owns && ctx.input(|i| i.events.iter().any(keyboard_event)) {
+        if owns && ctx.input(|i| i.events.iter().any(crate::ui::widgets::is_keyboard_event)) {
             // Отдаём тот же пакет событий окну один раз, до глобальных
             // горячих клавиш и прямого ввода редактора; указатель не изымаем.
             self.download_progress_docked(ui);
             ctx.input_mut(|i| {
-                i.events.retain(|e| !keyboard_event(e));
-                i.raw.events.retain(|e| !keyboard_event(e));
+                i.events
+                    .retain(|e| !crate::ui::widgets::is_keyboard_event(e));
+                i.raw
+                    .events
+                    .retain(|e| !crate::ui::widgets::is_keyboard_event(e));
             });
             self.workbench(ui);
         } else {
@@ -361,7 +352,7 @@ impl Studio {
 mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
-    use egui::{Context, RawInput};
+    use egui::{Context, Event, RawInput};
     #[test]
     fn one_process_popup_uses_native_content_size_and_anchor() {
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(1340., 860.));

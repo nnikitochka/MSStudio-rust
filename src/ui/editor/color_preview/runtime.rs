@@ -403,12 +403,23 @@ impl Runtime {
             self.status = Status::Missing;
         }
         let dialog = state.settings_model();
-        let resource_visible = dialog.as_ref().is_some_and(|model| {
-            model.page == Some(SettingsPage::ColorPreview)
-                && model.color_draft.font == ColorPreviewFont::Minecraft
-        });
-        self.set_settings_version(if dialog.is_some() {
+        let resource_visible = state.resource_readiness_open()
+            || dialog.as_ref().is_some_and(|model| {
+                model.page == Some(SettingsPage::ColorPreview)
+                    && model.color_draft.font == ColorPreviewFont::Minecraft
+            });
+        self.set_settings_version(if state.resource_readiness_open() {
+            state.resource_readiness_version()
+        } else if dialog.is_some() {
             state.settings_minecraft_version()
+        } else if self
+            .settings_resource
+            .as_ref()
+            .is_some_and(|known| state.resource_readiness_version() == Some(known.version.as_str()))
+        {
+            // Один маленький снимок для активной версии не требует повторной
+            // проверки архива при закрытии/открытии окна. Файлы не загружаются.
+            state.resource_readiness_version()
         } else {
             None
         });

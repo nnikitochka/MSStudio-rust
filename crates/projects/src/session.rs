@@ -151,6 +151,7 @@ pub enum DialogWindowKind {
     Materials,
     PluginDependencies,
     Processes,
+    ResourceReadiness,
 }
 
 pub type DialogWindowSize = SettingsWindowSize;
@@ -168,7 +169,7 @@ impl DialogWindowKind {
     /// Небольшая немодальная панель не снижает защитный минимум диалогов настроек.
     pub const fn minimum_size(self) -> [u16; 2] {
         match self {
-            Self::Processes => [300, 100],
+            Self::Processes | Self::ResourceReadiness => [300, 100],
             _ => SettingsWindowSize::MIN,
         }
     }
@@ -185,7 +186,7 @@ impl DialogWindowKind {
             Self::Projects => [508, 410],
             Self::Materials => [572, 500],
             Self::PluginDependencies => [1000, 640],
-            Self::Processes => [300, 100],
+            Self::Processes | Self::ResourceReadiness => [300, 100],
         };
         DialogWindowState {
             size: SettingsWindowSize(points),
@@ -222,7 +223,11 @@ impl DialogWindows {
         }
         // Начальная геометрия «Процессов» зависит от содержимого: даже минимальный
         // размер, явно выбранный пользователем, отличен от отсутствия предпочтения.
-        if kind != DialogWindowKind::Processes && state == kind.default_geometry() {
+        if !matches!(
+            kind,
+            DialogWindowKind::Processes | DialogWindowKind::ResourceReadiness
+        ) && state == kind.default_geometry()
+        {
             self.0.remove(&kind).is_some()
         } else {
             self.0.insert(kind, state) != Some(state)

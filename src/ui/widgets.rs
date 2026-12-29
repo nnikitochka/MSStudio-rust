@@ -388,6 +388,18 @@ pub(super) fn single_line(
     painter.galley(origin, galley, color(rgb));
 }
 
+pub(super) fn is_keyboard_event(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
+}
+
 pub(super) const FLOATING_POPUP_HEADER: f32 = 39.;
 
 pub(super) struct FloatingPopupChrome {

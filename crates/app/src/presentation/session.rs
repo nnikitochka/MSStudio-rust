@@ -109,6 +109,12 @@ impl Presentation {
             .saved(DialogWindowKind::Processes)
     }
 
+    pub fn saved_resource_window_geometry(&self) -> Option<DialogWindowState> {
+        self.session
+            .dialog_windows
+            .saved(DialogWindowKind::ResourceReadiness)
+    }
+
     /// Геометрия не является черновиком запуска или результатом операции
     /// с проектом: сохраняем её даже при загрузке, независимо от ОК/Отмена.
     pub fn set_dialog_window_geometry(

@@ -681,7 +681,7 @@ impl Geometry {
         let layer = LayerId::new(ORDER, id);
         let top = ctx.memory(|memory| {
             if limits.processes {
-                memory.top_modal_layer().is_none()
+                memory.top_modal_layer().is_none_or(|m| m == layer)
             } else {
                 memory.top_modal_layer() == Some(layer)
             }
@@ -830,7 +830,12 @@ impl Geometry {
         divider: Option<Rect>,
     ) -> Option<egui::Response> {
         if egui::Popup::is_any_open(ui.ctx())
-            || (self.processes && ui.memory(|memory| memory.top_modal_layer().is_some()))
+            || (self.processes
+                && ui.memory(|memory| {
+                    memory
+                        .top_modal_layer()
+                        .is_some_and(|layer| layer != ui.layer_id())
+                }))
         {
             return None;
         }
