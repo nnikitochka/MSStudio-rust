@@ -259,3 +259,45 @@ fn depth_and_fanout_are_bounded_including_repeated_cached_expansion() {
     assert_eq!(reads, 1);
     assert!(missing(&result).is_empty());
 }
+
+#[test]
+fn rejected_inputs_also_count_against_the_total_read_budget() {
+    // Properties не интерпретируется как HOCON; его байты всё равно считаются.
+    let text = (0..10)
+        .map(|i| format!("include file(\"{i}.properties\")\n"))
+        .collect::<String>()
+        + "x=${missing}";
+    let mut supplied = 0;
+    let mut loads = 0;
+    let analysis = analyze(Path::new("root.conf"), &text, |_, budget| {
+        supplied += budget;
+        loads += 1;
+        Load::Text("x".repeat(budget).into())
+    });
+    assert!(loads <= 4);
+    assert_eq!(supplied + text.len(), MAX_EXPANDED_BYTES);
+    assert!(missing(&analysis).is_empty());
+}
+
+#[test]
+fn optional_and_unknown_values_do_not_hide_earlier_distinct_paths() {
+    let source = "alpha.before=1\ninclude \"common.conf\"\nx=${alpha.before}\ny=${alpha.after}\nz=${missing}";
+    let imported = "alpha { after=true }";
+    let analysis = check("main.conf", source, &[("common.conf", imported)]);
+    assert!(target(&analysis, source, "before").unwrap().0.is_none());
+    assert_eq!(
+        target(&analysis, source, "after").unwrap().0,
+        Some(Path::new("common.conf"))
+    );
+    assert_eq!(missing(&analysis).len(), 1);
+}
+
+#[test]
+fn later_opaque_include_cannot_hide_a_previous_nested_self_definition() {
+    let source = "scope.value=1\nscope.value=${scope.value}\ninclude classpath(\"external.conf\")";
+    let resolved = analyze(Path::new("root.conf"), source, |_, _| {
+        panic!("не читаем classpath")
+    });
+    let (_, range) = target(&resolved, source, "value}").unwrap();
+    assert_eq!(range, 6..11);
+}

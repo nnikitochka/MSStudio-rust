@@ -248,6 +248,7 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
             }
         })
         .flatten();
+    let graph_limited = graph.is_some() && result.needs_graph && references.is_none();
     let deadline = if graph.is_some() && result.needs_graph {
         deadline + graph_start.elapsed()
     } else {
@@ -316,6 +317,12 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
         if let Some((targets, diagnostics)) = references {
             result.references = targets;
             result.diagnostics.extend(diagnostics);
+        } else if graph_limited {
+            result.diagnostics.push(HoconDiagnostic {
+                kind: HoconDiagnosticKind::ResourceLimit,
+                range: 0..0,
+                reason: None,
+            });
         }
     }
     result
