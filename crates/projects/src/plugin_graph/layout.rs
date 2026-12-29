@@ -8,8 +8,10 @@ mod cycles;
 mod direct;
 mod elastic;
 mod hub;
+mod hybrid;
 mod layers;
 mod legibility;
+mod neighbour_alternative;
 mod ordering;
 mod pocket;
 mod port_clarity;
@@ -20,6 +22,7 @@ mod router;
 mod shortest;
 mod stations;
 mod tension;
+mod twins;
 mod validation;
 
 use serde::{Deserialize, Serialize};
@@ -116,14 +119,40 @@ pub fn layout<F: Fn() -> bool>(
     cancelled: F,
 ) -> Result<BoardLayout, LayoutError> {
     validation::check_input(node_count, edges)?;
+    let (mut previous, optimized) = initial_layout(node_count, edges, &cancelled)?;
+    if !optimized {
+        return Ok(previous);
+    }
+    if !neighbour_alternative::eligible(&previous, edges) {
+        legibility::improve(&mut previous, edges, &cancelled)?;
+        return Ok(previous);
+    }
+    let mut current = previous.clone();
+    legibility::improve(&mut current, edges, &cancelled)?;
+    // Отказ дополнительного поиска не лишает вкладку исходной безопасной карты.
+    if let Err(LayoutError::Cancelled) =
+        neighbour_alternative::improve(&mut current, &previous, edges, &cancelled)
+    {
+        return Err(LayoutError::Cancelled);
+    }
+    Ok(current)
+}
+
+// Общая исходная укладка также используется для единственной альтернативы;
+// повторный вход в выбор альтернатив и рекурсивный пересчёт невозможны.
+fn initial_layout(
+    node_count: usize,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+) -> Result<(BoardLayout, bool), LayoutError> {
     if cancelled() {
         return Err(LayoutError::Cancelled);
     }
     let topology = layers::Topology::new(node_count, edges);
-    let result = build_layout(&topology, node_count, edges, &cancelled, true)?;
+    let result = build_layout(&topology, node_count, edges, cancelled, true)?;
     if result.validate(node_count, edges) {
-        let v11 = crossing_candidate::improve(&topology, edges, result, &cancelled)?;
-        let mut board = crossing_candidate::improve_free(&topology, edges, v11, &cancelled)?;
+        let v11 = crossing_candidate::improve(&topology, edges, result, cancelled)?;
+        let mut board = crossing_candidate::improve_free(&topology, edges, v11, cancelled)?;
         // Большую укладку пересчитываем только при заметном переплетении.
         // У небольшого или планарного графа могут совпасть порты на разных
         // сторонах карточки — для него достаточно лёгкой проверки портов.
@@ -131,22 +160,21 @@ pub fn layout<F: Fn() -> bool>(
             && edges.len() <= 192
             && quality::measure(board.routes.iter()).crossings() >= 8
         {
-            board = crossing_candidate::improve_warm(&topology, edges, board, &cancelled)?;
-            pocket::refine(&mut board, edges, &cancelled)?;
-            repair::improve(&mut board, edges, &cancelled)?;
-            elastic::improve(&mut board, edges, &cancelled)?;
-            pocket::pendants(&mut board, edges, &cancelled)?;
-            repair::refine(&mut board, edges, &cancelled)?;
+            board = crossing_candidate::improve_warm(&topology, edges, board, cancelled)?;
+            pocket::refine(&mut board, edges, cancelled)?;
+            repair::improve(&mut board, edges, cancelled)?;
+            elastic::improve(&mut board, edges, cancelled)?;
+            pocket::pendants(&mut board, edges, cancelled)?;
+            repair::refine(&mut board, edges, cancelled)?;
         }
-        port_clarity::improve(&mut board, edges, &cancelled)?;
-        clarify_routes(&mut board, edges, &cancelled)?;
-        finish_neighbours(&mut board, edges, &cancelled)?;
-        legibility::improve(&mut board, edges, &cancelled)?;
-        return Ok(board);
+        port_clarity::improve(&mut board, edges, cancelled)?;
+        clarify_routes(&mut board, edges, cancelled)?;
+        finish_neighbours(&mut board, edges, cancelled)?;
+        return Ok((board, true));
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
     // безопасная геометрия гарантированно сохраняет все связи.
-    build_layout(&topology, node_count, edges, &cancelled, false)
+    build_layout(&topology, node_count, edges, cancelled, false).map(|b| (b, false))
 }
 
 /// Сравниваем выравнивание карточек с уже доступным прямым маршрутом:

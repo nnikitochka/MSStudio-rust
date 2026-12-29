@@ -1,6 +1,9 @@
 //! Уплотнение уже уложенного ортогонального графа методом минимального разреза.
 //! Прямоугольники сохраняют размеры, порты и повороты связаны ограничениями
 //! разностей. Двигаем целые группы координат до первой новой границы.
+mod hybrid;
+pub(super) use hybrid::positions as hybrid_positions;
+
 use std::collections::{BTreeMap, VecDeque};
 
 use super::{
@@ -187,7 +190,7 @@ impl StationRelaxProfile {
             && (0..=16).contains(&self.read_weight)
             && (8..=24).contains(&self.crossing_pad)
             && (8..=24).contains(&self.tip_pad)
-            && (0..=STATION_TIP_WEIGHT).contains(&self.terminal_weight)
+            && (0..=80).contains(&self.terminal_weight)
             && self.route_growth.is_none_or(StationRouteGrowth::valid)
             && (0..=8).contains(&self.routing_slack)
     }
@@ -1059,7 +1062,7 @@ fn segments_not_longer(old: &BoardLayout, new: &BoardLayout) -> bool {
     })
 }
 
-fn card_gaps(board: &BoardLayout) -> bool {
+pub(super) fn card_gaps(board: &BoardLayout) -> bool {
     board.cards.iter().enumerate().all(|(i, a)| {
         board.cards[..i].iter().all(|b| {
             (a.x - b.right())

@@ -933,4 +933,7 @@ pub(super) use straight_all::improve as straighten_connections;
 
 #[path = "repair/visibility.rs"]
 mod visibility;
+pub(super) use visibility::partial_path;
 pub(super) use visibility::visibility as reroute_crossings;
+
+pub(super) use visibility::without_tail_growth as reroute_without_tail_growth;

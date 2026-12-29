@@ -1200,6 +1200,15 @@ mod pendant_tests {
     }
 }
 
+mod outlier;
+pub(super) fn restore_short_neighbours(
+    board: &BoardLayout,
+    reference: &BoardLayout,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<BoardLayout>, LayoutError> {
+    outlier::candidate(board, reference, edges, cancelled)
+}
 mod align;
 pub(super) fn align(
     board: &mut BoardLayout,

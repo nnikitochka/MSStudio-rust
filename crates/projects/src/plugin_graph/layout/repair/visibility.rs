@@ -12,18 +12,20 @@ const TAIL_ALLOWANCE: u32 = 130;
 fn dist_rect(p: P, r: R) -> u32 {
     ((r.x - p.x).max(p.x - r.right()).max(0) + (r.y - p.y).max(p.y - r.bottom()).max(0)) as u32
 }
-fn vis_one(
-    b: &mut BoardLayout,
+fn route(
+    b: &BoardLayout,
     edges: &[LayoutEdge],
     id: usize,
     budget: usize,
     cap: u32,
+    active: Option<&[bool]>,
+    max_cross: Option<u32>,
     cancel: &impl Fn() -> bool,
-) -> (usize, bool) {
+) -> (usize, Option<Vec<P>>) {
     use std::collections::BinaryHeap;
     let e = edges[id];
     if e.source == e.target {
-        return (0, false);
+        return (0, None);
     }
     let s = b.cards[e.source];
     let t = b.cards[e.target];
@@ -31,7 +33,7 @@ fn vis_one(
     let mut op = [vec![], vec![]];
     let mut other = vec![];
     for (r, oe) in b.routes.iter().zip(edges) {
-        if r.edge == id {
+        if r.edge == id || active.is_some_and(|mask| !mask[r.edge]) {
             continue;
         }
         for (j, &node) in [e.source, e.target].iter().enumerate() {
@@ -46,8 +48,11 @@ fn vis_one(
     }
     let mut old = measure(original, &other);
     old.1 = cap;
+    if let Some(maximum) = max_cross {
+        old.0 = maximum.saturating_add(1);
+    }
     if old.0 == 0 {
-        return (0, false);
+        return (0, None);
     }
     let ps = boundary_ports(s, &op[0], original[0], t, &b.cards, &other);
     let pt = boundary_ports(t, &op[1], *original.last().unwrap(), s, &b.cards, &other);
@@ -95,14 +100,17 @@ fn vis_one(
         });
         v.sort_unstable();
         v.dedup();
-        if v.len() > MAX_AXES {
-            return (0, false);
+        if v.len() > if active.is_some() { 256 } else { MAX_AXES } {
+            return (0, None);
         }
     }
     let nx = axes[0].len();
     let ny = axes[1].len();
-    if nx == 0 || ny == 0 || nx.saturating_mul(ny) > MAX_GRID {
-        return (0, false);
+    if nx == 0
+        || ny == 0
+        || nx.saturating_mul(ny) > if active.is_some() { 65_536 } else { MAX_GRID }
+    {
+        return (0, None);
     }
     let cell =
         |p: P| Some(axes[1].binary_search(&p.y).ok()? * nx + axes[0].binary_search(&p.x).ok()?);
@@ -246,17 +254,57 @@ fn vis_one(
             }
         }
     }
-    let used = *rails.probes;
-    if !cancel() {
-        if let Some((_, path)) = winner {
-            let orig = std::mem::replace(&mut b.routes[id].points, path);
-            if b.validate(b.cards.len(), edges)
-                && super::super::elastic::clear_spacing(b, edges, &[id])
-            {
-                return (used, true);
-            }
-            b.routes[id].points = orig;
+    (
+        *rails.probes,
+        if cancel() {
+            None
+        } else {
+            winner.map(|(_, path)| path)
+        },
+    )
+}
+
+pub(in super::super) fn partial_path(
+    b: &BoardLayout,
+    edges: &[LayoutEdge],
+    id: usize,
+    budget: usize,
+    cap: u32,
+    active: &[bool],
+    max_cross: u32,
+    cancel: &impl Fn() -> bool,
+) -> (usize, Option<Vec<P>>) {
+    if active.len() != edges.len() || id >= edges.len() {
+        return (0, None);
+    }
+    route(
+        b,
+        edges,
+        id,
+        budget,
+        cap,
+        Some(active),
+        Some(max_cross),
+        cancel,
+    )
+}
+
+fn vis_one(
+    b: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    id: usize,
+    budget: usize,
+    cap: u32,
+    cancel: &impl Fn() -> bool,
+) -> (usize, bool) {
+    let (used, path) = route(b, edges, id, budget, cap, None, None, cancel);
+    if let Some(path) = path {
+        let old = std::mem::replace(&mut b.routes[id].points, path);
+        if b.validate(b.cards.len(), edges) && super::super::elastic::clear_spacing(b, edges, &[id])
+        {
+            return (used, true);
         }
+        b.routes[id].points = old;
     }
     (used, false)
 }
@@ -265,6 +313,25 @@ pub(in super::super) fn visibility(
     b: &mut BoardLayout,
     edges: &[LayoutEdge],
     original: &BoardLayout,
+    cancel: &impl Fn() -> bool,
+) -> Result<bool, LayoutError> {
+    visibility_with_tail(b, edges, original, TAIL_ALLOWANCE, cancel)
+}
+
+pub(in super::super) fn without_tail_growth(
+    b: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    original: &BoardLayout,
+    cancel: &impl Fn() -> bool,
+) -> Result<bool, LayoutError> {
+    visibility_with_tail(b, edges, original, 100, cancel)
+}
+
+fn visibility_with_tail(
+    b: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    original: &BoardLayout,
+    tail_allowance: u32,
     cancel: &impl Fn() -> bool,
 ) -> Result<bool, LayoutError> {
     if cancel() {
@@ -332,7 +399,7 @@ pub(in super::super) fn visibility(
             let allow = if permitted { longest } else { tail };
             let cap = cur
                 .saturating_add(oldsum.saturating_sub(total))
-                .min(allow.saturating_mul(TAIL_ALLOWANCE) / 100);
+                .min(allow.saturating_mul(tail_allowance) / 100);
             if cap == 0 {
                 continue;
             }

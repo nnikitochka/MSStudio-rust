@@ -42,6 +42,26 @@ pub(super) struct Whitespace {
     opposed: Deficit,
 }
 impl Whitespace {
+    pub(super) fn critical_lanes(&self) -> u32 {
+        self.lanes.critical
+    }
+
+    /// Перепланировка обязана сохранить физические просветы, а не только уменьшить
+    /// среднюю длину. Допускаем небольшой рост неоднозначных противоположных
+    /// портов только при устранении нескольких реальных пересечений.
+    pub(super) fn safe_relayout(&self, old: Self, saved: u32) -> bool {
+        self.body == 0
+            && self.source_body == 0
+            && self.protected <= old.protected
+            && self.source_protected <= old.source_protected
+            && self.cards.no_worse(old.cards)
+            && self.lanes.no_worse(old.lanes)
+            && self.lane_overlap <= old.lane_overlap
+            && self.lane_weight <= old.lane_weight
+            && self.opposed.count <= old.opposed.count + saved.saturating_mul(2)
+            && self.opposed.critical <= old.opposed.critical + saved.saturating_mul(2)
+    }
+
     pub(super) fn no_worse(self, old: Self) -> bool {
         self.body <= old.body
             && self.source_body <= old.source_body

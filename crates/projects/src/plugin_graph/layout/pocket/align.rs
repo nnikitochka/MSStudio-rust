@@ -237,7 +237,7 @@ fn align_plans(
     trim_plans(&mut plans, t);
     plans
 }
-fn preserved(search: &Search<'_>, p: &[P], cap: u32) -> Option<Score> {
+pub(super) fn preserved(search: &Search<'_>, p: &[P], cap: u32) -> Option<Score> {
     if p.len() < 2
         || p.windows(2)
             .any(|p| (p[0].x == p[1].x) == (p[0].y == p[1].y))

@@ -5,7 +5,7 @@ use super::{
     tension,
 };
 
-fn length(route: &Route) -> u32 {
+pub(super) fn length(route: &Route) -> u32 {
     route
         .points
         .windows(2)
@@ -47,12 +47,12 @@ fn used(b: &BoardLayout) -> Option<(i32, i32, i32, i32)> {
     }
     Some((x, y, u, v))
 }
-fn area(b: &BoardLayout) -> i64 {
+pub(super) fn area(b: &BoardLayout) -> i64 {
     used(b).map_or(0, |(x, y, u, v)| {
         i64::from(u - x + 2 * super::SHELF_PADDING) * i64::from(v - y + 2 * super::SHELF_PADDING)
     })
 }
-fn frame(b: &mut BoardLayout) {
+pub(super) fn frame(b: &mut BoardLayout) {
     if let Some((x, y, u, v)) = used(b) {
         let pad = super::SHELF_PADDING;
         let (dx, dy) = (pad - x, pad - y);
