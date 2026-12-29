@@ -1278,6 +1278,8 @@ mod tests {
         // a quiet-delay prevents repeated scans on a writing latest.log.
         fs::write(&a, "changed").unwrap();
         state.watch(WatchEvent {
+            hocon_only: false,
+            hocon: Default::default(),
             artifacts: false,
             scope: scope.clone(),
             available: true,
@@ -1299,6 +1301,8 @@ mod tests {
         // Another changed stamp while quiet cannot starve the same archive.
         fs::write(&a, "changed again").unwrap();
         state.watch(WatchEvent {
+            hocon_only: false,
+            hocon: Default::default(),
             artifacts: false,
             scope: scope.clone(),
             available: true,
@@ -1502,6 +1506,8 @@ mod tests {
         );
         let scope = state.logs.scope.clone().unwrap();
         state.logs_watch_event(WatchEvent {
+            hocon_only: false,
+            hocon: Default::default(),
             artifacts: false,
             scope,
             available: true,

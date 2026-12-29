@@ -17,12 +17,57 @@ pub enum WatchDirectory {
     Build,
 }
 
+/// Подсказка, а не разрешение на чтение. Пути относятся к проверенной привязке
+/// сборки; при потере точности индекс сверяется с существующим снимком дерева.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum HoconChanges {
+    #[default]
+    None,
+    Paths(Vec<std::path::PathBuf>),
+    Rescan,
+}
+
+impl HoconChanges {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn add(&mut self, path: std::path::PathBuf) {
+        const MAX_HINTS: usize = 128;
+        match self {
+            Self::None => *self = Self::Paths(vec![path]),
+            Self::Paths(paths) if !paths.contains(&path) => {
+                if paths.len() < MAX_HINTS {
+                    paths.push(path);
+                } else {
+                    *self = Self::Rescan;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn merge(&mut self, other: Self) {
+        match other {
+            Self::None => {}
+            Self::Rescan => *self = Self::Rescan,
+            Self::Paths(paths) if matches!(self, Self::None) => *self = Self::Paths(paths),
+            Self::Paths(paths) => {
+                for path in paths {
+                    self.add(path);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WatchEvent {
     pub scope: WatchScope,
     pub available: bool,
     /// Помимо дерева нужно повторно проверить метаданные JAR.
     pub artifacts: bool,
+    /// Запись содержимого не меняет дерево имён и не запускает его пересканирование.
+    pub hocon_only: bool,
+    pub hocon: HoconChanges,
 }
 
 #[cfg(target_os = "linux")]

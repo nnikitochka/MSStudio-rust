@@ -165,6 +165,8 @@ fn lazy_open_preserves_session_and_recovery_then_indexes_on_explicit_search() {
     state.build_watch_event(WatchEvent {
         scope: watched,
         available: true,
+        hocon_only: false,
+        hocon: Default::default(),
         artifacts: true,
     });
     let request = state.take_build_request().unwrap();
@@ -213,6 +215,8 @@ fn lazy_open_preserves_session_and_recovery_then_indexes_on_explicit_search() {
     state.build_watch_event(WatchEvent {
         scope: watched,
         available: true,
+        hocon_only: false,
+        hocon: Default::default(),
         artifacts: false,
     });
     let live = state.take_build_request().unwrap();

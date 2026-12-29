@@ -1,6 +1,7 @@
 //! Notify supplies untrusted event hints, never paths to read or mutate.
 use super::{
     super::{BUILD_CACHE_DIR, PluginFileState, logs::log_kind, server_core::is_jar},
+    HoconChanges,
     native::{Hint, Signal},
 };
 use notify::{
@@ -44,6 +45,8 @@ pub(super) enum Role {
     RootContent,
     #[cfg(target_os = "linux")]
     PluginContent,
+    #[cfg(target_os = "linux")]
+    HoconContent,
     #[cfg(any(windows, target_os = "macos"))]
     BuildTree,
 }
@@ -188,6 +191,8 @@ impl Role {
             }
             #[cfg(target_os = "linux")]
             Self::Nested => hint(names, names && folder_or_unknown(kind), false),
+            #[cfg(target_os = "linux")]
+            Self::HoconContent => Hint::default(),
             #[cfg(any(windows, target_os = "macos"))]
             Self::BuildTree => {
                 if named(BUILD_CACHE_DIR) {
@@ -231,6 +236,8 @@ struct Registry {
     records: Vec<Registration>,
     by_path: HashMap<PathBuf, usize>,
     known_directories: HashSet<Arc<PathBuf>>,
+    #[cfg(target_os = "linux")]
+    hocon_parents: HashSet<PathBuf>,
 }
 impl Registry {
     fn add(&mut self, path: PathBuf, role: Role, relative: Option<PathBuf>) -> io::Result<u64> {
@@ -268,9 +275,68 @@ impl Registry {
         })
     }
 
+    fn hocon_hint(
+        &self,
+        registration: &Registration,
+        relative: &Path,
+        kind: EventKind,
+        _path_index: usize,
+        hint: &mut Hint,
+        changes: &mut HoconChanges,
+    ) {
+        if !namespace(kind) && !modified(kind) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let base = registration.relative.as_deref().map(PathBuf::as_path);
+        #[cfg(any(windows, target_os = "macos"))]
+        let base = matches!(registration.role, Role::BuildTree).then_some(Path::new(""));
+        let Some(base) = base else { return };
+        if base
+            .components()
+            .next()
+            .or_else(|| relative.components().next())
+            .is_some_and(|c| crate::projects::is_build_cache_name(c.as_os_str()))
+        {
+            return;
+        }
+        if !definitely_folder(kind) && hocon_path(relative) {
+            changes.add(base.join(relative));
+            #[cfg(target_os = "linux")]
+            if matches!(registration.role, Role::Nested) && namespace(kind) {
+                use notify::event::RenameMode;
+                let removal = matches!(
+                    kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                ) || matches!(
+                    kind,
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+                ) && _path_index == 0;
+                // Первый или потенциально последний .conf: обновить подписки.
+                // Адрес файла сохраняется для индекса.
+                if removal || !self.hocon_parents.contains(base) {
+                    hint.rearm = true;
+                }
+            }
+        } else if definitely_folder(kind)
+            || hint.rearm
+            || relative.as_os_str().is_empty() && hint.dirty
+            || matches!(kind, EventKind::Modify(ModifyKind::Name(_)))
+                && registration.role.recursive()
+        {
+            *changes = HoconChanges::Rescan;
+        }
+    }
+
+    #[cfg(test)]
     fn classify(&self, event: Event) -> (Hint, Vec<PathBuf>) {
+        let (hint, renames, _) = self.classify_event(event);
+        (hint, renames)
+    }
+
+    fn classify_event(&self, event: Event) -> (Hint, Vec<PathBuf>, HoconChanges) {
         use notify::event::RenameMode;
-        let full = || (Hint::FULL, Vec::new());
+        let full = || (Hint::FULL, Vec::new(), HoconChanges::Rescan);
         if event.need_rescan()
             || matches!(event.kind, EventKind::Any | EventKind::Other)
             || event.paths.is_empty()
@@ -288,6 +354,7 @@ impl Registry {
         }
         let mut result = Hint::default();
         let mut renames = Vec::new();
+        let mut changes = HoconChanges::None;
         // Both sides of a rename may refer to different explicitly registered
         // parents. user_data is preferred, path lookup handles the other side.
         for (index, path) in event.paths.iter().enumerate() {
@@ -319,10 +386,23 @@ impl Registry {
                     renames.push(candidate);
                 }
             }
+            self.hocon_hint(
+                registration,
+                relative,
+                event.kind,
+                index,
+                &mut hint,
+                &mut changes,
+            );
             result.merge(hint);
         }
-        (result, renames)
+        (result, renames, changes)
     }
+}
+
+pub(super) fn hocon_path(path: &Path) -> bool {
+    use crate::project_files::FileKind;
+    FileKind::from_path(path) == FileKind::Hocon
 }
 
 pub(super) struct Source {
@@ -344,14 +424,11 @@ impl Source {
         let config = config.with_windows_extended_information(true);
         let watcher = match RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
-                let (hint, renames) = event.map_or((Hint::FAILED, Vec::new()), |event| {
-                    callbacks.lock().unwrap().classify(event)
-                });
-                if renames.is_empty() {
-                    callback_signal.send(hint);
-                } else {
-                    callback_signal.send_renames(hint, renames);
-                }
+                let (hint, renames, changes) = event
+                    .map_or((Hint::FAILED, Vec::new(), HoconChanges::Rescan), |event| {
+                        callbacks.lock().unwrap().classify_event(event)
+                    });
+                callback_signal.queue(hint, renames, changes);
             },
             config,
         ) {
@@ -366,6 +443,14 @@ impl Source {
             registry,
             signal,
         })
+    }
+    #[cfg(target_os = "linux")]
+    pub fn hocon_parent(&mut self, relative: &Path) {
+        self.registry
+            .lock()
+            .unwrap()
+            .hocon_parents
+            .insert(relative.to_owned());
     }
     #[cfg(target_os = "linux")]
     pub fn current(&self) -> bool {
