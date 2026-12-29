@@ -23,14 +23,14 @@ const MAX_GRADLE_ENTRIES: usize = 24;
 type Data = (MaterialSource, Vec<String>);
 
 #[derive(Clone, Copy)]
-pub(super) struct Family {
+struct Family {
     group: &'static str,
     artifact: &'static str,
     properties: &'static [u8],
 }
 
 impl Family {
-    pub(super) fn for_core(kind: ServerCoreKind) -> Option<Self> {
+    fn for_core(kind: ServerCoreKind) -> Option<Self> {
         let (group, artifact, properties): (_, _, &[u8]) = match kind {
             ServerCoreKind::CraftBukkit => (
                 "org.bukkit",
@@ -221,17 +221,11 @@ fn declared_library(
                     family.artifact,
                     family.artifact
                 )
-            || digest.len() != 64
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
             || found.is_some()
         {
             return Err(MaterialError::InvalidSource);
         }
-        let mut checksum = [0; 32];
-        for (i, byte) in checksum.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16)
-                .map_err(|_| MaterialError::InvalidSource)?;
-        }
+        let checksum = parse_digest(digest)?;
         found = Some(DeclaredLibrary {
             version: version.to_owned(),
             checksum,
@@ -240,14 +234,29 @@ fn declared_library(
     Ok(found)
 }
 
+pub(super) fn parse_digest(digest: &str) -> Result<[u8; 32], MaterialError> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(MaterialError::InvalidSource);
+    }
+    let mut checksum = [0; 32];
+    for (i, byte) in checksum.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16)
+            .map_err(|_| MaterialError::InvalidSource)?;
+    }
+    Ok(checksum)
+}
+
 pub(super) fn read(
     root: &Path,
     home: Option<&Path>,
     core: &ServerCore,
-    family: Family,
     require_declared: bool,
     catalog: CatalogKind,
 ) -> Result<Data, MaterialError> {
+    let family = Family::for_core(core.kind);
+    if family.is_none() && core.kind != ServerCoreKind::Paperclip {
+        return Err(MaterialError::UnsupportedCore);
+    }
     let spec = class::ClassSpec::for_kind(catalog);
     let file = safe_open::open_regular_file(root, &core.jar).map_err(invalid)?;
     let before = FileStamp::for_file(&file).map_err(invalid)?;
@@ -258,7 +267,9 @@ pub(super) fn read(
     if checked.as_ref() != Some(core) {
         return Err(MaterialError::InvalidSource);
     }
-    let data = if let Some(names) = read_names(&file, &mut remaining, None, spec)? {
+    let data = if core.kind == ServerCoreKind::Paperclip {
+        super::legacy_paperclip::read(root, core, &file, &mut remaining, catalog)?
+    } else if let Some(names) = read_names(&file, &mut remaining, None, spec)? {
         (
             MaterialSource {
                 kind: MaterialSourceKind::Core,
@@ -272,6 +283,7 @@ pub(super) fn read(
             (name == LIBRARIES).then_some((LIBRARIES, MAX_LIBRARY_LIST))
         })
         .map_err(invalid)?;
+        let family = family.ok_or(MaterialError::UnsupportedCore)?;
         let declared = entries
             .get(LIBRARIES)
             .map(|bytes| declared_library(bytes, family, core))
@@ -307,7 +319,16 @@ pub(super) fn read(
     Ok(data)
 }
 
-fn checksum_matches(
+pub(super) fn pinned_names(
+    file: &File,
+    remaining: &mut u64,
+    catalog: CatalogKind,
+) -> Result<Vec<String>, MaterialError> {
+    read_names(file, remaining, None, class::ClassSpec::for_kind(catalog))?
+        .ok_or(MaterialError::NoSource)
+}
+
+pub(super) fn checksum_matches(
     mut file: &File,
     stamp: &FileStamp,
     remaining: &mut u64,
