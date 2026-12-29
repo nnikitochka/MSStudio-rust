@@ -563,3 +563,92 @@ fn declared_dynamic_api_only_uses_exact_local_bytes_and_missing_class_is_unavail
         Err(MaterialError::InvalidSource)
     );
 }
+
+fn paperclip(root: &Path, properties: &[u8]) {
+    write_jar(
+        &root.join("server.jar"),
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\nMain-Class: io.papermc.paperclip.Paperclip\n\n",
+            ),
+            ("io/papermc/paperclip/Paperclip.class", b"marker"),
+            ("patch.properties", properties),
+        ],
+    );
+}
+
+#[test]
+fn legacy_paperclip_reads_only_pinned_local_runtime_and_rechecks_cached_result() {
+    let area = TestArea::new();
+    let root = area.dir("fixture");
+    let relative = "cache/patched_1.16.5.jar";
+    let jar = root.join(relative);
+    api_jar(&jar, None, &["BOOK", "WOOD"]);
+    let digest = format!("{:X}", Sha256::digest(fs::read(&jar).unwrap()));
+    let properties = format!("# fixture\r\nversion=1.16.5\r\npatchedHash={digest}\r\n");
+    paperclip(&root, properties.as_bytes());
+    let load = |root: &Path| resolve_with_policy(root, None, true, CatalogKind::Materials);
+    for _ in 0..2 {
+        let catalog = load(&root).unwrap();
+        assert_eq!(catalog.names, ["BOOK", "WOOD"]);
+        assert_eq!(catalog.source.jar, jar);
+        assert_eq!(catalog.core, ServerCoreKind::Paperclip);
+    }
+
+    let second = area.dir("second-root");
+    paperclip(&second, properties.as_bytes());
+    api_jar(&second.join("cache/unrelated.jar"), None, &["BOOK", "WOOD"]);
+    assert_eq!(load(&second), Err(MaterialError::NoSource));
+
+    // Та же версия, но уже другие байты по тому же пути.
+    api_jar(&jar, None, &["STONE"]);
+    assert_eq!(load(&root), Err(MaterialError::InvalidSource));
+    let next = format!("{:x}", Sha256::digest(fs::read(&jar).unwrap()));
+    let properties = format!("version=1.16.5\npatchedHash={next}\n");
+    paperclip(&root, properties.as_bytes());
+    assert_eq!(load(&root).unwrap().names, ["STONE"]);
+    fs::write(root.join("paperclip.properties"), b"version=1.2.3").unwrap();
+    assert_eq!(load(&root), Err(MaterialError::NoSource));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&jar, second.join(relative)).unwrap();
+        assert!(load(&second).is_err());
+    }
+}
+
+#[test]
+fn legacy_paperclip_rejects_ambiguous_properties_paths_and_excessive_sizes() {
+    let area = TestArea::new();
+    let root = area.dir("invalid");
+    let jar = root.join("cache/patched_1.2.jar");
+    api_jar(&jar, None, &["TEST"]);
+    let digest = format!("{:x}", Sha256::digest(fs::read(&jar).unwrap()));
+    let load = || resolve_with_policy(&root, None, true, CatalogKind::Materials);
+    for body in [
+        format!("version=../1.2\npatchedHash={digest}"),
+        format!("version=1.2\nversion=1.2\npatchedHash={digest}"),
+        format!("version=1.2\npatchedHash={digest}\npatchedHash={digest}"),
+        format!("version=1.2\npatchedHash={digest}\nver\\u0073ion=1.3"),
+        "version=1.2\npatchedHash=invalid".to_owned(),
+        format!(
+            "version=1.2\npatchedHash={digest}\n#{}",
+            "x".repeat(16 * 1024)
+        ),
+    ] {
+        paperclip(&root, body.as_bytes());
+        assert_eq!(load(), Err(MaterialError::InvalidSource));
+    }
+    paperclip(
+        &root,
+        format!("version=1.2\npatchedHash={digest}").as_bytes(),
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(jar)
+        .unwrap()
+        .set_len(crate::projects::artifact_zip::MAX_JAR_SIZE + 1)
+        .unwrap();
+    assert_eq!(load(), Err(MaterialError::InvalidSource));
+}
