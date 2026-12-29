@@ -317,7 +317,7 @@ fn read_cache(root: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn write_cache(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
-    write_slot(root, ARTIFACTS, expected, bytes)
+    write_slot(root, ARTIFACTS, expected, bytes).map(drop)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -334,7 +334,7 @@ pub(super) fn write_slot(
     _slot: CacheSlot<'_>,
     _expected: Option<&[u8]>,
     _bytes: &[u8],
-) -> io::Result<()> {
+) -> io::Result<Option<FileStamp>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

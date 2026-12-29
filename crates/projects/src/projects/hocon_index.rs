@@ -19,6 +19,7 @@ use crate::{
     project_files::{FileKind, file_identity::FileIdentity, safe_open},
 };
 
+mod manifest;
 mod shard;
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,7 @@ type Key = [u8; 32];
 #[derive(Default, Debug, Eq, PartialEq)]
 pub struct IndexStats {
     pub parsed: usize,
+    pub shards_read: usize,
     pub unchanged: usize,
     pub removed: usize,
     pub skipped: usize,
@@ -131,6 +133,16 @@ fn refresh<F: Serialize>(
         return Ok(stats);
     }
     let root_id = FileIdentity::for_registered_root(root)?;
+    let catalog_slot = manifest::slot(root_id);
+    let catalog_bytes = complete
+        .then(|| read_slot(root, catalog_slot))
+        .and_then(Result::ok);
+    let mut catalog = manifest::Manifest::from_disk(
+        catalog_bytes.as_ref().and_then(Option::as_deref),
+        root_id,
+        version,
+    );
+    let mut catalog_dirty = false;
     for (number, mut paths) in groups.into_iter().enumerate() {
         cancelled(&check)?;
         if paths.is_empty() && !prune {
@@ -138,7 +150,20 @@ fn refresh<F: Serialize>(
         }
         let name = format!("hocon-index-v1-{number:02x}.dat");
         let slot = slot(&name, root_id);
+        paths.sort_unstable_by_key(|(key, _)| *key);
+        paths.dedup_by_key(|(key, _)| *key);
+        let stamp_before = complete
+            .then(|| manifest::segment_stamp(root, &name))
+            .flatten();
+        if let Some(bucket) = &catalog.buckets[number]
+            && Some(&bucket.stamp) == stamp_before.as_ref()
+            && bucket.matches(root, &paths, &check)?
+        {
+            stats.unchanged += paths.len();
+            continue;
+        }
         let before = read_slot(root, slot)?;
+        stats.shards_read += usize::from(before.is_some());
         if before.is_none() && paths.is_empty() {
             continue;
         }
@@ -147,8 +172,6 @@ fn refresh<F: Serialize>(
             .and_then(|bytes| shard::decode(bytes, root_id, version))
             .unwrap_or_default();
         let mut dirty = false;
-        paths.sort_unstable_by_key(|(key, _)| *key);
-        paths.dedup_by_key(|(key, _)| *key);
         if prune {
             let last_len = records.len();
             records.retain(|key, _| paths.binary_search_by_key(key, |(key, _)| *key).is_ok());
@@ -222,11 +245,34 @@ fn refresh<F: Serialize>(
             );
             dirty = true;
         }
-        if dirty {
+        let published = if dirty {
             let encoded = shard::encode(&records, root_id, version)?;
             cancelled(&check)?;
-            write_slot(root, slot, before.as_deref(), &encoded)?;
+            write_slot(root, slot, before.as_deref(), &encoded)?
+        } else {
+            // При гонке во время чтения не связываем факты предыдущего файла
+            // со штампом появившегося на его месте нового.
+            stamp_before
+                .filter(|stamp| Some(stamp) == manifest::segment_stamp(root, &name).as_ref())
+        };
+        if catalog_bytes.is_some() {
+            let bucket = published.map(|stamp| manifest::Bucket::current(stamp, &records));
+            if catalog.buckets[number] != bucket {
+                catalog.buckets[number] = bucket;
+                catalog_dirty = true;
+            }
         }
+    }
+    if catalog_dirty {
+        cancelled(&check)?;
+        let bytes = serde_json::to_vec(&catalog)?;
+        // Отсутствие каталога быстрых штампов не влияет на корректность индекса.
+        write_slot(
+            root,
+            catalog_slot,
+            catalog_bytes.as_ref().and_then(Option::as_deref),
+            &bytes,
+        )?;
     }
     Ok(stats)
 }
