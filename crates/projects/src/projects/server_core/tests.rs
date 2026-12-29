@@ -331,3 +331,44 @@ fn caches_per_root_revalidates_replaced_jar_and_does_not_change_catalog() {
     assert_eq!(project.roots()[0].core(), Some(&CoreDetection::Unknown));
     assert_eq!(fs::read(&catalog).unwrap(), original_catalog);
 }
+
+#[test]
+fn older_paperclip_rejects_conflicting_or_ambiguous_patch_versions() {
+    let area = TestArea::new();
+    let root = area.dir("ambiguous-launcher");
+    let sha = "a".repeat(64);
+    for (patch, game, expected) in [
+        (
+            format!("version=1.16.5\npatchedHash={sha}"),
+            "{}",
+            Some("1.16.5"),
+        ),
+        (
+            format!("version=1.16.5\npatchedHash={sha}"),
+            r#"{"id":"1.16.4"}"#,
+            None,
+        ),
+        (
+            format!("version=1.16.5\nversion=1.16.6\npatchedHash={sha}"),
+            "{}",
+            None,
+        ),
+        (
+            String::from("version=1.16.5\npatchedHash=invalid"),
+            "{}",
+            None,
+        ),
+    ] {
+        let main = "io.papermc.paperclip.Paperclip";
+        write_jar(
+            &root.join("not-a-version.jar"),
+            &[
+                ("META-INF/MANIFEST.MF", manifest(main, "").as_bytes()),
+                ("io/papermc/paperclip/Paperclip.class", b"fixture"),
+                ("patch.properties", patch.as_bytes()),
+                ("version.json", game.as_bytes()),
+            ],
+        );
+        assert_eq!(core(&root).minecraft_version.as_deref(), expected);
+    }
+}

@@ -174,11 +174,12 @@ impl Role {
                 }
                 let plugin = named("plugins") && (names || writes);
                 let jar = !definitely_folder(kind) && is_jar(Path::new(first)) && (names || writes);
+                let patch_override = named(super::super::paperclip::OVERRIDE) && names;
                 let tree = matches!(self, Self::BuildRoot) && names;
                 hint(
-                    tree || jar || plugin,
+                    tree || jar || plugin || patch_override,
                     plugin || (tree && folder_or_unknown(kind)),
-                    jar || plugin,
+                    jar || plugin || patch_override,
                 )
             }
             #[cfg(target_os = "linux")]
@@ -206,7 +207,8 @@ impl Role {
                 let plugins = first.eq_ignore_ascii_case("plugins");
                 let artifacts = match second {
                     None => {
-                        (plugins && names)
+                        ((plugins || first.eq_ignore_ascii_case(super::super::paperclip::OVERRIDE))
+                            && names)
                             || (!definitely_folder(kind)
                                 && is_jar(Path::new(first))
                                 && (names || writes))
@@ -549,6 +551,21 @@ mod tests {
         ]) {
             let event = nested.classify(Path::new(path), kind);
             assert!(event.dirty && !event.artifacts && !event.failure);
+        }
+    }
+
+    #[test]
+    fn legacy_launcher_override_namespace_changes_refresh_artifacts() {
+        #[cfg(target_os = "linux")]
+        let role = Role::BuildRoot;
+        #[cfg(any(windows, target_os = "macos"))]
+        let role = Role::BuildTree;
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            let hint = role.classify(Path::new("paperclip.properties"), kind);
+            assert!(hint.dirty && hint.artifacts);
         }
     }
 

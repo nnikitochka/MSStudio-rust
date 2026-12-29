@@ -30,6 +30,7 @@ mod materials;
 mod movement;
 mod naming;
 mod nbt;
+mod paperclip;
 mod recovery;
 mod repository;
 mod root_management;

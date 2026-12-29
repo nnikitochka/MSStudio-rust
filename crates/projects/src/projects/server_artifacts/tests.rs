@@ -146,7 +146,7 @@ fn deletion_rename_same_size_replacement_and_changed_core_refresh_only_facts() {
     assert_eq!(deleted.core(), &CoreDetection::Unknown);
     assert!(deleted.plugins_complete());
     assert!(deleted.plugins().is_empty());
-    assert_eq!(stored_cache(&root).artifacts(), deleted);
+    assert_eq!(stored_cache(&root).artifacts(&root), deleted);
 }
 
 #[cfg(unix)]
@@ -167,7 +167,7 @@ fn handles_corruption_readonly_and_future_versions_without_touching_user_files()
     let file = cache_dir.join(CACHE_FILE);
     fs::write(&file, b"{truncated").unwrap();
     assert_eq!(refresh(&root), inspected);
-    assert_eq!(stored_cache(&root).artifacts(), inspected);
+    assert_eq!(stored_cache(&root).artifacts(&root), inspected);
     let future = br#"{"version":1234,"future_payload":{"not_ours":true}}"#;
     fs::write(&file, future).unwrap();
     assert_eq!(refresh(&root), inspected);
@@ -507,11 +507,11 @@ fn windows_cache_rejects_linked_files_and_preserves_future_versions() {
     let inspected = refresh(&root);
     let directory = root.join(CACHE_DIR);
     let cache = directory.join(CACHE_FILE);
-    assert_eq!(stored_cache(&root).artifacts(), inspected);
+    assert_eq!(stored_cache(&root).artifacts(&root), inspected);
     let expected = fs::read(&plugin).unwrap();
     fs::write(&cache, b"{truncated").unwrap();
     assert_eq!(refresh(&root), inspected);
-    assert_eq!(stored_cache(&root).artifacts(), inspected);
+    assert_eq!(stored_cache(&root).artifacts(&root), inspected);
     let future = br#"{"version":1234,"future_payload":{"not_ours":true}}"#;
     fs::write(&cache, future).unwrap();
     assert_eq!(refresh(&root), inspected);
@@ -631,5 +631,53 @@ fn cancelled_inspection_neither_replaces_the_cache_nor_publishes_artifacts() {
     assert_eq!(
         refresh_cancellable(&root, &cancel).unwrap().plugins()[0].manifests[0].name,
         "Changed"
+    );
+}
+
+#[test]
+fn old_paperclip_publishes_resource_version_and_refreshes_override_on_cache_hits() {
+    let area = TestArea::new();
+    let root = area.dir("old-paperclip");
+    let declared = format!("version=1.16.5\npatchedHash={}\n", "a".repeat(64));
+    jar(
+        &root.join("renamed.jar"),
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\nMain-Class: com.destroystokyo.paperclip.Paperclip\n\n",
+            ),
+            ("com/destroystokyo/paperclip/Paperclip.class", b"fixture"),
+            ("patch.properties", declared.as_bytes()),
+        ],
+    );
+    let version = |result: &CoreDetection| {
+        let CoreDetection::Detected { core } = result else {
+            panic!("expected launcher");
+        };
+        assert_eq!(core.kind, server_core::ServerCoreKind::Paperclip);
+        core.minecraft_version.clone()
+    };
+    assert_eq!(version(refresh(&root).core()).as_deref(), Some("1.16.5"));
+    let mut previous = stored_cache(&root);
+    previous.version = 3;
+    let old_core = previous.core.jars[0].core.as_mut().unwrap();
+    old_core.minecraft_version = None;
+    old_core.evidence = server_core::CoreEvidence::Launcher;
+    fs::write(
+        root.join(CACHE_DIR).join(CACHE_FILE),
+        serde_json::to_vec(&previous).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(version(refresh(&root).core()).as_deref(), Some("1.16.5"));
+    assert_eq!(stored_cache(&root).version, FORMAT_VERSION);
+    let unchanged = fs::read(root.join(CACHE_DIR).join(CACHE_FILE)).unwrap();
+    fs::write(root.join("paperclip.properties"), b"version=1.2.3").unwrap();
+    assert_eq!(version(refresh(&root).core()), None);
+    assert_eq!(version(&server_core::detect(&root)), None);
+    fs::remove_file(root.join("paperclip.properties")).unwrap();
+    assert_eq!(version(refresh(&root).core()).as_deref(), Some("1.16.5"));
+    assert_eq!(
+        unchanged,
+        fs::read(root.join(CACHE_DIR).join(CACHE_FILE)).unwrap()
     );
 }

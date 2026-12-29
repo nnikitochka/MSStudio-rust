@@ -71,6 +71,12 @@ fn class_path(main: &str) -> Option<String> {
         .then(|| format!("{}.class", main.replace('.', "/")))
 }
 
+pub(super) fn is_legacy_paperclip(main: &str) -> bool {
+    class_path(main)
+        .as_deref()
+        .is_some_and(|class| matches!(class, PAPERCLIP_LEGACY | PAPERCLIP_OLD))
+}
+
 pub(super) fn recognize(meta: JarMetadata, jar: PathBuf) -> Option<ServerCore> {
     if PLUGINS.iter().any(|marker| meta.has(marker)) {
         return None;

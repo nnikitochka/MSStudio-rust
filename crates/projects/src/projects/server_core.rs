@@ -39,6 +39,7 @@ pub enum ServerCoreKind {
 #[serde(rename_all = "snake_case")]
 pub enum CoreEvidence {
     Launcher,
+    LegacyPaperclipPatch,
     BundledDistribution,
     ServerManifest,
 }
@@ -74,6 +75,20 @@ pub enum CoreDetection {
 }
 
 impl CoreDetection {
+    /// Кэш JAR описывает только архив; внешние настройки проверяем заново при публикации.
+    pub(super) fn for_root(mut self, root: &Path) -> Self {
+        if let Self::Detected { core } = &mut self
+            && core.evidence == CoreEvidence::LegacyPaperclipPatch
+            && !matches!(super::paperclip::has_default_settings(root), Ok(true))
+        {
+            core.minecraft_version = None;
+            core.protocol_version = None;
+            core.minecraft_java_version = None;
+            core.evidence = CoreEvidence::Launcher;
+        }
+        self
+    }
+
     pub(super) fn valid(&self) -> bool {
         match self {
             Self::Detected { core } => core.valid(),
@@ -137,7 +152,7 @@ pub(super) fn detect(root: &Path) -> CoreDetection {
     if incomplete {
         CoreDetection::Incomplete
     } else if let Some(core) = detected {
-        CoreDetection::Detected { core }
+        CoreDetection::Detected { core }.for_root(root)
     } else {
         CoreDetection::Unknown
     }

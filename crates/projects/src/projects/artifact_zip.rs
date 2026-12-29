@@ -110,6 +110,17 @@ pub(super) fn read_selected(
     Ok(selected)
 }
 
+pub(super) fn parse_sha256(digest: &str) -> Option<[u8; 32]> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut checksum = [0; 32];
+    for (i, byte) in checksum.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(checksum)
+}
+
 struct BudgetedRead<'a> {
     file: &'a File,
     jar: u64,

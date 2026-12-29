@@ -77,7 +77,38 @@ pub(in crate::projects) fn inspect(
         versions: entries.remove(VERSIONS),
         bundled_main: entries.remove(MAIN),
     };
-    Ok(signatures::recognize(meta, relative))
+    let legacy = meta
+        .field("main-class")
+        .is_some_and(signatures::is_legacy_paperclip);
+    let mut result = signatures::recognize(meta, relative);
+    if legacy
+        && let Some(core) = &mut result
+        && core.kind == super::ServerCoreKind::Paperclip
+    {
+        use crate::projects::paperclip::{MAX_PATCH_METADATA, PATCH, declaration};
+        // Отдельное ограниченное чтение только для старого лаунчера: файл с таким
+        // именем внутри произвольного плагина или другого ядра нас не касается.
+        let patch = artifact_zip::read_selected(file, remaining, |name| {
+            (name == PATCH).then_some((PATCH, MAX_PATCH_METADATA))
+        });
+        if let Ok(patch) = patch
+            && let Some(declared) = patch.get(PATCH).and_then(|bytes| declaration(bytes))
+        {
+            core.evidence = super::CoreEvidence::LegacyPaperclipPatch;
+            if core
+                .minecraft_version
+                .as_deref()
+                .is_none_or(|v| v == declared.version)
+            {
+                core.minecraft_version = Some(declared.version.to_owned());
+            } else {
+                core.minecraft_version = None;
+                core.protocol_version = None;
+                core.minecraft_java_version = None;
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn invalid() -> io::Error {
