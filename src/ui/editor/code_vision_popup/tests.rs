@@ -34,25 +34,19 @@ fn russian_usage_count_distinguishes_zero_one_and_teens() {
     assert_eq!(partial_label(l, 1), "≥ 1 использование");
 }
 
-/// Настоящий worker и проектная область, а не подставленная строка по имени.
-/// Проверяем путь от щелчка по счётчику до guarded action и координат в буфере.
 #[cfg(any(target_os = "linux", windows))]
-#[test]
-fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_document() {
-    use crate::{
-        project_io::{IoHost, ProjectIo},
-        ui::test_support::HeadlessContextExt,
-    };
+fn indexed_fixture(
+    source: &str,
+    first_usages: usize,
+) -> (
+    msstudio_app::project_io::fixtures::EditingFixture,
+    crate::project_io::ProjectIo,
+) {
+    use crate::project_io::{IoHost, ProjectIo};
     use msstudio_app::project_io::fixtures::EditingFixture;
-    use std::{cell::Cell, sync::mpsc::channel, time::Duration};
+    use std::{sync::mpsc::channel, time::Duration};
 
-    // Воспроизводим прокручиваемое окно из нативной проверки (15 ссылок).
-    let mut source = String::from("root_key = 1024\nfirst = ${root_key}\nsecond = ${root_key}\n");
-    let second_byte = source.rfind("root_key").unwrap();
-    for i in 0..13 {
-        source.push_str(&format!("extra_{i} = ${{root_key}}\n"));
-    }
-    let mut fixture = EditingFixture::for_file("test.conf", &source);
+    let mut fixture = EditingFixture::for_file("test.conf", source);
     let mut io = ProjectIo::new(Ok(fixture.repo.clone()));
     let (wake, woken) = channel();
     let host = IoHost {
@@ -75,7 +69,7 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
                 s.complete
                     && s.declarations
                         .first()
-                        .is_some_and(|d| d.complete && d.usages.len() == 15)
+                        .is_some_and(|d| d.complete && d.usages.len() == first_usages)
             })
         {
             break;
@@ -84,6 +78,61 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
             .recv_timeout(Duration::from_secs(8))
             .expect("HOCON worker completed");
     }
+    (fixture, io)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn usage_lenses_reserve_space_only_above_referenced_keys() {
+    use crate::ui::test_support::HeadlessContextExt;
+
+    let ctx = Context::default();
+    for (source, positive) in [
+        ("unused = 1\nanother = 2", false),
+        ("unused = 1\nspare = 2, used = 3\nreference = ${used}", true),
+    ] {
+        let (fixture, _io) = indexed_fixture(source, 0);
+        let doc = fixture.state.model().editor.document.unwrap();
+        ctx.run_headless_ui(Default::default(), |ui| {
+            let map = super::super::code_vision::geometry(ui, ui.id(), &doc, true);
+            if positive {
+                let map = map.expect("ссылка добавляет строку над used");
+                let map = map.lock().unwrap();
+                let (decl, height) = map.anchor(1).unwrap();
+                let declaration = &doc.document.hocon_usage_lenses().unwrap().declarations[decl];
+                assert_eq!(&source[declaration.range.clone()], "used");
+                assert!(map.anchor(0).is_none());
+                assert!(map.anchor(2).is_none());
+                assert_eq!(map.text_top(0), 0.);
+                assert_eq!(map.text_top(1), 2. * height);
+                assert_eq!(map.row_at(3. * height), 2);
+                assert_eq!(map.total(), 4. * height);
+            } else {
+                assert!(
+                    map.is_none(),
+                    "без ссылок остаётся обычная геометрия текста"
+                );
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+}
+
+/// Настоящий worker и проектная область, а не подставленная строка по имени.
+/// Проверяем путь от щелчка по счётчику до guarded action и координат в буфере.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_document() {
+    use crate::ui::test_support::HeadlessContextExt;
+    use std::cell::Cell;
+
+    // Воспроизводим прокручиваемое окно из нативной проверки (15 ссылок).
+    let mut source = String::from("root_key = 1024\nfirst = ${root_key}\nsecond = ${root_key}\n");
+    let second_byte = source.rfind("root_key").unwrap();
+    for i in 0..13 {
+        source.push_str(&format!("extra_{i} = ${{root_key}}\n"));
+    }
+    let (fixture, io) = indexed_fixture(&source, 15);
     let ctx = Context::default();
     let mut studio = Studio::with_state(
         &ctx,
