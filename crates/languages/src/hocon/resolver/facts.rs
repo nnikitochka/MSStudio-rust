@@ -101,6 +101,33 @@ impl TryFrom<Wire> for DocumentFacts {
     fn try_from(data: Wire) -> Result<Self, Self::Error> {
         let path_count = data.names.len();
         let valid_range = |range: &Range<u32>| range.start <= range.end && range.end <= data.bytes;
+        let text_bytes = data
+            .names
+            .iter()
+            .map(|key| key.name.len())
+            .chain(
+                data.queries
+                    .iter()
+                    .flat_map(|q| q.parts.iter().map(|p| p.name.len())),
+            )
+            .chain(data.events.iter().filter_map(|event| match event {
+                Event::Include {
+                    resource: Local::Sibling(path) | Local::File(path),
+                    ..
+                } => Some(path.len()),
+                _ => None,
+            }))
+            .try_fold(0usize, usize::checked_add);
+        let reference_parts = data
+            .queries
+            .iter()
+            .map(|q| q.parts.len())
+            .try_fold(0usize, usize::checked_add);
+        if text_bytes.is_none_or(|bytes| bytes > data.bytes as usize)
+            || reference_parts.is_none_or(|n| n > MAX_HIGHLIGHTS)
+        {
+            return Err("некорректный объём структурного индекса HOCON");
+        }
         if data.bytes as usize > MAX_SOURCE_BYTES
             || path_count > MAX_HIGHLIGHTS
             || data.events.len() > MAX_HIGHLIGHTS

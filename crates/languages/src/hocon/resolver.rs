@@ -77,9 +77,14 @@ pub(in crate::hocon) fn resolve(
         stack: vec![0],
         occurrences: 0,
         expanded_bytes: 0,
+        inspected_bytes: source.len(),
         index: Builder::default(),
         addresses: Vec::new(),
-        root_fields: BTreeMap::new(),
+        root_fields: facts
+            .queries()
+            .iter()
+            .filter_map(|q| q.owner_at.map(|at| (at, None)))
+            .collect(),
     };
     graph.expand(&facts, 0, 0)?;
     graph.finish(&facts)
@@ -104,10 +109,11 @@ struct Graph<'a> {
     stack: Vec<u16>,
     occurrences: usize,
     expanded_bytes: usize,
+    inspected_bytes: usize,
     // Единственный порядок для всех операций, физический адрес хранится отдельно.
     index: Builder,
     addresses: Vec<Address>,
-    root_fields: BTreeMap<u32, Field>,
+    root_fields: BTreeMap<u32, Option<Field>>,
 }
 
 impl Graph<'_> {
@@ -142,14 +148,13 @@ impl Graph<'_> {
                     keys[k] = Some(node);
                     let pos = self.address(document, range.clone())?;
                     let definitions = &mut self.index.nodes[node].definitions;
-                    if document == 0 {
-                        self.root_fields.insert(
-                            range.start,
-                            Field {
-                                node,
-                                index: definitions.len(),
-                            },
-                        );
+                    if document == 0
+                        && let Some(slot) = self.root_fields.get_mut(&range.start)
+                    {
+                        *slot = Some(Field {
+                            node,
+                            index: definitions.len(),
+                        });
                     }
                     definitions.push(Definition {
                         range: pos..pos + 1,
@@ -262,9 +267,20 @@ impl Graph<'_> {
         if self.dependencies.len() >= MAX_DOCUMENTS || Instant::now() >= self.deadline {
             return None;
         }
-        let budget = MAX_SOURCE_BYTES.min(MAX_EXPANDED_BYTES.saturating_sub(self.expanded_bytes));
+        let budget = MAX_SOURCE_BYTES
+            .min(MAX_EXPANDED_BYTES.saturating_sub(self.expanded_bytes.max(self.inspected_bytes)));
         let properties = path.extension().is_some_and(|ext| ext == "properties");
-        let source = match (self.load)(&path, budget) {
+        let loaded = if budget == 0 {
+            Load::Unknown
+        } else {
+            (self.load)(&path, budget)
+        };
+        if let Load::Text(text) = &loaded {
+            // Отбракованный, неподдержанный или синтаксически неверный снимок
+            // тоже потребил байты: его нельзя бесплатно читать по всему графу.
+            self.inspected_bytes = self.inspected_bytes.saturating_add(text.len().min(budget));
+        }
+        let source = match loaded {
             Load::Facts(facts) if !properties && facts.source_bytes() <= budget => {
                 Source::Ready(facts)
             }
@@ -299,17 +315,12 @@ impl Graph<'_> {
                 .collect();
             let owner = query
                 .owner_at
-                .and_then(|at| self.root_fields.get(&at).copied());
+                .and_then(|at| self.root_fields.get(&at).copied().flatten());
             self.index.collect(
                 &parts,
                 owner,
                 query.optional,
-                |range| {
-                    query
-                        .parts
-                        .iter()
-                        .any(|p| p.range.start as usize == range.start && p.selectable)
-                },
+                |i, _| query.parts[i].selectable,
                 &mut targets,
                 &mut diagnostics,
             )?;
@@ -333,7 +344,11 @@ fn local_path(from: &Path, resource: &Local) -> Option<PathBuf> {
         Local::Sibling(raw) => (from.parent()?, raw),
         Local::External => return None,
     };
-    if raw.is_empty() || raw.len() > 4096 || raw.starts_with('/') || raw.contains(['\\', ':', '\0'])
+    if raw.is_empty()
+        || raw.len() > 4096
+        || raw.starts_with(['/', '\\'])
+        || raw.contains([':', '\0'])
+        || raw.contains('\\') && !std::path::is_separator('\\')
     {
         return None;
     }

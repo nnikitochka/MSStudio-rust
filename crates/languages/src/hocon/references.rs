@@ -201,7 +201,7 @@ impl Builder {
                 &path,
                 pending.owner,
                 pending.optional,
-                |range| !source[range.clone()].contains(['\r', '\n']),
+                |_, range| !source[range.clone()].contains(['\r', '\n']),
                 &mut targets,
                 &mut diagnostics,
             )?;
@@ -237,7 +237,7 @@ impl Builder {
         path: &[path::Segment],
         owner: Option<Field>,
         optional: bool,
-        selectable: impl Fn(&Range<usize>) -> bool,
+        selectable: impl Fn(usize, &Range<usize>) -> bool,
         targets: &mut Vec<ReferenceTarget>,
         diagnostics: &mut Vec<HoconDiagnostic>,
     ) -> Option<()> {
@@ -246,7 +246,7 @@ impl Builder {
             let anchor = last.selected.range.start;
             for (i, (part, resolved)) in path.iter().zip(&resolved).enumerate() {
                 let range = part.range.clone();
-                if range.is_empty() || !selectable(&range) {
+                if range.is_empty() || !selectable(i, &range) {
                     continue;
                 }
                 let declaration = if i + 1 == path.len() {
@@ -294,7 +294,21 @@ impl Builder {
         let mut result = Vec::with_capacity(path.len());
         let mut scope = 0;
         let mut since = 0;
-        let mut before = u32::MAX;
+        // Видимость прямой самоссылки ограничена сразу для всего пути.
+        // Иначе более позднее непрозрачное include скрывало бы доказанный
+        // предыдущий ключ ещё до прохода к последнему сегменту.
+        let before = owner
+            .and_then(|field| {
+                let mut prefix = 0;
+                for part in path {
+                    prefix = *self.nodes[prefix].children.get(&part.name)?;
+                    if prefix == field.node {
+                        return Some(self.nodes[prefix].definitions[field.index].range.start);
+                    }
+                }
+                None
+            })
+            .unwrap_or(u32::MAX);
         let mut include = None::<u32>;
         for (index, part) in path.iter().enumerate() {
             let current = &self.nodes[scope];
@@ -311,9 +325,6 @@ impl Builder {
             // Ссылка на присваиваемый ключ видит предыдущее объявление,
             // а не себя или более позднее присваивание этого же поля.
             let self_reference = owner.is_some_and(|field| field.node == next);
-            if let Some(field) = owner.filter(|_| self_reference) {
-                before = before.min(node.definitions[field.index].range.start);
-            }
             let start = node
                 .definitions
                 .partition_point(|item| item.range.start < since);
