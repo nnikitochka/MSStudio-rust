@@ -68,15 +68,8 @@ pub(in crate::hocon) fn resolve(
         return local.finish(source, tokens, deadline);
     }
     let facts = facts::from_builder(local, source, tokens, deadline)?;
-    resolve_facts(
-        input.path,
-        &facts,
-        input.load,
-        deadline,
-        dependencies,
-        false,
-    )
-    .map(|result| result.0)
+    resolve_facts(input.path, &facts, input.load, deadline, dependencies, None)
+        .map(|result| result.0)
 }
 
 /// Структурный поиск по индексированному файлу использует точно тот же выбор
@@ -84,6 +77,7 @@ pub(in crate::hocon) fn resolve(
 pub fn indexed_references(
     root: &Path,
     facts: &DocumentFacts,
+    also_imported: bool,
     mut load: impl FnMut(&Path, usize) -> Load,
 ) -> Option<IndexedReferences> {
     if !root_path_ok(root) {
@@ -96,7 +90,7 @@ pub fn indexed_references(
         &mut load,
         Instant::now() + crate::syntax::PHASE_BUDGET,
         &mut dependencies,
-        true,
+        Some(also_imported),
     )?;
     Some(IndexedReferences {
         dependencies,
@@ -132,7 +126,7 @@ fn resolve_facts(
     load: &mut Loader<'_>,
     deadline: Instant,
     dependencies: &mut Vec<PathBuf>,
-    trace_uncertain: bool,
+    trace_uncertain: Option<bool>,
 ) -> Option<(References, Vec<String>)> {
     let mut graph = Graph {
         load,
@@ -353,7 +347,7 @@ impl Graph<'_> {
     fn finish(
         mut self,
         facts: &DocumentFacts,
-        trace_uncertain: bool,
+        trace_uncertain: Option<bool>,
     ) -> Option<(References, Vec<String>)> {
         self.index.prepare();
         let mut targets = Vec::new();
@@ -375,7 +369,7 @@ impl Graph<'_> {
                 .owner_at
                 .and_then(|at| self.root_fields.get(&at).copied().flatten());
             let start = targets.len();
-            self.index.collect(
+            let definitely_missing = self.index.collect(
                 &parts,
                 owner,
                 query.optional,
@@ -383,7 +377,9 @@ impl Graph<'_> {
                 &mut targets,
                 &mut diagnostics,
             )?;
-            if trace_uncertain && targets.len() - start != parts.len() {
+            if trace_uncertain.is_some_and(|also_imported| also_imported || !definitely_missing)
+                && targets.len() - start != parts.len()
+            {
                 let mut proven = targets[start..].iter().peekable();
                 for part in &parts {
                     if proven

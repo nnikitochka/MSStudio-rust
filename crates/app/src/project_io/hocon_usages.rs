@@ -245,11 +245,12 @@ pub(super) fn build(project: &Project, request: &Request) -> Option<HoconUsageLe
         if !relevant.contains(candidate.as_path()) && !in_context {
             continue;
         }
-        let Some(resolved) =
-            resolver::indexed_references(candidate, &record.facts, |dependency, limit| {
-                reader.include(dependency, limit, &records)
-            })
-        else {
+        let Some(resolved) = resolver::indexed_references(
+            candidate,
+            &record.facts,
+            in_context,
+            |dependency, limit| reader.include(dependency, limit, &records),
+        ) else {
             complete = false;
             continue;
         };

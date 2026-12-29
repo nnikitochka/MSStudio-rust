@@ -310,7 +310,7 @@ fn reverse_edges_are_the_inverse_of_click_with_overrides_and_repeated_includes()
     let file = Path::new("types/common.conf");
     let parsed = parse_facts(source).unwrap();
     let facts = Arc::new(parse_facts(common).unwrap());
-    let reverse = indexed_references(root, &parsed, |p, _| {
+    let reverse = indexed_references(root, &parsed, false, |p, _| {
         if p == file {
             Load::Facts(facts.clone())
         } else {
@@ -354,9 +354,16 @@ fn reverse_edges_are_the_inverse_of_click_with_overrides_and_repeated_includes()
 fn contextual_child_without_a_standalone_target_is_not_a_proven_usage() {
     let source = "copy=${someValue}";
     let query = parse_facts(source).unwrap();
-    let result = indexed_references(Path::new("child.conf"), &query, |_, _| Load::Missing).unwrap();
+    let result =
+        indexed_references(Path::new("child.conf"), &query, true, |_, _| Load::Missing).unwrap();
     assert_eq!(result.targets(Path::new("child.conf")).count(), 0);
     assert_eq!(result.uncertain, ["someValue"]);
+    let standalone =
+        indexed_references(Path::new("child.conf"), &query, false, |_, _| Load::Missing).unwrap();
+    assert!(
+        standalone.uncertain.is_empty(),
+        "отсутствие в доказанном standalone-контексте не делает одноимённые ключи неопределёнными"
+    );
 }
 
 #[test]
