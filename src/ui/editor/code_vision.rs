@@ -65,9 +65,7 @@ pub(super) fn geometry(
     }
     let mut anchors = Vec::new();
     for (i, d) in source.declarations.iter().enumerate() {
-        if (!(source.complete && d.complete) && d.usages.is_empty())
-            || folds.is_some_and(|f| f.hidden_at(d.range.start).is_some())
-        {
+        if d.usages.is_empty() || folds.is_some_and(|f| f.hidden_at(d.range.start).is_some()) {
             continue;
         }
         let row = folding::visual(active, d.line);
