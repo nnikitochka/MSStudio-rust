@@ -1016,7 +1016,10 @@ impl eframe::App for Studio {
             self.color_preview.sync(context, &mut self.presentation);
             self.resources_runtime.sync(context, &mut self.presentation);
             self.poll_storage(context);
-            if self.project_io.poll_hocon_graph(&self.io_host, &mut self.presentation) {
+            if self
+                .project_io
+                .poll_hocon_graph(&self.io_host, &mut self.presentation)
+            {
                 context.request_repaint();
             }
             self.pump_nbt(context);

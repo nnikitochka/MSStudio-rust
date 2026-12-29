@@ -27,7 +27,15 @@ pub(super) struct Projection {
 impl Projection {
     pub(super) fn bytes(&self) -> usize {
         self.previous.bytes()
-            + self.versions.iter().map(|(path, _)| path.as_os_str().len() + std::mem::size_of::<(PathBuf, HoconDependencyVersion)>() + 32).sum::<usize>()
+            + self
+                .versions
+                .iter()
+                .map(|(path, _)| {
+                    path.as_os_str().len()
+                        + std::mem::size_of::<(PathBuf, HoconDependencyVersion)>()
+                        + 32
+                })
+                .sum::<usize>()
     }
 }
 
@@ -42,14 +50,26 @@ impl PreviewMetadata {
 
 impl PreviewText {
     pub(crate) fn hocon_dependency_version(&self, path: &Path) -> Option<HoconDependencyVersion> {
-        self.metadata.exact_hocon()?.hocon_graph.as_ref()?.versions.get(path).cloned()
+        self.metadata
+            .exact_hocon()?
+            .hocon_graph
+            .as_ref()?
+            .versions
+            .get(path)
+            .copied()
     }
 
-    pub(crate) fn with_hocon_graph(mut self, analysis: crate::domain::hocon::HoconAnalysis, versions: HoconVersions) -> Self {
+    pub(crate) fn with_hocon_graph(
+        mut self,
+        analysis: crate::domain::hocon::HoconAnalysis,
+        versions: HoconVersions,
+    ) -> Self {
         let previous = self.metadata.clone();
         self.set_syntax_analysis(SyntaxAnalysis::Hocon(analysis));
         if let Some(AnalysisSnapshot::Authoritative(snapshot)) = &mut self.metadata.analysis {
-            Arc::get_mut(snapshot).expect("new syntax snapshot").hocon_graph = Some(Box::new(Projection { previous, versions }));
+            Arc::get_mut(snapshot)
+                .expect("new syntax snapshot")
+                .hocon_graph = Some(Box::new(Projection { previous, versions }));
         }
         self
     }
@@ -66,11 +86,16 @@ impl Workspace {
         let SyntaxAnalysis::Hocon(analysis) = &root.analysis else {
             return None;
         };
-        analysis.needs_graph().then(|| HoconDocumentPin(Arc::downgrade(root)))
+        analysis
+            .needs_graph()
+            .then(|| HoconDocumentPin(Arc::downgrade(root)))
     }
 
     pub(crate) fn hocon_depends_on(&self, id: FileId, path: &Path) -> bool {
-        let Some(snapshot) = self.editor_metadata(id).and_then(PreviewMetadata::exact_hocon) else {
+        let Some(snapshot) = self
+            .editor_metadata(id)
+            .and_then(PreviewMetadata::exact_hocon)
+        else {
             return false;
         };
         // Неизвестный состав графа: во время первичного чтения не пропустить изменение.
@@ -80,11 +105,15 @@ impl Workspace {
         let SyntaxAnalysis::Hocon(analysis) = &snapshot.analysis else {
             return false;
         };
-        analysis.dependencies().iter().any(|entry| entry == path || entry.starts_with(path))
+        analysis
+            .dependencies()
+            .iter()
+            .any(|entry| entry == path || entry.starts_with(path))
     }
 
     pub(crate) fn remove_hocon_graph(&mut self, id: FileId) {
-        let previous = self.editor_metadata(id)
+        let previous = self
+            .editor_metadata(id)
             .and_then(PreviewMetadata::exact_hocon)
             .and_then(|snapshot| snapshot.hocon_graph.as_ref())
             .map(|graph| graph.previous.clone());
@@ -93,12 +122,21 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn publish_hocon_graph(&mut self, id: FileId, expected: &HoconDocumentPin, preview: PreviewText) -> bool {
+    pub(crate) fn publish_hocon_graph(
+        &mut self,
+        id: FileId,
+        expected: &HoconDocumentPin,
+        preview: PreviewText,
+    ) -> bool {
         if self.hocon_pin(id).as_ref() != Some(expected) {
             return false;
         }
-        let Some(old) = self.editor_metadata(id) else { return false };
-        let bytes = self.preview_storage_bytes(id).unwrap_or_default()
+        let Some(old) = self.editor_metadata(id) else {
+            return false;
+        };
+        let bytes = self
+            .preview_storage_bytes(id)
+            .unwrap_or_default()
             .saturating_sub(old.bytes())
             .saturating_add(preview.metadata.bytes());
         if !self.reserve_preview(id, bytes) {

@@ -51,8 +51,9 @@ mod batch;
 mod deletion;
 mod documents;
 mod file_copy;
-mod java_catalog;
 mod hocon_graph;
+mod hocon_index;
+mod java_catalog;
 mod movement;
 mod naming;
 mod nbt;
@@ -89,6 +90,7 @@ pub struct ProjectIo {
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
     plugin_board_pending: Option<plugin_board::Job>,
     hocon_pending: Option<Box<hocon_graph::Pending>>,
+    hocon_index: Option<Box<hocon_index::Pending>>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -169,6 +171,7 @@ impl ProjectIo {
             build_pending: None,
             plugin_board_pending: None,
             hocon_pending: None,
+            hocon_index: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),

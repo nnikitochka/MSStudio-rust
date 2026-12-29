@@ -939,12 +939,21 @@ impl Workspace {
 
 impl Workspace {
     pub(super) fn editor_metadata(&self, id: FileId) -> Option<&super::PreviewMetadata> {
-        self.edits.states.get(&id).and_then(|state| state.editor_buffer.as_ref()).map(|editor| &editor.metadata)
+        self.edits
+            .states
+            .get(&id)
+            .and_then(|state| state.editor_buffer.as_ref())
+            .map(|editor| &editor.metadata)
             .or_else(|| self.previews.get(&id).map(|preview| &preview.metadata))
     }
 
     pub(super) fn replace_hocon_metadata(&mut self, id: FileId, metadata: super::PreviewMetadata) {
-        if let Some(editor) = self.edits.states.get_mut(&id).and_then(|state| state.editor_buffer.as_mut()) {
+        if let Some(editor) = self
+            .edits
+            .states
+            .get_mut(&id)
+            .and_then(|state| state.editor_buffer.as_mut())
+        {
             editor.metadata = metadata;
             // Меняются только ссылки и семантическая диагностика. Структура/складки того же текста прежние.
         } else if let Some(preview) = self.previews.get_mut(&id) {

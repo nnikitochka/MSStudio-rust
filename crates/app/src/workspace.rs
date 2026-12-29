@@ -20,7 +20,9 @@ pub use edit::buffer::{
 };
 pub mod guides;
 mod hocon_graph;
+mod hocon_inventory;
 pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
+pub(crate) use hocon_inventory::IndexRequest;
 mod image;
 mod large_text;
 mod nbt;
@@ -292,7 +294,10 @@ impl PreviewMetadata {
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
             ) => {
                 snapshot.analysis.bytes()
-                    + snapshot.hocon_graph.as_deref().map_or(0, hocon_graph::Projection::bytes)
+                    + snapshot
+                        .hocon_graph
+                        .as_deref()
+                        .map_or(0, hocon_graph::Projection::bytes)
                     + std::mem::size_of_val(snapshot.links.as_ref())
                     + snapshot
                         .interactive_links
@@ -742,6 +747,7 @@ struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
+    hocon: hocon_inventory::Inventory,
     configuration_files: [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()],
     health: RootHealth,
     binding: crate::domain::projects::RootBinding,
@@ -754,6 +760,7 @@ pub struct Workspace {
     epoch: u64,
     folders: HashMap<FolderId, ProjectFileId>,
     server_trees: Vec<ServerTree>,
+    hocon_index_pending: bool,
     active_root: Option<ServerRootId>,
     partial_roots: usize,
     indexed_nodes: usize,

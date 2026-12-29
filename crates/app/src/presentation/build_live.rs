@@ -70,6 +70,9 @@ impl BuildLive {
         {
             return false;
         }
+        if event.hocon_only {
+            return false;
+        }
         let changed = self.available != Some(event.available);
         self.available = Some(event.available);
         // Единственное ожидающее обновление. Событие каталога не
@@ -129,6 +132,20 @@ impl Presentation {
     }
 
     pub fn build_watch_event(&mut self, event: WatchEvent) -> bool {
+        if self
+            .build_live
+            .scope
+            .as_ref()
+            .is_some_and(|(_, scope)| *scope == event.scope)
+        {
+            use crate::domain::projects::HoconChanges;
+            self.workspace.hocon_cache_watch(&event.scope, &event.hocon);
+            match &event.hocon {
+                HoconChanges::Paths(paths) => self.hocon_files_changed(&event.scope, Some(paths)),
+                HoconChanges::Rescan => self.hocon_files_changed(&event.scope, None),
+                HoconChanges::None => {}
+            }
+        }
         let invalidated = (event.artifacts || !event.available)
             && self
                 .build_live

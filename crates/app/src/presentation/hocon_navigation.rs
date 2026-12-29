@@ -33,9 +33,6 @@ impl ReferenceRead {
             return None;
         }
         let root = workspace.file(origin)?.source.as_ref()?.root_id();
-        if workspace.active_root() != Some(root) {
-            return None;
-        }
         let document = workspace.document(origin)?;
         let (Some(path), target) = document.analysis()?.reference_declaration(&source)? else {
             return None;
@@ -158,7 +155,6 @@ impl Presentation {
         if self.virtual_editor_active()
             || workspace.epoch() != pin.epoch
             || workspace.active_file() != Some(pin.origin)
-            || workspace.active_root() != Some(pin.binding.id())
             || workspace.root_binding(pin.binding.id()) != Some(&pin.binding)
             || workspace.edit_generation(pin.origin) != pin.generation
             || workspace

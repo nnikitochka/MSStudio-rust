@@ -23,8 +23,8 @@ mod diagnostic_reason;
 mod editing;
 mod hocon_navigation;
 pub use hocon_navigation::ReferenceRead;
-pub(crate) mod hocon_graph;
 mod editor_popup;
+pub(crate) mod hocon_graph;
 pub use editor_popup::{EditorFoldGroup, EditorMenuEntry, EditorMenuIntent, EditorPopupOwner};
 #[cfg(test)]
 mod folding_tests;
