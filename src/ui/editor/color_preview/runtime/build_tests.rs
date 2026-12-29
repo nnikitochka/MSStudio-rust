@@ -86,8 +86,8 @@ fn render(ctx: &Context, studio: &Studio, state: &Presentation) -> String {
 
 fn publish_prepared(runtime: &mut Runtime, ctx: &Context, state: &mut Presentation, batch: Batch) {
     let (tx, rx) = mpsc::channel();
-    tx.send(
-        batch
+    tx.send(PreparedBatch {
+        rows: batch
             .rows
             .iter()
             .map(|&line| {
@@ -97,7 +97,17 @@ fn publish_prepared(runtime: &mut Runtime, ctx: &Context, state: &mut Presentati
                 )
             })
             .collect(),
-    )
+        summaries: batch
+            .long_lists
+            .iter()
+            .map(|&list| {
+                (
+                    list.start as u32,
+                    prepare_list_summary(&batch.document, list, runtime.include_plain),
+                )
+            })
+            .collect(),
+    })
     .unwrap();
     runtime.preview = Some(PreviewJob { batch, rx });
     runtime.sync(ctx, state);

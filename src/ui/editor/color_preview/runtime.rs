@@ -892,6 +892,11 @@ fn prepare_row(
 }
 
 #[cfg(test)]
+fn publish_rows(ctx: &Context, batch: &Batch, rows: Vec<(usize, Row)>) {
+    publish(ctx, batch, rows, Vec::new());
+}
+
+#[cfg(test)]
 mod build_tests;
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 #[test]
-fn list_backdrop_obeys_rendered_plain_policy_and_ignores_non_list_rows() {
+fn list_backdrop_membership_is_independent_of_plain_font_policy() {
     use crate::ui::editor::test_fixture;
     let (_, active) = test_fixture::editor(
         "title: '&eHeading'\nlore:\n  - '&aFirst'\n  - 'plain'\n  - '&bThird'\n  # &cComment\n  - '&dLast'\n",
@@ -15,7 +15,9 @@ fn list_backdrop_obeys_rendered_plain_policy_and_ignores_non_list_rows() {
     assert!(ready(0, true).list.is_none());
     assert!(ready(1, true).list.is_none());
     assert!(ready(3, false).values.is_empty());
-    assert!(ready(3, false).list.is_none());
+    let unchanged_plain = ready(3, false);
+    assert!(unchanged_plain.list == Some(plain));
+    assert!(unchanged_plain.raw.is_empty());
     assert!(ready(5, true).list.is_none());
     assert_eq!(first.member.next_item_start, Some(plain.member.item_start));
     assert_eq!(plain.member.next_item_start, Some(third.member.item_start));
@@ -28,10 +30,10 @@ fn list_backdrop_obeys_rendered_plain_policy_and_ignores_non_list_rows() {
     );
     let a = prepare_row(&mixed.document, 1, false).list.unwrap();
     let b = prepare_row(&mixed.document, 2, false).list.unwrap();
-    assert_ne!(a.member.next_item_start, Some(b.member.item_start));
+    assert_eq!(a.member.next_item_start, Some(b.member.item_start));
     let mixed = prepare_row(&mixed.document, 1, true);
     assert_eq!(mixed.values.len(), 2);
-    assert!(mixed.list.is_none());
+    assert!(mixed.list == Some(a));
 }
 
 #[test]
@@ -116,7 +118,7 @@ fn same_tall_viewport_does_not_request_rows_outside_the_budget() {
             )
         })
         .collect();
-    publish(&ctx, &batch, rows);
+    publish_rows(&ctx, &batch, rows);
     assert!(verify(0));
     assert!(take_request(&ctx).is_none());
     // В следующий кадр обычная прокрутка добавляет лишь новую строку.
@@ -232,7 +234,7 @@ fn color_click_reveals_on_press_and_ignores_jitter() {
                     super::super::request(&ctx, &active, 0);
                     let batch = take_request(&ctx).unwrap();
                     let prepared = prepare_row(&batch.document, 0, false).values.pop().unwrap();
-                    publish(
+                    publish_rows(
                         &ctx,
                         &batch,
                         vec![(
@@ -463,7 +465,7 @@ fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
                     fallbacks: Vec::new(),
                     caret_x: (0..count).map(|i| i as f32 * 8.).collect(),
                 });
-                publish(
+                publish_rows(
                     &ctx,
                     &batch,
                     vec![(
@@ -606,7 +608,7 @@ fn first_document_paint_waits_for_projection_and_warm_tabs_do_not_wait() {
                             )
                         })
                         .collect();
-                    publish(&ctx, batch, rows);
+                    publish_rows(&ctx, batch, rows);
                 }
                 let update = studio.virtual_document(ui, rect, active, true, &mut Vec::new());
                 if typing {
@@ -708,7 +710,7 @@ fn inline_layout_maps_clicks_and_restores_original_under_caret() {
         assert_eq!(prepared.values.len(), 1);
         let prepared = prepared.values.into_iter().next().unwrap();
         let bounds = prepared.interior.clone();
-        publish(
+        publish_rows(
             &ctx,
             &batch,
             vec![(

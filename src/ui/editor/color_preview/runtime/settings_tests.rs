@@ -139,7 +139,7 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
         let mut row = prepare_row(&batch.document, 0, false);
         assert_eq!(row.values.len(), 1, "{name}");
         let prepared = row.values.pop().unwrap();
-        publish(
+        publish_rows(
             &ctx,
             &batch,
             vec![(
