@@ -9,10 +9,25 @@ use crate::color_preview::MAX_VALUE_BYTES;
 pub(crate) const MAX_ANCESTORS: usize = 32;
 const MAX_WRAPPER_CHILDREN: u32 = 32;
 
-/// Только точный диапазон самостоятельного однострочного литерала.
+/// Точный диапазон самостоятельного литерала. Для YAML-блока храним одно
+/// доказательство на весь CST-узел, не материализуя содержимое и строки.
 /// Ошибка в другой блочной паре не лишает этот литерал его роли,
 /// однако узлы восстановления не становятся источником диапазонов.
 pub(crate) fn range(node: Node<'_>, source: &str) -> Option<Range<usize>> {
+    if node.kind() == "block_scalar" {
+        let block = node.parent()?;
+        // Исключаем тегированные/якорные блоки, сложные ключи и восстановление.
+        if node.has_error()
+            || node.is_missing()
+            || block.kind() != "block_node"
+            || block.has_error()
+            || block.named_child_count() != 1
+            || block.byte_range() != node.byte_range()
+        {
+            return None;
+        }
+        return value_path(block).then(|| node.byte_range());
+    }
     match node.kind() {
         "single_quote_scalar" | "double_quote_scalar" => {}
         "plain_scalar"
