@@ -740,6 +740,7 @@ keys! {
     ResourcesVariants => "resources.variants",
     ResourcesReload => "resources.reload",
     ResourcesCatalogCancelled => "resources.catalog.cancelled",
+    ReadinessVersionTitle => "resources.readiness.version_title",
     ReadinessTitle => "resources.readiness.title",
     ReadinessOpen => "resources.readiness.open",
     ReadinessFont => "resources.readiness.font",

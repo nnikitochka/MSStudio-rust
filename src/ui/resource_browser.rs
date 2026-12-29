@@ -107,7 +107,7 @@ fn resource_volume_control(
 
 /// Управление загрузкой остаётся в браузере, сам ход работы показывается
 /// общей панелью прогресса. Stop звука — отдельная команда.
-fn resource_preload_controls(
+fn resource_readiness_link(
     ui: &mut Ui,
     model: &ResourcePreloadModel,
     t: Localization,
@@ -265,8 +265,7 @@ impl Studio {
                         && (preload.phase != ResourcePreloadPhase::Idle
                             || model.tab == ResourceTab::Sounds)
                 }) {
-                    if let Some((response, action)) =
-                        resource_preload_controls(controls, preload, t)
+                    if let Some((response, action)) = resource_readiness_link(controls, preload, t)
                         && response.clicked()
                     {
                         actions.push(Action::Resource(action));
@@ -645,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn preload_controls_fit_narrow_and_wide_panel_and_keep_distinct_actions() {
+    fn resource_link_routes_nonready_phases_to_one_menu_at_every_panel_width() {
         use ResourcePreloadPhase::{
             Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
         };
@@ -675,7 +674,7 @@ mod tests {
                         Layout::top_down(Align::Min),
                     );
                     let before = panel.cursor().min.y;
-                    let control = resource_preload_controls(&mut panel, &model, t);
+                    let control = resource_readiness_link(&mut panel, &model, t);
                     assert_eq!(control.as_ref().map(|(_, action)| *action), expected);
                     if matches!(phase, Ready) {
                         assert_eq!(panel.cursor().min.y, before, "ready cache reserves no row");

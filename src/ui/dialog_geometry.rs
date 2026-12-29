@@ -540,6 +540,7 @@ pub(super) fn dialog_id(kind: DialogWindowKind) -> Id {
         DialogWindowKind::Materials => "material-catalog",
         DialogWindowKind::PluginDependencies => "plugin-dependencies",
         DialogWindowKind::Processes => "download-progress-docked",
+        DialogWindowKind::ResourceReadiness => "resource-readiness-window",
     })
 }
 

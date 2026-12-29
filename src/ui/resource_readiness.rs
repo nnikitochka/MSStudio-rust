@@ -21,7 +21,7 @@ pub(super) struct Window {
 }
 
 fn id() -> Id {
-    Id::unique("resource-readiness-window")
+    super::dialog_geometry::dialog_id(DialogWindowKind::ResourceReadiness)
 }
 
 fn label(status: ResourceReadiness) -> Key {
@@ -129,6 +129,10 @@ impl Studio {
         let r = g.rect();
         let t = self.localization;
         let model = self.presentation.resource_readiness_model();
+        let title = model.version.map_or_else(
+            || std::borrow::Cow::Borrowed(t.text(Key::ReadinessTitle)),
+            |v| std::borrow::Cow::Owned(t.text(Key::ReadinessVersionTitle).replace("{version}", v)),
+        );
         let mut action = None;
         let first = self.resource_readiness.bounds.is_none();
         if first {
@@ -143,7 +147,7 @@ impl Studio {
             let chrome = floating_popup_chrome(
                 ui,
                 outer,
-                t.text(Key::ReadinessTitle),
+                &title,
                 t.text(Key::DownloadProgressHide),
                 self.palette,
             );
