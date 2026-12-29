@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn code_vision_never_delivers_a_late_result_to_another_tab() {
-        let source = format!("{SOURCE}local = ${label}\n");
+        let source = format!("{SOURCE}local = ${{label}}\n");
         let mut f = EditingFixture::for_file("screen.conf", &source);
         fs::create_dir(f.root.join("packs")).unwrap();
         fs::write(f.root.join("packs/names.conf"), TARGET).unwrap();
