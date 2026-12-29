@@ -360,6 +360,18 @@ impl Manifest {
             .min_by_key(|rule| rule.path.iter().filter(|part| *part == "*").count())
     }
 
+    /// Именованные дочерние поля существующей карты. Wildcard у родителя
+    /// связывает конкретный путь; wildcard вместо имени не является
+    /// предложением. Порядок объявления сохраняется без дубликатов.
+    pub fn declared_keys(&self, mapping_path: &[String]) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::HashSet::new();
+        self.rules.iter().filter_map(move |rule| {
+            let (name, parent) = rule.path.split_last()?;
+            (name != "*" && path_matches(parent, mapping_path) && seen.insert(name.as_str()))
+                .then_some(name.as_str())
+        })
+    }
+
     pub fn has_value_completions(&self) -> bool {
         !self.value_completions.is_empty()
     }

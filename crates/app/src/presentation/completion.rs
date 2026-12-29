@@ -155,6 +155,7 @@ enum CompletionSource<'a> {
         default_lowercase: bool,
     },
     StaticValues(Vec<&'a ScalarSuggestion>),
+    DeclaredKeys(Vec<&'a str>),
     Catalog {
         source: CatalogSource,
         default_lowercase: bool,
@@ -210,16 +211,29 @@ impl<'a> CompletionProvider<'a> {
                     });
                 }
                 let context = yaml::key_completion_context(text, caret)?;
-                let rule = manifest.key_completion(&context.mapping_path)?;
-                let source = match rule.source() {
-                    CatalogSource::BukkitMaterials => CompletionSource::Materials {
-                        default_lowercase: rule.lowercase(),
-                    },
-                    source => CompletionSource::Catalog {
-                        source,
-                        default_lowercase: false,
-                        filter: None,
-                    },
+                let source = if let Some(rule) = manifest.key_completion(&context.mapping_path) {
+                    if !context.catalog_eligible {
+                        return None;
+                    }
+                    match rule.source() {
+                        CatalogSource::BukkitMaterials => CompletionSource::Materials {
+                            default_lowercase: rule.lowercase(),
+                        },
+                        source => CompletionSource::Catalog {
+                            source,
+                            default_lowercase: false,
+                            filter: None,
+                        },
+                    }
+                } else {
+                    let keys: Vec<_> = manifest
+                        .declared_keys(&context.mapping_path)
+                        .filter(|name| !context.present_keys.contains(*name))
+                        .collect();
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    CompletionSource::DeclaredKeys(keys)
                 };
                 let range =
                     if context.quoted && !matches!(source, CompletionSource::Materials { .. }) {
@@ -271,6 +285,7 @@ pub struct CompletionCandidate {
 enum CandidateInsertion {
     LegacyMaterial,
     Literal(Box<str>),
+    DeclaredKey,
     Catalog {
         source: CatalogSource,
         value: bool,
@@ -381,6 +396,14 @@ impl CompletionRequest {
                     prefix: context.prefix,
                     case: CompletionCase::Preserve,
                 });
+            }
+            CompletionSource::DeclaredKeys(keys) => {
+                return CompletionOutcome::Ready(CompletionItems::declared_keys(
+                    context.range,
+                    context.prefix,
+                    context.needs_colon,
+                    keys,
+                ));
             }
             CompletionSource::Materials { default_lowercase } => (
                 CatalogSource::BukkitMaterials,
@@ -544,6 +567,28 @@ fn catalog_candidates(names: Vec<String>) -> Vec<CompletionCandidate> {
 }
 
 impl CompletionItems {
+    fn declared_keys(
+        range: Range<usize>,
+        prefix: String,
+        needs_colon: bool,
+        keys: Vec<&str>,
+    ) -> Self {
+        Self {
+            range,
+            needs_colon,
+            candidates: keys
+                .into_iter()
+                .map(|name| CompletionCandidate {
+                    name: name.to_owned(),
+                    right_text: None,
+                    insertion: CandidateInsertion::DeclaredKey,
+                })
+                .collect(),
+            prefix,
+            case: CompletionCase::Preserve,
+        }
+    }
+
     /// Одно представление имени для показа и принятия. Материалы ядра
     /// канонически UPPERCASE; нижний регистр создаём только для отображаемого
     /// элемента или при вставке. Последняя ASCII-буква текущего префикса
@@ -588,7 +633,7 @@ impl CompletionItems {
                     || byte.is_ascii_digit()
                     || matches!(byte, b'_' | b'-' | b'.' | b':' | b'/')
             }),
-            Some(CandidateInsertion::Literal(_)) => true,
+            Some(CandidateInsertion::Literal(_) | CandidateInsertion::DeclaredKey) => true,
             _ => text
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
@@ -640,11 +685,21 @@ impl CompletionItems {
             CandidateInsertion::Literal(literal) => {
                 return Some((self.range.clone(), literal.to_string()));
             }
-            CandidateInsertion::Catalog { value, .. } => {
+            CandidateInsertion::Catalog { .. } | CandidateInsertion::DeclaredKey => {
                 let name = self.display_name(index)?;
-                // Ключи каталога — проверенные enum/канонические ID без
-                // ': ' и специальных символов. Значения всегда String.
-                let mut text = catalog_string_literal(&name, *value);
+                let quote = match candidate.insertion {
+                    CandidateInsertion::Catalog { value, .. } => value,
+                    CandidateInsertion::DeclaredKey => {
+                        // Bukkit-конфиг может читаться и YAML 1.1. Имена
+                        // схемы остаются String для обоих вариантов YAML.
+                        name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                            || ["y", "n", "yes", "no", "on", "off"]
+                                .iter()
+                                .any(|alias| name.eq_ignore_ascii_case(alias))
+                    }
+                    _ => unreachable!(),
+                };
+                let mut text = catalog_string_literal(&name, quote);
                 if self.needs_colon {
                     text.push_str(": ");
                 }
@@ -679,6 +734,7 @@ impl CompletionItems {
                 let rank = if matches!(
                     candidate.insertion,
                     CandidateInsertion::Literal(_)
+                        | CandidateInsertion::DeclaredKey
                         | CandidateInsertion::Catalog {
                             source: CatalogSource::MinecraftSounds,
                             ..
@@ -701,6 +757,7 @@ impl CompletionItems {
             if matches!(
                 candidate.insertion,
                 CandidateInsertion::Literal(_)
+                    | CandidateInsertion::DeclaredKey
                     | CandidateInsertion::Catalog {
                         source: CatalogSource::MinecraftSounds,
                         ..
@@ -978,7 +1035,11 @@ impl Presentation {
         }
         let after = self.workspace.document(target.id)?.text;
         let (range, prefix) = match items.insertion() {
-            Some(CandidateInsertion::Literal(_)) | Some(CandidateInsertion::Catalog { .. }) => {
+            Some(
+                CandidateInsertion::Literal(_)
+                | CandidateInsertion::Catalog { .. }
+                | CandidateInsertion::DeclaredKey,
+            ) => {
                 let range = updated_range(before, &after, items.range.clone(), target.caret)?;
                 let raw = after.get(range.clone())?;
                 let caret = target.caret.checked_sub(range.start)?;
@@ -990,6 +1051,8 @@ impl Presentation {
                     })
                 ) {
                     yaml::resource_value_completion_prefix(raw, caret)?
+                } else if matches!(items.insertion(), Some(CandidateInsertion::DeclaredKey)) {
+                    yaml::schema_key_completion_prefix(raw, caret)?
                 } else {
                     yaml::value_completion_prefix(raw, caret)?
                 };

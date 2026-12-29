@@ -1,7 +1,7 @@
 //! Контекст явного дополнения YAML. Не меняет документ, не проверяет
 //! схему и не запускает расширения. Синтаксические роли подтверждает CST.
 
-use std::{collections::HashSet, ops::Range, time::Instant};
+use std::{borrow::Cow, collections::HashSet, ops::Range, time::Instant};
 
 use tree_sitter::{Node, Parser};
 
@@ -20,18 +20,23 @@ const MATERIAL_KEY: &str = "material";
 /// Диапазон заменяемого ключа и путь содержащего его mapping. Все
 /// координаты относятся к исходному UTF-8 тексту, а не к пробному CST.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct YamlKeyCompletionContext {
+pub struct YamlKeyCompletionContext<'a> {
     pub mapping_path: Vec<String>,
     pub range: Range<usize>,
     pub prefix: String,
     pub needs_colon: bool,
     pub quoted: bool,
+    /// Явные соседние ключи только непосредственной карты; текущий
+    /// редактируемый ключ и синтетическая проба сюда не входят.
+    pub present_keys: HashSet<Cow<'a, str>>,
+    /// Каталоги сохраняют прежнюю узкую область обычных идентификаторов.
+    pub catalog_eligible: bool,
 }
 
 /// Только по явному запросу дополнения. Если после локального завершения
 /// незаконченного токена грамматика не подтверждает прямой ключ блочного
 /// mapping, не угадываем контекст по отступам.
-pub fn key_completion_context(source: &str, caret: usize) -> Option<YamlKeyCompletionContext> {
+pub fn key_completion_context(source: &str, caret: usize) -> Option<YamlKeyCompletionContext<'_>> {
     if source.len() > MAX_SOURCE_BYTES || !source.is_char_boundary(caret) || source.contains('\0') {
         return None;
     }
@@ -50,21 +55,29 @@ pub fn key_completion_context(source: &str, caret: usize) -> Option<YamlKeyCompl
         && let Some(key) = pair_at(root, &original, line.content)
     {
         let (pair, mut range) = key;
+        let raw = source.get(range.clone())?;
+        let key_start = range.start;
         // В уже доказанном строковом ключе сохраняем существующие
         // кавычки; namespaced ID внутри них не требует экранирования.
-        let quoted = source.get(range.clone())?.starts_with(['\'', '"']);
+        let quoted = raw.starts_with(['\'', '"']);
         if quoted {
             range.start += 1;
             range.end = range.end.checked_sub(1)?;
         }
         if range.start <= caret && caret <= range.end {
-            let path = mapping_path(root, pair, &original, None, deadline)?;
+            let scope = mapping_scope(root, pair, &original, false, deadline)?;
             return Some(YamlKeyCompletionContext {
-                mapping_path: path,
-                prefix: source.get(range.start..caret)?.to_owned(),
+                mapping_path: scope.path,
+                prefix: if quoted {
+                    scalar_prefix(raw, caret - key_start, false, false)?
+                } else {
+                    source.get(range.start..caret)?.to_owned()
+                },
                 range,
                 needs_colon: false,
                 quoted,
+                present_keys: scope.siblings,
+                catalog_eligible: scope.catalog_eligible,
             });
         }
         // Ключ уже распознан: позиция после него является значением,
@@ -101,19 +114,15 @@ pub fn key_completion_context(source: &str, caret: usize) -> Option<YamlKeyCompl
     if key != (range.start..range.start + key_len) {
         return None;
     }
-    let path = mapping_path(
-        root,
-        pair,
-        &probe,
-        range.is_empty().then_some(pair),
-        deadline,
-    )?;
+    let scope = mapping_scope(root, pair, &probe, range.is_empty(), deadline)?;
     Some(YamlKeyCompletionContext {
-        mapping_path: path,
+        mapping_path: scope.path,
         prefix: source.get(range.start..caret)?.to_owned(),
         range,
         needs_colon: true,
         quoted: false,
+        present_keys: scope.siblings,
+        catalog_eligible: scope.catalog_eligible,
     })
 }
 
@@ -270,6 +279,18 @@ pub fn value_completion_context(source: &str, caret: usize) -> Option<YamlValueC
 /// при каждом символе и без ложного переноса пути на другой ключ.
 pub fn value_completion_prefix(raw: &str, caret: usize) -> Option<String> {
     scalar_prefix(raw, caret, true, false)
+}
+
+/// Уточняем только токен ключа; двоеточие, перенос строки и другие
+/// структурные правки требуют нового доказательства через CST.
+pub fn schema_key_completion_prefix(raw: &str, caret: usize) -> Option<String> {
+    if raw.starts_with(['\'', '"']) {
+        scalar_prefix(raw, caret, true, false)
+    } else if raw.is_empty() || plain_fragment(raw) {
+        Some(raw.get(..caret)?.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Живой префикс ресурса: без смены YAML-роли при вводе ':'/'.'/'/'.
@@ -685,6 +706,33 @@ fn plain_key<'tree, 'source>(
     })
 }
 
+/// Обычные идентификаторы проходят прежнее доказательство. Дополнительно
+/// схема может описывать буквальные строковые ключи: читаем только
+/// однострочный скаляр CST и декодируем его тем же ограниченным кодом,
+/// что для значений. Теги, alias, числа и составные ключи не угадываем.
+fn mapping_key<'tree, 'source>(
+    pair: Node<'tree>,
+    input: &Input<'source>,
+) -> Option<(Node<'tree>, Cow<'source, str>, bool)> {
+    if let Some((key, name)) = plain_key(pair, input) {
+        return Some((key, Cow::Borrowed(name), true));
+    }
+    let (key, text) = scalar_pair_key(pair, input, true)?;
+    let raw = input.token(key.byte_range())?;
+    if raw == "<<" {
+        // Merge способен добавить неявных соседей. Не разворачиваем его
+        // и не предлагаем потенциальный дубликат.
+        return None;
+    }
+    let name = if raw.starts_with(['\'', '"']) {
+        Cow::Owned(scalar_prefix(raw, raw.len().checked_sub(1)?, false, false)?)
+    } else {
+        Cow::Borrowed(text)
+    };
+    (name.len() <= MAX_KEY_BYTES && !name.chars().any(char::is_control))
+        .then_some((key, name, false))
+}
+
 fn pair_at<'tree>(
     root: Node<'tree>,
     input: &Input<'_>,
@@ -694,7 +742,7 @@ fn pair_at<'tree>(
     let mut node = root.descendant_for_byte_range(key_start, key_start + width)?;
     for _ in 0..MAX_ANCESTRY_NODES {
         if node.kind() == "block_mapping_pair" {
-            let (key, _) = plain_key(node, input)?;
+            let (key, _, _) = mapping_key(node, input)?;
             let range = key.byte_range();
             return (range.start == key_start).then_some((node, range));
         }
@@ -744,13 +792,19 @@ fn original_allows_probe(root: Node<'_>, range: &Range<usize>, caret: usize) -> 
     false
 }
 
-fn mapping_path(
+struct MappingScope<'a> {
+    path: Vec<String>,
+    siblings: HashSet<Cow<'a, str>>,
+    catalog_eligible: bool,
+}
+
+fn mapping_scope<'a>(
     root: Node<'_>,
     pair: Node<'_>,
-    input: &Input<'_>,
-    probe_pair: Option<Node<'_>>,
+    input: &Input<'a>,
+    synthetic_pair: bool,
     deadline: Instant,
-) -> Option<Vec<String>> {
+) -> Option<MappingScope<'a>> {
     if root.kind() != "stream" || root.has_error() {
         return None;
     }
@@ -768,15 +822,32 @@ fn mapping_path(
     }
     let document = document?;
     let mut mapping = pair.parent().filter(|n| n.kind() == "block_mapping")?;
-    let mut path = Vec::new();
-    let mut skip = probe_pair;
+    let mut scope = MappingScope {
+        path: Vec::new(),
+        siblings: HashSet::new(),
+        catalog_eligible: true,
+    };
+    let mut first = true;
     loop {
-        if Instant::now() >= deadline
-            || !unambiguous_mapping(mapping, input, skip, &mut remaining, deadline)
-        {
+        if Instant::now() >= deadline {
             return None;
         }
-        skip = None;
+        let mut keys = unambiguous_mapping(
+            mapping,
+            input,
+            (first && synthetic_pair).then_some(pair),
+            &mut scope.catalog_eligible,
+            &mut remaining,
+            deadline,
+        )?;
+        if first {
+            if !synthetic_pair {
+                let (_, name, _) = mapping_key(pair, input)?;
+                keys.remove(name.as_ref());
+            }
+            scope.siblings = keys;
+            first = false;
+        }
         let wrapper = mapping.parent().filter(|n| n.kind() == "block_node")?;
         if !only_structure(wrapper, mapping, &mut remaining, deadline) {
             // Alias/tag/anchor или другая неоднозначная обёртка.
@@ -790,17 +861,17 @@ fn mapping_path(
                 {
                     return None;
                 }
-                path.reverse();
-                return Some(path);
+                scope.path.reverse();
+                return Some(scope);
             }
             "block_mapping_pair" => {
                 if parent.child_by_field_name("value") != Some(wrapper)
-                    || path.len() == MAX_MAPPING_DEPTH
+                    || scope.path.len() == MAX_MAPPING_DEPTH
                 {
                     return None;
                 }
-                let (_, key) = plain_key(parent, input)?;
-                path.push(key.to_owned());
+                let (_, key, _) = mapping_key(parent, input)?;
+                scope.path.push(key.into_owned());
                 mapping = parent.parent().filter(|n| n.kind() == "block_mapping")?;
             }
             // Последовательность, flow mapping и сложные ключи v1
@@ -810,31 +881,31 @@ fn mapping_path(
     }
 }
 
-fn unambiguous_mapping(
+fn unambiguous_mapping<'a>(
     mapping: Node<'_>,
-    input: &Input<'_>,
+    input: &Input<'a>,
     probe_pair: Option<Node<'_>>,
+    catalog_eligible: &mut bool,
     remaining: &mut usize,
     deadline: Instant,
-) -> bool {
+) -> Option<HashSet<Cow<'a, str>>> {
     let mut keys = HashSet::new();
     for pair in mapping.named_children(&mut mapping.walk()) {
         if !visit(remaining, deadline) {
-            return false;
+            return None;
         }
         if pair.kind() == "comment" || probe_pair == Some(pair) {
             continue;
         }
-        let Some((_, key)) = plain_key(pair, input) else {
-            return false;
-        };
+        let (_, key, catalog_key) = mapping_key(pair, input)?;
+        *catalog_eligible &= catalog_key;
         // Не переносим правило в другую карту из-за дублирующихся
         // одноимённых ключей или неизвестного преобразования сложных ключей.
         if !keys.insert(key) {
-            return false;
+            return None;
         }
     }
-    true
+    Some(keys)
 }
 
 #[cfg(test)]
