@@ -700,15 +700,6 @@ impl Studio {
         let narrow_status = body.status.width() < 290.;
         let mut message = status_text(model, scene, narrow_status, t);
         let full_status = status_text(model, scene, false, t);
-        if body.canvas.is_some()
-            && scene.is_some_and(|scene| !scene.layout.cards.is_empty())
-            && view.camera.zoom < 0.42
-            && !model.updating
-            && model.failure.is_none()
-        {
-            message.push_str(" · ");
-            message.push_str(t.text(Key::PluginBoardOverview));
-        }
         let selected = model.board.as_ref().and_then(|board| {
             let edge = model.selected_edge?;
             Some((&board.graph, edge, board.graph.relations.get(edge)?))

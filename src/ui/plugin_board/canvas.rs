@@ -741,13 +741,51 @@ fn draw_heads(
     }
 }
 
-fn card_label(painter: &Painter, rect: Rect, label: &str, font: FontId, ink: Color32) {
-    let mut job =
-        eframe::egui::text::LayoutJob::simple(label.to_owned(), font, ink, rect.width().max(1.));
+fn card_label(
+    painter: &Painter,
+    rect: Rect,
+    world_width: f32,
+    label: &str,
+    mut font: FontId,
+    ink: Color32,
+    zoom: f32,
+) {
+    use eframe::egui::{emath::GuiRounding, epaint::TextShape};
+
+    let painter = painter.with_clip_rect(rect);
+    // Не создаём глифы, когда область отсечения не покрывает ни одного
+    // пикселя. Это физическое ограничение, а не порог масштаба камеры.
+    if !painter
+        .clip_rect()
+        .round_to_pixels(painter.pixels_per_point())
+        .is_positive()
+    {
+        return;
+    }
+    // Три размера в атласе вместо создания новых глифов на каждый шаг
+    // колеса. Разметка и сокращение строки происходят в координатах
+    // карточки, а готовая геометрия букв масштабируется вместе с ней.
+    let raster_zoom = zoom.round().clamp(1., MAX_ZOOM);
+    font.size *= raster_zoom;
+    let mut job = eframe::egui::text::LayoutJob::simple(
+        label.to_owned(),
+        font,
+        Color32::PLACEHOLDER,
+        world_width * raster_zoom,
+    );
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = painter.layout_job(job);
-    painter.with_clip_rect(rect).galley(rect.min, galley, ink);
+    if !galley.is_empty() {
+        let mut shape = TextShape::new(Pos2::ZERO, galley, ink);
+        if zoom != raster_zoom {
+            shape.transform(eframe::egui::emath::TSTransform::from_scaling(
+                zoom / raster_zoom,
+            ));
+        }
+        shape.pos = rect.min;
+        painter.add(shape);
+    }
 }
 
 fn draw_cards(
@@ -815,20 +853,17 @@ fn draw_cards(
             ),
             StrokeKind::Inside,
         );
-        if camera.zoom < 0.42 {
-            continue;
-        }
+        let world_width = card.width as f32 - 24.;
         let inner = rect.shrink2(vec2(12., 9.) * camera.zoom);
         let name_row = inner.with_max_y(inner.top() + 18. * camera.zoom);
         card_label(
             painter,
             name_row,
+            world_width,
             &node.name,
-            FontId::new(
-                13.5 * camera.zoom,
-                FontFamily::Name("inter-reference-bold".into()),
-            ),
+            FontId::new(13.5, FontFamily::Name("inter-reference-bold".into())),
             status_ink,
+            camera.zoom,
         );
         let info = if node.status == NodeStatus::Present {
             node.version
@@ -841,9 +876,11 @@ fn draw_cards(
         card_label(
             painter,
             row,
+            world_width,
             info,
-            FontId::proportional(11.5 * camera.zoom),
+            FontId::proportional(11.5),
             color(palette.muted),
+            camera.zoom,
         );
     }
 }
@@ -1426,7 +1463,6 @@ mod tests {
             nodes: None,
             relations: &[1],
         };
-        // Не задействуем шрифты: данный тест проверяет команды отрисовки и геометрию.
         let mut camera = Camera {
             center: pos2(248., 46.),
             zoom: 0.38,
@@ -1435,6 +1471,7 @@ mod tests {
         };
         let marks = details::Marks::default();
         let ctx = Context::default();
+        crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
         let frame = ctx.run_headless_ui(
             RawInput {
                 screen_rect: Some(view),
@@ -1496,6 +1533,214 @@ mod tests {
             hit(&camera, view, scene, target.center()),
             Some(Hover::Node(1))
         ));
+    }
+
+    #[test]
+    fn canvas_labels_scale_below_the_old_cutoff_and_stay_inside_card_rows() {
+        use crate::{theme::ISLAND_DARK, ui::test_support::HeadlessContextExt};
+        use eframe::egui::{Context, RawInput};
+        use msstudio_projects::plugin_graph::GraphNode;
+
+        let names = [
+            "WorldEdit",
+            "Очень длинное имя расширения с несколькими словами и Unicode 漢字",
+        ];
+        let long_version = "1.22.333-".repeat(10);
+        let versions = ["7.4.5", long_version.as_str()];
+        let graph = DependencyGraph {
+            nodes: names
+                .into_iter()
+                .zip(versions)
+                .map(|(name, version)| GraphNode {
+                    name: name.into(),
+                    version: Some(version.into()),
+                    status: NodeStatus::Present,
+                    aliases: vec![],
+                    jar: None,
+                    platforms: vec![],
+                    candidates: vec![],
+                    bootstrapper: false,
+                })
+                .collect(),
+            relations: vec![],
+            displayed: vec![],
+            self_provided: Default::default(),
+            complete: true,
+            runtime_known: true,
+            paper_loader: false,
+            legacy_paper: false,
+        };
+        let layout = BoardLayout {
+            cards: vec![
+                WorldRect {
+                    x: 16,
+                    y: 16,
+                    width: 208,
+                    height: 60,
+                },
+                WorldRect {
+                    x: 272,
+                    y: 16,
+                    width: 208,
+                    height: 60,
+                },
+            ],
+            routes: vec![],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 496,
+                height: 92,
+            },
+        };
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1600., 500.));
+        let scene = Scene {
+            graph: &graph,
+            layout: &layout,
+            nodes: None,
+            relations: &[],
+        };
+        for dpi in [1., 1.5, 2.] {
+            let ctx = Context::default();
+            crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
+            let mut reference_sizes = None;
+            for zoom in [
+                0.07, 0.18, 0.35, 0.41, 0.42, 0.43, 0.85, 1., 1.25, 1.5, 2., 2.5, 3.,
+            ] {
+                let mut raw = RawInput {
+                    screen_rect: Some(view),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&raw.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let mut camera = Camera {
+                    center: pos2(248., 46.),
+                    zoom,
+                    fit: false,
+                    initial: false,
+                };
+                let frame = ctx.run_headless_ui(raw, |ui| {
+                    show(
+                        ui,
+                        view,
+                        scene,
+                        &mut camera,
+                        &ISLAND_DARK,
+                        Localization::russian(),
+                        None,
+                        None,
+                        None,
+                        &details::Marks::default(),
+                        true,
+                    );
+                });
+                let mut sizes = Vec::new();
+                for (i, card) in layout.cards.iter().enumerate() {
+                    let rect = camera.rect(view, *card);
+                    let inner = rect.shrink2(vec2(12., 9.) * zoom);
+                    let name = inner.with_max_y(inner.top() + 18. * zoom);
+                    let version = inner.with_min_y(name.bottom() + 3. * zoom);
+                    for (rect, label) in [(name, names[i]), (version, versions[i])] {
+                        let (clipped, text) = frame
+                            .shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                Shape::Text(text) if text.galley.text() == label => Some((s, text)),
+                                _ => None,
+                            })
+                            .expect("имя и версия видимы без искусственного порога");
+                        assert_eq!(text.pos, rect.min);
+                        assert_eq!(
+                            clipped.clip_rect,
+                            rect.intersect(view).intersect(clipped.clip_rect)
+                        );
+                        assert!(clipped.clip_rect.is_positive());
+                        assert_eq!(text.galley.rows.len(), 1);
+                        assert_eq!(text.galley.elided, i == 1);
+                        assert!(text.galley.num_vertices > 0);
+                        assert!(text.galley.size().x <= rect.width() + zoom);
+                        sizes.push(text.galley.size() / zoom);
+                    }
+                }
+                if zoom < 1.5 {
+                    // Один и тот же растровый размер: геометрия букв строго
+                    // пропорциональна масштабу, включая прежнюю границу 42%.
+                    let reference = reference_sizes.get_or_insert(sizes.clone());
+                    for (first, current) in reference.iter().zip(sizes) {
+                        assert!((*first - current).length() < 0.01);
+                    }
+                }
+                let primitives = ctx.tessellate(frame.shapes, frame.pixels_per_point);
+                assert!(!primitives.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn card_label_zoom_is_bounded_in_font_atlas_and_skips_only_empty_pixel_regions() {
+        use crate::{theme::ISLAND_DARK, ui::test_support::HeadlessContextExt};
+        use eframe::egui::{Context, RawInput};
+        let ctx = Context::default();
+        crate::ui::widgets::configure_theme(&ctx, &ISLAND_DARK);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(800., 400.));
+        let paint = |zoom: f32, origin: Pos2| {
+            ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(view),
+                    ..Default::default()
+                },
+                |ui| {
+                    card_label(
+                        ui.painter(),
+                        Rect::from_min_size(origin, vec2(184., 18.) * zoom),
+                        184.,
+                        "WorldEdit 7.4.5",
+                        FontId::proportional(13.5),
+                        Color32::WHITE,
+                        zoom,
+                    );
+                },
+            )
+        };
+        // Подготавливаем весь ограниченный набор размеров растеризации.
+        for zoom in [1., 2., 3.] {
+            paint(zoom, pos2(32., 40.));
+        }
+        let warmed =
+            ctx.fonts(|fonts| (fonts.font_image_resolution(), fonts.font_atlas_fill_ratio()));
+        for step in 1..=240 {
+            let zoom = step as f32 * MAX_ZOOM / 240.;
+            paint(zoom, pos2(32., 40.));
+        }
+        let after =
+            ctx.fonts(|fonts| (fonts.font_image_resolution(), fonts.font_atlas_fill_ratio()));
+        assert_eq!(
+            warmed, after,
+            "произвольный масштаб не создаёт новые растры глифов"
+        );
+        let tiny = paint(MIN_ZOOM, pos2(32., 40.));
+        assert!(
+            !tiny
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(_)))
+        );
+        let small = paint(0.25, pos2(32., 40.));
+        assert!(
+            small
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(_)))
+        );
+        let outside = paint(1., pos2(-400., 40.));
+        assert!(
+            !outside
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(_)))
+        );
     }
 
     #[test]
