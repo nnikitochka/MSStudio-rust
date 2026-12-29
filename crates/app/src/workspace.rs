@@ -22,6 +22,7 @@ pub mod guides;
 mod hocon_graph;
 mod hocon_inventory;
 pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
+pub use hocon_graph::{HoconUsageDeclaration, HoconUsageLenses, HoconUsageSite};
 pub(crate) use hocon_inventory::IndexRequest;
 mod image;
 mod large_text;
@@ -268,6 +269,7 @@ struct PreviewMetadata {
     full_edit_limit: Option<usize>,
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
+    hocon_usage_lenses: Option<Arc<HoconUsageLenses>>,
     // Геометрия проецируется на текущую ревизию отдельно от семантики.
     indent_guides: Option<Arc<guides::IndentGuides>>,
     first_error: Option<SyntaxErrorPosition>,
@@ -307,6 +309,10 @@ impl PreviewMetadata {
             None => 0,
         };
         syntax
+            + self
+                .hocon_usage_lenses
+                .as_deref()
+                .map_or(0, HoconUsageLenses::bytes)
             + self
                 .indent_guides
                 .as_ref()
@@ -437,6 +443,7 @@ impl PreviewText {
     }
 
     pub(crate) fn set_syntax_analysis(&mut self, analysis: SyntaxAnalysis) {
+        self.metadata.hocon_usage_lenses = None;
         // Координаты вычисляются на worker, а не при рисовании редактора.
         self.metadata.first_error = analysis
             .diagnostics()
@@ -581,6 +588,7 @@ impl PreviewText {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
         document.metadata.analysis = self.projected_analysis(&document.text);
+        document.metadata.hocon_usage_lenses = None;
         document.metadata.indent_guides = self.projected_guides(&document);
         document.metadata.configuration = self.projected_configuration(&document.text);
         document
@@ -1503,6 +1511,7 @@ mod tests {
         assert!(pending.bytes() > PreviewText::new(changed.into()).bytes());
         // Имитируем отказ бюджета в сохранении временных диапазонов.
         pending.metadata.analysis = None;
+        pending.metadata.hocon_usage_lenses = None;
         assert!(pending.links().is_empty());
         let exact = PreviewText::for_path(changed.into(), std::path::Path::new("config.yml"));
         assert!(exact.links().is_empty());

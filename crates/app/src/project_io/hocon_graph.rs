@@ -16,13 +16,18 @@ use crate::{
         projects::{ProjectError, ProjectFileId, ProjectRepository},
     },
     presentation::{Presentation, hocon_graph::Request},
-    workspace::{HoconDependencyVersion, HoconVersions, PreviewText, TextEncoding},
+    workspace::{HoconDependencyVersion, HoconVersions, PreviewText, SyntaxAnalysis, TextEncoding},
 };
 use sha2::{Digest, Sha256};
 
 pub(super) struct Pending {
     token: Arc<AtomicBool>,
-    receiver: Receiver<Option<PreviewText>>,
+    receiver: Receiver<Response>,
+}
+
+enum Response {
+    Forward(PreviewText),
+    Complete(Option<PreviewText>),
 }
 
 impl ProjectIo {
@@ -31,13 +36,20 @@ impl ProjectIo {
         state.sync_hocon_graph();
         let mut changed = false;
         if let Some(pending) = &self.hocon_pending {
-            let response = match pending.receiver.try_recv() {
-                Ok(response) => response,
-                Err(TryRecvError::Disconnected) => None,
-                Err(TryRecvError::Empty) => return false,
-            };
-            if let Some(preview) = response {
-                changed = state.finish_hocon_graph(&pending.token, preview);
+            loop {
+                match pending.receiver.try_recv() {
+                    Ok(Response::Forward(preview)) => {
+                        changed |= state.finish_hocon_graph(&pending.token, preview);
+                    }
+                    Ok(Response::Complete(preview)) => {
+                        if let Some(preview) = preview {
+                            changed |= state.finish_hocon_graph(&pending.token, preview);
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => return changed,
+                }
             }
             self.hocon_pending = None;
         }
@@ -55,11 +67,14 @@ impl ProjectIo {
             .name("msstudio-editor-hocon".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute(repository.ok()?, request)
+                    execute_with_forward(repository.ok()?, request, |preview| {
+                        let _ = sender.send(Response::Forward(preview));
+                        wake();
+                    })
                 }))
                 .ok()
                 .flatten();
-                let _ = sender.send(result);
+                let _ = sender.send(Response::Complete(result));
                 wake();
             });
         if spawn.is_err() {
@@ -69,27 +84,42 @@ impl ProjectIo {
     }
 }
 
+#[cfg(test)]
 fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewText> {
+    execute_with_forward(repository, request, |_| {})
+}
+
+fn execute_with_forward(
+    repository: ProjectRepository,
+    request: Request,
+    mut forward: impl FnMut(PreviewText),
+) -> Option<PreviewText> {
     let Request {
         scope,
         source,
         document,
         overlays,
         cancel,
-    } = request;
+        ..
+    } = &request;
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let mut versions = HoconVersions::new();
     // Отказ в UTF-8/ограничении размера тоже мог прочитать байты.
     let mut disk_left = 4 * 1024 * 1024;
-    let analysis = repository
+    // Короткая блокировка каталога только для получения актуальной привязки;
+    // длительный обратный проход не задерживает сохранение других документов.
+    let project = repository
         .with_project(&scope.project, |project| {
             project.check_binding(&scope.binding)?;
-            Ok(resolver::analyze(
-                source.relative_path(),
-                &document.text,
-                |path, remaining| {
+            Ok(project.clone())
+        })
+        .ok()?;
+    let analysis =
+        matches!(document.analysis(), Some(SyntaxAnalysis::Hocon(hocon)) if hocon.needs_graph())
+            .then(|| {
+                resolver::analyze(source.relative_path(), &document.text, |path, remaining| {
                     if cancel.load(Ordering::Relaxed) {
                         return Load::Unknown;
                     }
@@ -126,11 +156,22 @@ fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewTex
                         Err(ProjectError::Io(ErrorKind::NotFound)) => Load::Missing,
                         Err(_) => Load::Unknown,
                     }
-                },
-            ))
-        })
-        .ok()?;
-    (!cancel.load(Ordering::Relaxed)).then(|| document.with_hocon_graph(analysis, versions))
+                })
+            });
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let publish_forward = analysis.is_some() && document.has_hocon_declarations();
+    let preview = document.clone().with_hocon_graph(analysis, versions);
+    if publish_forward {
+        forward(preview.clone());
+    }
+    let usages = if document.has_hocon_declarations() && !cancel.load(Ordering::Relaxed) {
+        super::hocon_usages::build(&project, &request)
+    } else {
+        None
+    };
+    (!cancel.load(Ordering::Relaxed)).then(|| preview.with_hocon_usages(usages))
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -228,6 +269,112 @@ mod tests {
         assert_eq!(
             dest.editor_buffer.unwrap().primary.head,
             "different = 1\n".len()
+        );
+    }
+
+    #[test]
+    fn code_vision_local_usage_opens_exact_reference_and_rejects_stale_click() {
+        let source = "alpha = 1\nlabel = ${alpha}\n";
+        let mut f = EditingFixture::for_file("definition.conf", source);
+        resolve(&mut f);
+        let doc = f.state.model().editor.document.unwrap();
+        let lenses = doc.document.hocon_usage_lenses().unwrap().clone();
+        let declaration = lenses
+            .declarations
+            .iter()
+            .position(|d| d.range.start == 0)
+            .unwrap();
+        let site = &lenses.declarations[declaration].usages[0];
+        let offset = source.rfind("alpha").unwrap();
+        assert_eq!(site.range.start, offset);
+        let action = Action::OpenHoconUsage {
+            file: f.file,
+            snapshot: lenses.stamp,
+            declaration,
+            usage: 0,
+        };
+        assert_eq!(f.state.dispatch(action), Effect::Changed);
+        assert_eq!(
+            f.state.take_successful_hocon_usage_hint(),
+            Some((f.file, offset, 1))
+        );
+        assert!(
+            f.state
+                .update_text(f.file, source.replace("label", "another"), Instant::now())
+        );
+        assert_eq!(f.state.dispatch(action), Effect::None);
+        assert!(f.state.take_successful_hocon_usage_hint().is_none());
+    }
+
+    fn inject_external_usage(
+        f: &mut EditingFixture,
+        text: &str,
+        stamp: u64,
+    ) -> (Action, crate::domain::projects::WatchScope) {
+        use crate::workspace::{HoconUsageDeclaration, HoconUsageLenses, HoconUsageSite};
+        use std::path::Path;
+        f.state.sync_hocon_graph();
+        let request = f.state.take_hocon_request().expect("definition");
+        let offset = text.rfind("alpha").unwrap();
+        let snapshot = HoconUsageLenses {
+            stamp,
+            path: Arc::from(Path::new("definition.conf")),
+            complete: true,
+            declarations: vec![HoconUsageDeclaration {
+                complete: true,
+                range: 0..5,
+                line: 0,
+                usages: vec![HoconUsageSite {
+                    path: Arc::from(Path::new("usage.conf")),
+                    range: offset..offset + 5,
+                    line: text[..offset].bytes().filter(|&b| b == b'\n').count(),
+                    column: 0,
+                    preview: Arc::from("label = ${alpha}"),
+                    preview_match: 10..15,
+                    version: HoconDependencyVersion::Disk(Sha256::digest(text).into()),
+                }],
+            }],
+        };
+        let preview = request.document.with_hocon_usages(Some(snapshot));
+        assert!(f.state.finish_hocon_graph(&request.cancel, preview));
+        (
+            Action::OpenHoconUsage {
+                file: f.file,
+                snapshot: stamp,
+                declaration: 0,
+                usage: 0,
+            },
+            request.scope,
+        )
+    }
+
+    #[test]
+    fn code_vision_external_jump_checks_exact_disk_version_and_watcher_snapshot() {
+        let mut f = EditingFixture::for_file("definition.conf", "alpha=1");
+        let first = "include \"definition.conf\"\nlabel = ${alpha}\n";
+        let path = f.root.join("usage.conf");
+        fs::write(&path, first).unwrap();
+        let (action, _) = inject_external_usage(&mut f, first, 17);
+        let effect = f.state.dispatch(action);
+        assert!(matches!(effect, Effect::Project(_)));
+        let changed = format!("# new heading\n{first}");
+        fs::write(&path, &changed).unwrap();
+        complete(&mut f.state, &f.repo, effect);
+        assert_eq!(f.state.model().editor.document.unwrap().id, f.file);
+        assert!(f.state.take_successful_hocon_usage_hint().is_none());
+
+        let (action, scope) = inject_external_usage(&mut f, &changed, 18);
+        f.state
+            .hocon_files_changed(&scope, Some(&["another.conf".into()]));
+        assert_eq!(f.state.dispatch(action), Effect::None);
+        let (action, _) = inject_external_usage(&mut f, &changed, 19);
+        let effect = f.state.dispatch(action);
+        complete(&mut f.state, &f.repo, effect);
+        let dest = f.state.model().editor.document.unwrap();
+        assert_ne!(dest.id, f.file);
+        assert_eq!(
+            dest.editor_buffer.unwrap().primary.head,
+            changed.rfind("alpha").unwrap()
         );
     }
 

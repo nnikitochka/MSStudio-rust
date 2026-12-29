@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 type Record = ([u8; 32], DocumentFacts);
 
-fn parse(raw: &str) -> Option<Record> {
+pub(super) fn parse(raw: &str) -> Option<Record> {
     let normalized = TextEncoding::detect(raw).decode_view(raw);
     let facts = parse_facts(&normalized)?;
     Some((Sha256::digest(normalized.as_bytes()).into(), facts))
@@ -85,6 +85,7 @@ impl ProjectIo {
                 job.cancel.store(true, Ordering::Relaxed);
             }
             match job.receiver.try_recv() {
+                Ok(Ok(())) if current => state.hocon_index_completed(&job.scope),
                 Ok(Ok(())) => {}
                 Ok(Err(ProjectError::Io(io::ErrorKind::Interrupted))) => {}
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) if current => {

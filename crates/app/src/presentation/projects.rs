@@ -1349,6 +1349,7 @@ impl Presentation {
             other => other,
         };
         let pending_read = self.projects.pending_read.take();
+        self.sync_hocon_graph();
         // Даже при прежнем FileId не открываем вкладку по устаревшей карте:
         // декларация, корень или открытый буфер могли измениться за время чтения.
         if let ProjectCompletion::ReadFile {
@@ -1600,7 +1601,7 @@ impl Presentation {
                         });
                     }
                     if let Some(reference) = reference {
-                        self.jump_to_reference(id, reference.declaration());
+                        self.jump_to_verified_reference(id, &reference);
                     } else if let Some((file, line, column)) = pending_caret
                         && file == id
                         && self.workspace.has_preview(id)

@@ -30,6 +30,7 @@ pub(super) struct Parsed {
     pub(super) error: Option<HoconDiagnostic>,
     pub(super) recovered: Vec<Range<usize>>,
     pub(super) references: Option<Builder>,
+    pub(super) has_declarations: bool,
     pub(super) material: Option<Range<usize>>,
 }
 
@@ -63,6 +64,7 @@ pub(super) fn check_mode(
         numbers: Vec::new(),
         recovered: Vec::new(),
         folds: FoldBuilder::default(),
+        has_declarations: false,
         references,
         scope: Some(0),
         owner: None,
@@ -113,6 +115,7 @@ pub(super) fn check_mode(
         error,
         recovered,
         references: parser.references,
+        has_declarations: parser.has_declarations,
         material: parser.material,
     })
 }
@@ -146,6 +149,7 @@ struct Parser<'a> {
     recovered: Vec<HoconDiagnostic>,
     folds: FoldBuilder,
     references: Option<Builder>,
+    has_declarations: bool,
     scope: Option<usize>,
     owner: Option<Field>,
     material_at: Option<usize>,
@@ -215,6 +219,7 @@ impl Parser<'_> {
             } else {
                 let key = self.path(H::Key)?;
                 let valid_key = self.tokens[key.clone()].iter().all(|token| token.valid);
+                self.has_declarations |= valid_key && self.arrays == 0;
                 let scope = self.scope;
                 let owner = self.owner;
                 let field = if let Some((index, scope)) = self.references.as_mut().zip(scope) {

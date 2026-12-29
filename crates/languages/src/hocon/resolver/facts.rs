@@ -80,6 +80,67 @@ impl DocumentFacts {
         self.0.bytes as usize
     }
 
+    /// Приближённый объём удерживаемых коллекций отдельно от длины исходного текста.
+    pub fn storage_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.0.names.capacity() * size_of::<Key>()
+            + self.0.events.capacity() * size_of::<Event>()
+            + self.0.queries.capacity() * size_of::<Query>()
+            + self
+                .names()
+                .iter()
+                .map(|name| name.name.capacity())
+                .sum::<usize>()
+            + self
+                .queries()
+                .iter()
+                .map(|q| {
+                    q.parts.capacity() * size_of::<Part>()
+                        + q.parts.iter().map(|p| p.name.capacity()).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self
+                .events()
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Include {
+                        resource: Local::Sibling(path) | Local::File(path),
+                        ..
+                    } => Some(path.capacity()),
+                    _ => None,
+                })
+                .sum::<usize>()
+    }
+
+    pub fn declarations(&self) -> impl Iterator<Item = (&str, Range<usize>)> {
+        self.events().iter().filter_map(|event| match event {
+            Event::Define { key, range, .. } => Some((
+                self.names()[usize::from(*key) - 1].name.as_str(),
+                super::widen(range),
+            )),
+            _ => None,
+        })
+    }
+
+    pub fn reference_names(&self) -> impl Iterator<Item = &str> {
+        self.queries()
+            .iter()
+            .flat_map(|query| query.parts.iter().map(|part| part.name.as_str()))
+    }
+
+    pub fn included_paths<'a>(
+        &'a self,
+        root: &'a std::path::Path,
+    ) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+        self.events()
+            .iter()
+            .filter_map(move |event| match event {
+                Event::Include { resource, .. } => super::local_path(root, resource),
+                _ => None,
+            })
+            .flat_map(|path| super::include_candidates(&path).collect::<Vec<_>>())
+    }
+
     pub(super) fn names(&self) -> &[Key] {
         &self.0.names
     }

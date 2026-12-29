@@ -53,6 +53,7 @@ mod documents;
 mod file_copy;
 mod hocon_graph;
 mod hocon_index;
+mod hocon_usages;
 mod java_catalog;
 mod movement;
 mod naming;

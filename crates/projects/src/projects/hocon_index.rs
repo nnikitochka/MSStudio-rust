@@ -335,3 +335,45 @@ pub fn load<F: DeserializeOwned>(
     }
     Ok(serde_json::from_slice(&record.facts).ok())
 }
+/// Читает каждый сегмент максимум один раз. В callback передаётся только одна
+/// сверенная запись; отказ/порча кэша оставляет потребителю обычное чтение файла.
+pub fn visit_loaded<F: DeserializeOwned>(
+    root: &Path,
+    paths: &[PathBuf],
+    version: u32,
+    mut visit: impl FnMut(&Path, Option<F>) -> bool,
+) -> io::Result<()> {
+    if paths.len() > MAX_PATHS {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let id = FileIdentity::for_registered_root(root)?;
+    let mut groups: [Vec<(Key, &Path)>; SHARDS] = Default::default();
+    for path in paths.iter().filter(|path| accepted(path)) {
+        let key = key(path);
+        groups[bucket(&key)].push((key, path));
+    }
+    for (number, group) in groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| !group.is_empty())
+    {
+        let name = format!("hocon-index-v1-{number:02x}.dat");
+        let bytes = read_slot(root, slot(&name, id)).ok().flatten();
+        let records = bytes
+            .as_deref()
+            .and_then(|bytes| shard::decode(bytes, id, version));
+        for (key, path) in group {
+            let value = records.as_ref().and_then(|records| {
+                let record = records.get(key).filter(|r| !r.facts.is_empty())?;
+                let file = safe_open::open_regular_file(root, path).ok()?;
+                (FileStamp::for_file(&file).ok()? == record.stamp)
+                    .then(|| serde_json::from_slice(&record.facts).ok())
+                    .flatten()
+            });
+            if !visit(path, value) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
