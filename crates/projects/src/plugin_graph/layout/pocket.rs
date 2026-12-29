@@ -143,6 +143,15 @@ impl Search<'_> {
         self.find_hint(budget, None)
     }
     fn find_hint(&self, budget: &mut usize, hint: Option<(P, P)>) -> Option<(Score, Vec<P>)> {
+        self.find_shape(budget, hint, u32::MAX, 0)
+    }
+    fn find_shape(
+        &self,
+        budget: &mut usize,
+        hint: Option<(P, P)>,
+        limit: u32,
+        lead: u32,
+    ) -> Option<(Score, Vec<P>)> {
         let r = self.cards[self.a];
         let t = self.cards[self.b];
         let mut best = None;
@@ -157,6 +166,12 @@ impl Search<'_> {
                 return;
             }
             let len: u32 = segments(points).map(|s| (s.b - s.a) as u32).sum();
+            if len > limit {
+                return;
+            }
+            if n > 2 && lead != 0 && segments(points).any(|s| ((s.b - s.a) as u32) < lead) {
+                return;
+            }
             let mut sc = Score {
                 length: len,
                 bends: n - 2,
@@ -1183,4 +1198,17 @@ mod pendant_tests {
         assert!(minlen(board.cards[0], board.cards[2]) < 312);
         assert_eq!(minlen(board.cards[0], board.cards[1]), CARD_GAP as u32);
     }
+}
+
+mod align;
+pub(super) fn align(
+    board: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    cancel: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    align::align(board, edges, cancel)
+}
+
+pub(super) fn align_does_not_add_short_legs(new: &BoardLayout, old: &BoardLayout) -> bool {
+    align::not_more_micro(new, old)
 }

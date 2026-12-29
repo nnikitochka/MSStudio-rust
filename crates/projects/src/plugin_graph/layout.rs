@@ -138,12 +138,51 @@ pub fn layout<F: Fn() -> bool>(
         }
         port_clarity::improve(&mut board, edges, &cancelled)?;
         clarify_routes(&mut board, edges, &cancelled)?;
-        repair::straighten_connections(&mut board, edges, &cancelled)?;
+        finish_neighbours(&mut board, edges, &cancelled)?;
         return Ok(board);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
     // безопасная геометрия гарантированно сохраняет все связи.
     build_layout(&topology, node_count, edges, &cancelled, false)
+}
+
+/// Сравниваем выравнивание карточек с уже доступным прямым маршрутом:
+/// выигрывать у старой ломаной недостаточно, если свободный порт ещё лучше.
+fn finish_neighbours(
+    board: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    if !(24..=72).contains(&board.cards.len())
+        || edges.len() > 128
+        || board
+            .routes
+            .iter()
+            .map(|r| r.points.len().saturating_sub(1))
+            .sum::<usize>()
+            > 320
+    {
+        return repair::straighten_connections(board, edges, cancelled);
+    }
+    let mut aligned = board.clone();
+    pocket::align(&mut aligned, edges, cancelled)?;
+    let changed = aligned != *board;
+    repair::straighten_connections(board, edges, cancelled)?;
+    if changed {
+        repair::straighten_connections(&mut aligned, edges, cancelled)?;
+        // После переноса два разных порта могут оказаться на одной оси.
+        port_clarity::improve(&mut aligned, edges, cancelled)?;
+        if quality::measure(aligned.routes.iter()).no_worse(&quality::measure(board.routes.iter()))
+            && clearance::measure(&aligned, edges)
+                .0
+                .no_worse(clearance::measure(board, edges).0)
+            && elastic::neighbour_sum(&aligned, edges) <= elastic::neighbour_sum(board, edges)
+            && pocket::align_does_not_add_short_legs(&aligned, board)
+        {
+            *board = aligned;
+        }
+    }
+    Ok(())
 }
 
 /// Не меняем ни состав, ни направление рёбер: сначала защищаем уже

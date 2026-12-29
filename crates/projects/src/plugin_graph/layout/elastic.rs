@@ -27,7 +27,13 @@ fn cards_too_close(a: WorldRect, b: WorldRect) -> bool {
 /// Нормаль к стороне перемещается вместе с карточкой. Касательная либо
 /// сохраняет старую координату до края свободной стороны, либо следует за
 /// карточкой. Первый поворот следует только по касательной.
-fn move_port(path: &mut [WorldPoint], end: bool, old: WorldRect, new: WorldRect, follow: bool) {
+pub(super) fn move_port(
+    path: &mut [WorldPoint],
+    end: bool,
+    old: WorldRect,
+    new: WorldRect,
+    follow: bool,
+) {
     let len = path.len();
     let (a, b) = if end { (len - 1, len - 2) } else { (0, 1) };
     let p = path[a];
