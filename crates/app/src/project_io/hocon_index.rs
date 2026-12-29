@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 type Record = ([u8; 32], DocumentFacts);
 
 fn parse(raw: &str) -> Option<Record> {
-    let normalized = TextEncoding::detect(raw).decode(Arc::from(raw));
+    let normalized = TextEncoding::detect(raw).decode_view(raw);
     let facts = parse_facts(&normalized)?;
     Some((Sha256::digest(normalized.as_bytes()).into(), facts))
 }

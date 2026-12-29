@@ -86,7 +86,9 @@ impl Presentation {
         }
         let file = self.workspace.active_file()?;
         let pin = self.workspace.hocon_pin(file)?;
-        if self.virtual_editor_active() { return None }
+        if self.virtual_editor_active() {
+            return None;
+        }
         let source = self.workspace.file(file)?.source.as_ref()?.clone();
         let scope = WatchScope {
             project: self.workspace.project_id()?,

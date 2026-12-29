@@ -70,15 +70,23 @@ impl TextEncoding {
         }
     }
 
+    pub(crate) fn decode_view(self, raw: &str) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        match self {
+            Self::Lf { bom: false } | Self::Mixed => Cow::Borrowed(raw),
+            Self::Lf { bom: true } => Cow::Borrowed(raw.strip_prefix('\u{feff}').unwrap_or(raw)),
+            Self::Crlf { .. } => Cow::Owned(
+                raw.strip_prefix('\u{feff}')
+                    .unwrap_or(raw)
+                    .replace("\r\n", "\n"),
+            ),
+        }
+    }
+
     pub(crate) fn decode(self, raw: Arc<str>) -> Arc<str> {
         match self {
             Self::Lf { bom: false } | Self::Mixed => raw,
-            Self::Lf { bom: true } => Arc::from(raw.strip_prefix('\u{feff}').unwrap_or(&raw)),
-            Self::Crlf { bom: _ } => Arc::from(
-                raw.strip_prefix('\u{feff}')
-                    .unwrap_or(&raw)
-                    .replace("\r\n", "\n"),
-            ),
+            _ => self.decode_view(&raw).into(),
         }
     }
 

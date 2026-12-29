@@ -81,6 +81,8 @@ fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewTex
         return None;
     }
     let mut versions = HoconVersions::new();
+    // Отказ в UTF-8/ограничении размера тоже мог прочитать байты.
+    let mut disk_left = 4 * 1024 * 1024;
     let analysis = repository
         .with_project(&scope.project, |project| {
             project.check_binding(&scope.binding)?;
@@ -95,7 +97,7 @@ fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewTex
                         if text.len() > remaining {
                             return Load::Unknown;
                         }
-                        versions.insert(path.to_owned(), version.clone());
+                        versions.insert(path.to_owned(), *version);
                         return Load::Text(Arc::from(text.as_ref()));
                     }
                     if let Some((hash, facts)) =
@@ -108,7 +110,13 @@ fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewTex
                         return Load::Facts(Arc::new(facts));
                     }
                     let dep = ProjectFileId::new(source.root_id(), path.to_owned());
-                    match project.read_text_limited(&dep, remaining) {
+                    if disk_left == 0 {
+                        return Load::Unknown;
+                    }
+                    let (result, consumed) =
+                        project.read_text_limited_metered(&dep, remaining.min(disk_left));
+                    disk_left = disk_left.saturating_sub(consumed);
+                    match result {
                         Ok(raw) => {
                             let text = TextEncoding::detect(&raw).decode(raw.into());
                             let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
