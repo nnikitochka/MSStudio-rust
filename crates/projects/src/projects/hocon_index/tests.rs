@@ -60,6 +60,7 @@ fn cold_warm_single_change_and_single_watch_for_256_documents() {
         scan(),
         IndexStats {
             parsed: 1,
+            shards_read: 1,
             unchanged: 255,
             ..Default::default()
         }
@@ -74,6 +75,7 @@ fn cold_warm_single_change_and_single_watch_for_256_documents() {
         update_paths(&root, &paths[92..93], 1, facts, || false).unwrap(),
         IndexStats {
             parsed: 1,
+            shards_read: 1,
             ..Default::default()
         }
     );

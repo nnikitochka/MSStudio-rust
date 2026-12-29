@@ -15,7 +15,7 @@ use rustix::{
 
 use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root};
 
-use super::{CACHE_DIR, CacheSlot};
+use super::{CACHE_DIR, CacheSlot, FileStamp};
 
 const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
@@ -45,7 +45,7 @@ pub(in crate::projects) fn write_slot(
     slot: CacheSlot<'_>,
     expected: Option<&[u8]>,
     bytes: &[u8],
-) -> io::Result<()> {
+) -> io::Result<Option<FileStamp>> {
     if bytes.len() > slot.limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
@@ -76,7 +76,7 @@ pub(in crate::projects) fn write_slot(
     lock.try_lock()
         .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
     if read_at(&directory, slot)?.as_deref() != expected {
-        return Ok(());
+        return Ok(None);
     }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -109,11 +109,13 @@ pub(in crate::projects) fn write_slot(
         check_binding(&current, &directory)?;
         // Не заменяем неожиданную ссылку/спецфайл даже в самом кэше.
         if read_at(&directory, slot)?.as_deref() != expected {
-            return Ok(());
+            return Ok(None);
         }
         fs::renameat(&directory, name.as_str(), &directory, slot.name)?;
         fs::fsync(&directory)?;
-        Ok(())
+        slot.expected_root
+            .map(|_| FileStamp::for_file(&file))
+            .transpose()
     })();
     // Только созданный нами временный файл (после успешного rename его нет).
     let _ = fs::unlinkat(&directory, name.as_str(), AtFlags::empty());

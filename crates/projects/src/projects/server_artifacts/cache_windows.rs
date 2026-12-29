@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{DELETE, FILE_SHARE_READ},
 };
 
-use super::{CACHE_DIR, CacheSlot};
+use super::{CACHE_DIR, CacheSlot, FileStamp};
 use crate::project_files::safe_open::windows::{
     FileOptions, PinnedDir, file_identity, remove_file, rename_file,
 };
@@ -127,7 +127,7 @@ pub(in crate::projects) fn write_slot(
     slot: CacheSlot<'_>,
     expected: Option<&[u8]>,
     bytes: &[u8],
-) -> io::Result<()> {
+) -> io::Result<Option<FileStamp>> {
     if bytes.len() > slot.limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
@@ -159,7 +159,7 @@ pub(in crate::projects) fn write_slot(
     lock.try_lock()
         .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
     if read_at(&directory, slot)?.as_deref() != expected {
-        return Ok(());
+        return Ok(None);
     }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -204,7 +204,13 @@ pub(in crate::projects) fn write_slot(
     if !matches!(result, Ok(true)) {
         let _ = remove_file(&file);
     }
-    result.map(|_| ())
+    match result? {
+        true => slot
+            .expected_root
+            .map(|_| FileStamp::for_file(&file))
+            .transpose(),
+        false => Ok(None),
+    }
 }
 
 #[cfg(test)]
