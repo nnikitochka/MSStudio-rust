@@ -15,37 +15,59 @@ use rustix::{
 
 use crate::project_files::safe_open::{OPEN_DIRECTORY, open_registered_root};
 
-use super::{CACHE_DIR, CACHE_FILE, MAX_CACHE_BYTES};
+use super::{CACHE_DIR, CacheSlot};
 
-const LOCK: &str = "artifacts.lock";
 const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 const DIR_MODE: Mode = FILE_MODE.union(Mode::XUSR);
 
-pub(super) fn read(root: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(in crate::projects) fn read_slot(
+    root: &Path,
+    slot: CacheSlot<'_>,
+) -> io::Result<Option<Vec<u8>>> {
     let root_fd = open_registered_root(root)?;
+    if let Some(expected) = slot.expected_root
+        && crate::project_files::file_identity::FileIdentity::from_stat(&fs::fstat(&root_fd)?)
+            != expected
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let Some(directory) = open_cache(&root_fd, false)? else {
         return Ok(None);
     };
-    read_at(&directory)
+    read_at(&directory, slot)
 }
 
-pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
+pub(in crate::projects) fn write_slot(
+    root: &Path,
+    slot: CacheSlot<'_>,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if bytes.len() > slot.limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let root_fd = open_registered_root(root)?;
+    if let Some(expected) = slot.expected_root
+        && crate::project_files::file_identity::FileIdentity::from_stat(&fs::fstat(&root_fd)?)
+            != expected
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let directory = open_cache(&root_fd, true)?.ok_or(Errno::NOENT)?;
-    let lock = match regular_at(&directory, LOCK, OFlags::RDWR) {
+    let lock = match regular_at(&directory, slot.lock, OFlags::RDWR) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match fs::openat(
                 &directory,
-                LOCK,
+                slot.lock,
                 FILE_FLAGS | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
                 FILE_MODE,
             ) {
                 Ok(fd) => File::from(fd),
-                Err(Errno::EXIST) => regular_at(&directory, LOCK, OFlags::RDWR)?,
+                Err(Errno::EXIST) => regular_at(&directory, slot.lock, OFlags::RDWR)?,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -53,7 +75,7 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
     };
     lock.try_lock()
         .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-    if read_at(&directory)?.as_deref() != expected {
+    if read_at(&directory, slot)?.as_deref() != expected {
         return Ok(());
     }
 
@@ -61,7 +83,7 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
     let (name, mut file) = (0..32)
         .find_map(|_| {
             let name = format!(
-                ".artifacts-{}-{}.tmp",
+                ".cache-{}-{}.tmp",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
             );
@@ -86,10 +108,10 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
         let current = fs::openat(&root_fd, CACHE_DIR, OPEN_DIRECTORY, Mode::empty())?;
         check_binding(&current, &directory)?;
         // Не заменяем неожиданную ссылку/спецфайл даже в самом кэше.
-        if read_at(&directory)?.as_deref() != expected {
+        if read_at(&directory, slot)?.as_deref() != expected {
             return Ok(());
         }
-        fs::renameat(&directory, name.as_str(), &directory, CACHE_FILE)?;
+        fs::renameat(&directory, name.as_str(), &directory, slot.name)?;
         fs::fsync(&directory)?;
         Ok(())
     })();
@@ -98,19 +120,18 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
     result
 }
 
-fn read_at(directory: &OwnedFd) -> io::Result<Option<Vec<u8>>> {
-    let file = match regular_at(directory, CACHE_FILE, OFlags::RDONLY) {
+fn read_at(directory: &OwnedFd, slot: CacheSlot<'_>) -> io::Result<Option<Vec<u8>>> {
+    let file = match regular_at(directory, slot.name, OFlags::RDONLY) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if file.metadata()?.len() > MAX_CACHE_BYTES as u64 {
+    if file.metadata()?.len() > slot.limit as u64 {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CACHE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_CACHE_BYTES {
+    file.take(slot.limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > slot.limit {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
     }
     Ok(Some(bytes))

@@ -55,16 +55,7 @@ impl Anchor {
     }
 
     pub(super) fn revalidate(&self) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let current = FileIdentity::from_stat(&rustix::fs::fstat(
-            safe_open::open_registered_root(self.path())?,
-        )?);
-        #[cfg(windows)]
-        let current =
-            FileIdentity::from_file(safe_open::windows::PinnedDir::open(self.path())?.handle())?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        return Err(io::ErrorKind::Unsupported.into());
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let current = FileIdentity::for_registered_root(self.path())?;
         if current == self.identity {
             Ok(())
         } else {
