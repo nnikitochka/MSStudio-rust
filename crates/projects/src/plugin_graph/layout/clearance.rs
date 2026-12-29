@@ -42,6 +42,14 @@ pub(super) struct Whitespace {
     opposed: Deficit,
 }
 impl Whitespace {
+    pub(super) fn opposed_rank(&self) -> (u32, u64, u32) {
+        (
+            self.opposed.critical,
+            self.opposed.penalty,
+            self.opposed.count,
+        )
+    }
+
     pub(super) fn critical_lanes(&self) -> u32 {
         self.lanes.critical
     }
@@ -58,8 +66,9 @@ impl Whitespace {
             && self.lanes.no_worse(old.lanes)
             && self.lane_overlap <= old.lane_overlap
             && self.lane_weight <= old.lane_weight
-            && self.opposed.count <= old.opposed.count + saved.saturating_mul(2)
-            && self.opposed.critical <= old.opposed.critical + saved.saturating_mul(2)
+            && self.opposed.count <= old.opposed.count + saved.div_ceil(4)
+            && self.opposed.critical <= old.opposed.critical
+            && self.opposed.penalty <= old.opposed.penalty
     }
 
     pub(super) fn no_worse(self, old: Self) -> bool {

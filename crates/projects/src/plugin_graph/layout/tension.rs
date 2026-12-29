@@ -165,6 +165,9 @@ pub(super) struct StationRelaxProfile {
     /// Для пробной карты предпочитаем свободные участки всей ломаной,
     /// а не только её последний участок.
     pub all_bends: bool,
+    /// Развести противоположные порты разных связей, не меняя маршрут.
+    /// В обычном режиме дополнительная цена отсутствует.
+    pub separate_opposed: bool,
 }
 impl StationRelaxProfile {
     pub(super) fn new(max_guard: u32, tail_guard: u32) -> Self {
@@ -180,6 +183,7 @@ impl StationRelaxProfile {
             route_growth: None,
             routing_slack: 0,
             all_bends: false,
+            separate_opposed: false,
         }
     }
     fn valid(self) -> bool {
@@ -887,7 +891,7 @@ fn squeeze(
             route: None,
         });
     }
-    let mut ports = vec![Vec::<(Term, i32)>::new(); cards.len()];
+    let mut ports = vec![Vec::<(Term, i32, usize)>::new(); cards.len()];
     for (i, route) in board.routes.iter().enumerate() {
         work.check()?;
         let e = edges[i];
@@ -924,7 +928,11 @@ fn squeeze(
                     .ok_or(Stop::Limit)?;
                 let length = b.pos(hi) - b.pos(lo);
                 let bent_terminal = station.is_some() && terms.len() > 2 && j + 2 == terms.len();
-                let min_leg = if bent_terminal && station.is_some_and(|p| !p.all_bends) {
+                // При разведении портов не создаём микроскопические колена
+                // и входные/выходные ножки, даже если длина маршрута не растёт.
+                let min_leg = if terms.len() > 2 && station.is_some_and(|p| p.separate_opposed)
+                    || bent_terminal && station.is_some_and(|p| !p.all_bends)
+                {
                     STATION_TERMINAL_LEAD
                 } else {
                     PORT_MARGIN
@@ -974,7 +982,7 @@ fn squeeze(
             } else {
                 b.inside(a, point, z, PORT_MARGIN)?;
             }
-            ports[node].push((point, axis.cross_point(route.points[j])));
+            ports[node].push((point, axis.cross_point(route.points[j]), i));
         }
         points.push(terms);
     }
@@ -986,9 +994,26 @@ fn squeeze(
         work.check()?;
         let (_, _, cross, height) = axis.rect(board.cards[i]);
         let on_face = |v| v == cross || v == cross + height;
-        for (j, &(a, y)) in ends.iter().enumerate() {
+        for (j, &(a, y, ar)) in ends.iter().enumerate() {
             work.spend(j)?;
-            for &(z, v) in &ends[..j] {
+            for &(z, v, zr) in &ends[..j] {
+                // Совпавшие порты на разных гранях двух разных связей
+                // выглядят как одна проходящая сквозь карточку стрелка.
+                // Для уже различимых сохраняем порядок; при совпадении
+                // выбираем его независимо от имён и индексов плагинов.
+                if station.is_some_and(|profile| profile.separate_opposed)
+                    && ar != zr
+                    && y != v
+                    && on_face(y)
+                    && on_face(v)
+                {
+                    let (lo, hi) = if b.pos(a) < b.pos(z) || b.pos(a) == b.pos(z) && y > v {
+                        (a, z)
+                    } else {
+                        (z, a)
+                    };
+                    b.prefer(lo, hi, CLEARANCE, 24)?;
+                }
                 if b.pos(a) == b.pos(z) || !(y == v || on_face(y) && on_face(v)) {
                     continue;
                 }
@@ -1679,6 +1704,63 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+    }
+    #[test]
+    fn optional_opposed_ports_separate_without_length_growth() {
+        let width = super::super::router::CARD_WIDTH;
+        let cards: Vec<_> = (0..17)
+            .map(|i| WorldRect::new(24, 24 + i * 84, width, 60))
+            .collect();
+        let edges: Vec<_> = (0..16)
+            .map(|i| LayoutEdge {
+                source: i,
+                target: i + 1,
+            })
+            .collect();
+        let routes: Vec<_> = edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| Route {
+                edge: i,
+                points: vec![
+                    WorldPoint::new(24 + width / 2, cards[e.source].bottom()),
+                    WorldPoint::new(24 + width / 2, cards[e.target].y),
+                ],
+            })
+            .collect();
+        let board = BoardLayout {
+            cards,
+            routes,
+            bounds: WorldRect::new(0, 0, width + 48, 24 + 16 * 84 + 60 + 24),
+        };
+        assert!(board.validate(17, &edges));
+        let profile = StationRelaxProfile::new(24, 24);
+        assert!(!profile.separate_opposed);
+        let count = |b: &BoardLayout| {
+            b.routes
+                .windows(2)
+                .filter(|r| r[0].points.last().unwrap().x == r[1].points[0].x)
+                .count()
+        };
+        let before = station_candidate(&board, &edges, true, profile, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(count(&before), 15);
+        let separate = StationRelaxProfile {
+            separate_opposed: true,
+            ..profile
+        };
+        let after = station_candidate(&board, &edges, true, separate, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(count(&after), 0);
+        assert!(after.validate(17, &edges));
+        assert!(segments_not_longer(&board, &after));
+        assert_eq!(quality::measure(after.routes.iter()).crossings(), 0);
+        assert_eq!(
+            station_candidate(&board, &edges, true, separate, &|| false).unwrap(),
+            Some(after)
         );
     }
 }

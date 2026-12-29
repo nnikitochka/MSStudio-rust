@@ -195,10 +195,36 @@ struct Candidate {
     score: Score,
     length: u32,
 }
+
+/// Совпадение на противоположных гранях может выглядеть как одна сквозная
+/// линия, хотя у обеих связей правильные отдельные точки подключения.
+pub(super) fn exact_pairs(board: &BoardLayout, edges: &[LayoutEdge]) -> usize {
+    let mut peers = vec![Vec::<End>::new(); board.cards.len()];
+    let mut total = 0;
+    for route in &board.routes {
+        for out in [true, false] {
+            let p = end(board, edges, route, out);
+            total += peers[p.node]
+                .iter()
+                .filter(|q| q.edge != p.edge && q.side == p.side.opposite() && q.lane == p.lane)
+                .count();
+            peers[p.node].push(p);
+        }
+    }
+    total
+}
 pub(super) fn improve(
     board: &mut BoardLayout,
     edges: &[LayoutEdge],
     cancelled: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    improve_with_credit(board, edges, cancelled, false)
+}
+pub(super) fn improve_with_credit(
+    board: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+    credit: bool,
 ) -> Result<(), LayoutError> {
     if cancelled() {
         return Err(LayoutError::Cancelled);
@@ -224,6 +250,15 @@ pub(super) fn improve(
             peers[p.node].push(p);
         }
     }
+    let limits: Vec<u32> = if credit {
+        board
+            .routes
+            .iter()
+            .map(|r| length(&r.points) + 12)
+            .collect()
+    } else {
+        vec![]
+    };
     let mut budget = 3_000_000usize;
     for _pass in 0..2 {
         for id in 0..edges.len() {
@@ -273,7 +308,14 @@ pub(super) fn improve(
                     }
                     let trial = shifted(points, s.side, outgoing, delta);
                     let l = length(&trial);
-                    if l > len {
+                    if (credit && l > limits[id])
+                        || (!credit && l > len)
+                        || (credit
+                            && trial
+                                .windows(2)
+                                .zip(points.windows(2))
+                                .any(|(x, y)| length(x) < length(y).min(14)))
+                    {
                         continue;
                     }
                     candidates.push(Candidate {
@@ -294,7 +336,15 @@ pub(super) fn improve(
                     .sum::<usize>();
                 let cost = segments * (points.len() - 1);
                 let old_cross = local_crossings(points, board, id);
-                for c in candidates.into_iter().take(MAX_ATTEMPTS) {
+                let previous_stations = if credit {
+                    super::stations::measure(board, cancelled)?
+                } else {
+                    None
+                };
+                for c in candidates
+                    .into_iter()
+                    .take(if credit { 32 } else { MAX_ATTEMPTS })
+                {
                     if cancelled() {
                         return Err(LayoutError::Cancelled);
                     }
@@ -308,9 +358,22 @@ pub(super) fn improve(
                     if local_crossings(&trial, board, id) > old_cross {
                         continue;
                     }
+                    if credit {
+                        let local = super::clearance::Local::new(board, edges, id);
+                        if !local
+                            .score(&trial)
+                            .no_worse(local.score(&board.routes[id].points))
+                        {
+                            continue;
+                        }
+                    }
                     let old = mem::replace(&mut board.routes[id].points, trial);
                     if super::elastic::clear_spacing(board, edges, &[id])
                         && board.validate(board.cards.len(), edges)
+                        && (!credit
+                            || previous_stations
+                                .zip(super::stations::measure(board, cancelled)?)
+                                .is_some_and(|(x, y)| y.no_worse(x)))
                     {
                         for out in [true, false] {
                             let p = end(board, edges, &board.routes[id], out);

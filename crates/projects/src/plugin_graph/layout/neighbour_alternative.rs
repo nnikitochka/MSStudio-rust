@@ -140,6 +140,7 @@ fn acceptable(
     cancel: &impl Fn() -> bool,
 ) -> Result<bool, LayoutError> {
     if !b.validate(old.cards.len(), e)
+        || super::port_clarity::exact_pairs(b, e) > super::port_clarity::exact_pairs(old, e)
         || !tension::card_gaps(b)
         || super::legibility::area(b) * 100 > super::legibility::area(old) * 110
         || b.routes.iter().zip(&old.routes).any(|(x, y)| {
@@ -246,6 +247,48 @@ pub(super) fn improve(
     };
     twins::improve(&mut q, current, edges, cancelled)?;
     super::legibility::frame(&mut q);
+    // На свободной карте противоположные порты могут совпасть после уплотнения.
+    // Разводим их тем же решателем, оставляя прежние ≥14 на коленах и не
+    // меняя относительный порядок портов одной грани. Нельзя тратить на
+    // это всю экономию: у каждой стрелки есть небольшой локальный бюджет.
+    if super::port_clarity::exact_pairs(&q, edges) > 0 {
+        // Второй и последний проход нужен лишь если визуально почти совпадающие
+        // порты всё ещё присутствуют. Принимаем его только за реальный выигрыш.
+        for _ in 0..2 {
+            let white = clearance::measure(&q, edges).0;
+            if white.opposed_rank().0 == 0 {
+                break;
+            }
+            let limits = quality::measure(q.routes.iter());
+            let mut profile = tension::StationRelaxProfile::new(limits.longest(), limits.tail());
+            profile.separate_opposed = true;
+            profile.terminal_weight = 8;
+            profile.segment_slack = 12;
+            profile.route_growth = Some(tension::StationRouteGrowth {
+                absolute_cap: 12,
+                minimum: 12,
+                divisor: 8,
+                preserve_direct: false,
+                balanced: true,
+            });
+            let Some(mut separated) =
+                tension::station_candidate(&q, edges, true, profile, cancelled)?
+            else {
+                break;
+            };
+            super::port_clarity::improve(&mut separated, edges, cancelled)?;
+            super::port_clarity::improve_with_credit(&mut separated, edges, cancelled, true)?;
+            if clearance::measure(&separated, edges).0.opposed_rank() >= white.opposed_rank()
+                || super::port_clarity::exact_pairs(&separated, edges)
+                    > super::port_clarity::exact_pairs(&q, edges)
+                || !acceptable(&separated, current, edges, cancelled)?
+            {
+                break;
+            }
+            q = separated;
+        }
+        super::legibility::frame(&mut q);
+    }
     if cancelled() {
         return Err(LayoutError::Cancelled);
     }
