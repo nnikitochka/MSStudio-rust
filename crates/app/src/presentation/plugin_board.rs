@@ -843,6 +843,7 @@ mod tests {
         })
         .collect();
         let graph = DependencyGraph {
+            self_provided: Default::default(),
             nodes,
             relations,
             displayed: vec![0, 1, 2, 3],

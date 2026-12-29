@@ -853,3 +853,127 @@ fn absent_optional_edge_stays_hidden_even_when_another_plugin_requires_its_targe
     assert!(b.nodes.contains(&id("Missing")));
     assert_eq!(b.trace.level(id("Missing")), Some(1.));
 }
+
+#[test]
+fn own_bukkit_soft_alias_is_an_inspector_fact_not_an_edge_or_launch_issue() {
+    let mut owner = jar("Bridge", &[("Old Name", false)]);
+    owner.manifests[0].provides = vec!["Old_Name".into()];
+    for kind in [
+        ServerCoreKind::Spigot,
+        ServerCoreKind::Paper,
+        ServerCoreKind::Paperclip,
+    ] {
+        let a = artifacts(kind, vec![owner.clone()], true);
+        let graph = build_graph(&a, || false).unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert!(graph.relations.is_empty() && graph.displayed.is_empty());
+        assert_eq!(
+            graph.self_provided[&0],
+            vec![Declaration {
+                platform: PluginPlatform::Bukkit,
+                dependency: owner.manifests[0].dependencies[0].clone(),
+            }]
+        );
+        assert!(graph.issues().is_empty());
+        for legacy in [false, true] {
+            assert!(
+                plugin_launch_issues(&a, legacy, || false)
+                    .unwrap()
+                    .issues
+                    .is_empty()
+            );
+        }
+        let cached: DependencyGraph =
+            serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        assert_eq!(cached, graph);
+        assert!(cached.valid());
+    }
+}
+
+#[test]
+fn active_canonical_beats_alias_only_when_loader_policy_is_known() {
+    let mut owner = jar("Bridge", &[("Compat", false)]);
+    owner.manifests[0].provides = vec!["Compat".into()];
+    let canonical = jar("Compat", &[]);
+    for kind in [
+        ServerCoreKind::Spigot,
+        ServerCoreKind::Paper,
+        ServerCoreKind::Paperclip,
+    ] {
+        let known = kind != ServerCoreKind::Paperclip;
+        let a = artifacts(kind, vec![owner.clone(), canonical.clone()], true);
+        let graph = build_graph(&a, || false).unwrap();
+        assert!(graph.self_provided.is_empty());
+        let target = &graph.nodes[graph.relations[relation(&graph, "Bridge", "Compat")].target];
+        if known {
+            assert_eq!(target.jar.as_ref(), Some(&canonical.relative_path));
+        } else {
+            assert_eq!(target.status, NodeStatus::Ambiguous);
+            assert_eq!(target.candidates.len(), 2);
+        }
+    }
+
+    let mut second_canonical = canonical.clone();
+    second_canonical.relative_path = "plugins/another.jar".into();
+    let graph = build(vec![owner.clone(), canonical.clone(), second_canonical]);
+    let target = &graph.nodes[graph.relations[relation(&graph, "Bridge", "Compat")].target];
+    assert_eq!(target.status, NodeStatus::Ambiguous);
+    assert_eq!(target.candidates.len(), 2);
+    assert!(
+        target
+            .candidates
+            .iter()
+            .all(|&id| graph.nodes[id].name == "Compat")
+    );
+    let mut disabled = canonical;
+    disabled.file_state = PluginFileState::DisabledSuffix;
+    let graph = build(vec![owner.clone(), disabled]);
+    assert!(graph.relations.is_empty());
+    assert_eq!(graph.self_provided.len(), 1);
+
+    let mut other = jar("Other", &[]);
+    other.manifests[0].provides = vec!["Compat".into()];
+    let graph = build(vec![owner, other]);
+    assert!(graph.self_provided.is_empty());
+    let target = &graph.nodes[graph.relations[0].target];
+    assert_eq!(target.status, NodeStatus::Ambiguous);
+    assert_eq!(target.candidates.len(), 2);
+}
+
+#[test]
+fn own_soft_alias_does_not_hide_real_self_declarations_or_other_plugins_cycles() {
+    let mut owner = jar(
+        "Bridge",
+        &[("Bridge", true), ("Compat", false), ("Adapter", true)],
+    );
+    owner.manifests[0].provides = vec!["Compat".into()];
+    let graph = build(vec![owner, jar("Adapter", &[("Bridge", true)])]);
+    assert_eq!(graph.relations.len(), 3);
+    let b = relation(&graph, "Bridge", "Bridge");
+    assert!(graph.relations[b].cyclic);
+    assert_eq!(graph.self_provided[&graph.relations[b].source].len(), 1);
+    let a = relation(&graph, "Bridge", "Adapter");
+    let r = relation(&graph, "Adapter", "Bridge");
+    assert_eq!(graph.relations[a].reciprocal, Some(r));
+    assert!(!graph.issues().is_empty());
+
+    let mut hard_alias = jar("Bridge", &[("Compat", true)]);
+    hard_alias.manifests[0].provides = vec!["Compat".into()];
+    let graph = build(vec![hard_alias]);
+    assert!(graph.self_provided.is_empty());
+    assert!(graph.relations[relation(&graph, "Bridge", "Bridge")].cyclic);
+}
+
+#[test]
+fn selected_paper_descriptor_does_not_inherit_legacy_bukkit_soft_alias() {
+    let mut owner = jar("Bridge", &[("Compat", false)]);
+    owner.manifests[0].provides = vec!["Compat".into()];
+    let mut native = manifest("Bridge", PluginPlatform::Paper, vec![]);
+    native.provides = vec!["Compat".into()];
+    owner.manifests.push(native);
+    let graph = build_graph(&artifacts(ServerCoreKind::Paper, vec![owner], true), || {
+        false
+    })
+    .unwrap();
+    assert!(graph.relations.is_empty() && graph.self_provided.is_empty());
+}

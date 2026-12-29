@@ -888,6 +888,7 @@ mod tests {
         use msstudio_projects::plugin_graph::{GraphBoard, GraphNode, NodeStatus};
         use std::sync::Arc;
         let graph = DependencyGraph {
+            self_provided: Default::default(),
             nodes: ["Alpha", "Beta", "OptionalMissing"]
                 .into_iter()
                 .map(|name| GraphNode {

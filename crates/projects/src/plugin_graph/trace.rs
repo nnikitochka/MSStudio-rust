@@ -215,6 +215,7 @@ mod tests {
     #[test]
     fn traces_installed_hard_and_soft_edges_but_not_absent_optional_or_order_only() {
         let graph = DependencyGraph {
+            self_provided: Default::default(),
             nodes: [
                 NodeStatus::Present,
                 NodeStatus::Present,

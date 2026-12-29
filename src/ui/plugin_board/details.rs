@@ -157,26 +157,41 @@ pub(super) fn inspector(
     let Some(node) = graph.nodes.get(selected) else {
         return;
     };
+    let self_provided = graph
+        .self_provided
+        .get(&selected)
+        .map_or(&[][..], Vec::as_slice);
+    let rows_count = incident.len() + self_provided.len();
     if ui.available_height() > 60. {
         let title = format!(
             "{} · {} ({})",
             node.name,
             t.text(Key::PluginBoardRelations),
-            incident.len()
+            rows_count
         );
         ui.add(Label::new(RichText::new(&title).strong()).truncate())
             .on_hover_text(title);
     }
-    if incident.is_empty() {
+    if rows_count == 0 {
         ui.weak(t.text(Key::PluginBoardNoRelations));
         return;
     }
     ScrollArea::vertical()
         .id_salt("plugin-board-relation-list")
         .auto_shrink([false, false])
-        .show_rows(ui, 24., incident.len(), |ui, rows| {
+        .show_rows(ui, 24., rows_count, |ui, rows| {
             for row in rows {
-                let index = incident[row];
+                let Some(&index) = incident.get(row) else {
+                    let declaration = &self_provided[row - incident.len()];
+                    let line = format!(
+                        "{} · {}",
+                        declaration.dependency.name,
+                        t.text(Key::PluginBoardProvidedHere)
+                    );
+                    ui.add(Label::new(RichText::new(&line).weak()).truncate())
+                        .on_hover_text(line);
+                    continue;
+                };
                 let relation = &graph.relations[index];
                 let shown = graph.displayed.binary_search(&index).is_ok()
                     || relation

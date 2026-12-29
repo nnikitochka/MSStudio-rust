@@ -854,6 +854,7 @@ keys! {
     PluginBoardZoomOut => "plugin_board.zoom_out",
     PluginBoardLocate => "plugin_board.locate",
     PluginBoardRelations => "plugin_board.relations",
+    PluginBoardProvidedHere => "plugin_board.provided_here",
     PluginBoardNoRelations => "plugin_board.no_relations",
     PluginBoardNotInstalled => "plugin_board.not_installed",
     PluginBoardIndirect => "plugin_board.indirect",

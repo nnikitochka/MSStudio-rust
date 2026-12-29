@@ -65,6 +65,12 @@ pub struct Declaration {
 }
 
 impl Declaration {
+    fn is_bukkit_softdepend(&self) -> bool {
+        self.platform == PluginPlatform::Bukkit
+            && self.dependency.required == Some(false)
+            && self.dependency.load == Some(PluginLoadOrder::Before)
+    }
+
     pub(crate) fn strength(&self) -> Strength {
         if self.platform == PluginPlatform::Bukkit
             && self.dependency.required == Some(false)
@@ -105,6 +111,9 @@ pub struct GraphRelation {
 pub struct DependencyGraph {
     pub nodes: Vec<GraphNode>,
     pub relations: Vec<GraphRelation>,
+    /// Собственный необязательный псевдоним — факт манифеста, а не связь между плагинами.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub self_provided: BTreeMap<usize, Vec<Declaration>>,
     pub displayed: Vec<usize>,
     pub complete: bool,
     pub runtime_known: bool,
@@ -280,6 +289,7 @@ impl DependencyGraph {
                 .relations
                 .iter()
                 .map(|r| r.declarations.len())
+                .chain(self.self_provided.values().map(Vec::len))
                 .sum::<usize>()
                 > MAX_DECLARATIONS
             || self.displayed.len() > self.relations.len()
@@ -307,6 +317,23 @@ impl DependencyGraph {
                     .iter()
                     .all(|&index| index < n && self.nodes[index].jar.is_some())
                 && (node.status == NodeStatus::Ambiguous || node.candidates.is_empty())
+        }) {
+            return false;
+        }
+        if !self.self_provided.iter().all(|(index, decls)| {
+            self.nodes.get(*index).is_some_and(|node| {
+                node.jar.is_some()
+                    && node.platforms.contains(&PluginPlatform::Bukkit)
+                    && !decls.is_empty()
+                    && decls.windows(2).all(|pair| pair[0] < pair[1])
+                    && decls.iter().all(|d| {
+                        let name = lookup_name(d.platform, &d.dependency.name);
+                        d.is_bukkit_softdepend()
+                            && field(&d.dependency.name)
+                            && name != lookup_name(d.platform, &node.name)
+                            && node.aliases.binary_search(&name).is_ok()
+                    })
+            })
         }) {
             return false;
         }
@@ -539,6 +566,7 @@ fn build<F: Fn() -> bool>(
     let entries = entries(artifacts, policy);
     let mut graph = DependencyGraph {
         nodes: entries.iter().map(node).collect(),
+        self_provided: BTreeMap::new(),
         relations: Vec::new(),
         displayed: Vec::new(),
         complete: artifacts.plugins_complete(),
@@ -556,6 +584,22 @@ fn build<F: Fn() -> bool>(
                 .entry((family(entry.manifests[0].platform), alias.clone()))
                 .or_default()
                 .push(index);
+        }
+    }
+    // В известном Bukkit/Paper основное имя активного плагина приоритетнее provides.
+    // Дубликаты основного имени не разрешаем произвольно. У неизвестного загрузчика
+    // при конфликте сохраняем всех кандидатов вместо предположения о приоритете.
+    if policy != Policy::Unknown {
+        for ((family, name), ids) in &mut providers {
+            if *family != Family::Minecraft || ids.len() <= 1 {
+                continue;
+            }
+            let canonical = |id: usize| {
+                entries[id].name == *name && graph.nodes[id].status == NodeStatus::Present
+            };
+            if ids.iter().copied().any(canonical) {
+                ids.retain(|&id| canonical(id));
+            }
         }
     }
     let mut unresolved: BTreeMap<(Family, String), usize> = BTreeMap::new();
@@ -588,6 +632,25 @@ fn build<F: Fn() -> bool>(
                     (None, None) if candidates.len() == 1 => Some(candidates[0]),
                     _ => None,
                 };
+                let declaration = Declaration {
+                    platform: manifest.platform,
+                    dependency: dep.clone(),
+                };
+                if unique == Some(source)
+                    && declaration.is_bukkit_softdepend()
+                    && key.1 != entry.name
+                    && manifest
+                        .provides
+                        .iter()
+                        .any(|alias| lookup_name(manifest.platform, alias) == key.1)
+                {
+                    graph
+                        .self_provided
+                        .entry(source)
+                        .or_default()
+                        .push(declaration);
+                    continue;
+                }
                 let target = if let Some(id) = unique {
                     id
                 } else if let Some(&id) = unresolved.get(&key) {
@@ -625,12 +688,13 @@ fn build<F: Fn() -> bool>(
                 declarations
                     .entry((source, target))
                     .or_default()
-                    .push(Declaration {
-                        platform: manifest.platform,
-                        dependency: dep.clone(),
-                    });
+                    .push(declaration);
             }
         }
+    }
+    for declarations in graph.self_provided.values_mut() {
+        declarations.sort_unstable();
+        declarations.dedup();
     }
     graph.relations = declarations
         .into_iter()
@@ -678,7 +742,7 @@ pub fn graph_signature(artifacts: &BuildArtifacts) -> GraphSignature {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    chunk(b"msstudio-plugin-graph-13");
+    chunk(b"msstudio-plugin-graph-13-alias");
     chunk(&[u8::from(artifacts.plugins_complete())]);
     chunk(&serde_json::to_vec(artifacts.core()).expect("validated core metadata"));
     let mut jars: Vec<_> = artifacts.plugins().iter().collect();
