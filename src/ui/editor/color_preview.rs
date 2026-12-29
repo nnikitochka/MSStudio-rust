@@ -101,7 +101,7 @@ pub(super) struct Value {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListKey {
-    revision: msstudio::editor_engine::Revision,
+    pub(super) revision: msstudio::editor_engine::Revision,
     pub(super) member: ListMember,
     literal: [u16; 2],
     interior: [u16; 2],

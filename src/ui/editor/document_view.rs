@@ -528,7 +528,9 @@ impl Studio {
                 let mut literal = None;
                 if let Some((key, has_preview)) = list {
                     let range = key.range(&active.document, physical);
-                    if let Some(edges) = visual.list_edges() {
+                    if let Some(edges) = visual.list_edges()
+                        && list_extent(key).is_some()
+                    {
                         list_backdrops.push(
                             color_preview::list_backdrop::Mark {
                                 display: index,

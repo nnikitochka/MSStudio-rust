@@ -119,56 +119,73 @@ impl Stamp {
     }
 }
 
-struct Measured {
+#[derive(Clone, Copy)]
+struct Measurement {
     stamp: Stamp,
-    widths: BTreeMap<u32, Option<Measure>>,
-    floors: BTreeMap<u32, Measure>,
+    result: Option<Measure>,
+    floor: Option<Measure>,
+}
+
+struct Measured {
+    owner: Id,
+    groups: BTreeMap<u32, Measurement>,
 }
 
 pub(in crate::ui::editor) fn measured(
     ctx: &Context,
     stamp: Stamp,
     list: u32,
+    visual_pending: bool,
     measure: impl FnOnce() -> Option<(Measure, bool)>,
 ) -> Option<Measure> {
     let cache = ctx.data_mut(|data| {
         data.get_temp_mut_or_insert_with(Id::unique("list-backdrop-extent"), || {
             Arc::new(Mutex::new(Measured {
-                stamp,
-                widths: BTreeMap::new(),
-                floors: BTreeMap::new(),
+                owner: stamp.owner,
+                groups: BTreeMap::new(),
             }))
         })
         .clone()
     });
     let mut measured = cache.lock().unwrap();
-    if measured.stamp != stamp {
-        if !stamp.same_layout(measured.stamp) {
-            measured.floors.clear();
-        }
-        measured.stamp = stamp;
-        measured.widths.clear();
+    if measured.owner != stamp.owner {
+        measured.owner = stamp.owner;
+        measured.groups.clear();
     }
-    if let Some(result) = measured.widths.get(&list) {
-        return *result;
+    let previous = measured.groups.get(&list).copied();
+    if let Some(previous) = previous
+        && (previous.stamp == stamp
+            || (visual_pending && stamp.same_layout(previous.stamp) && previous.result.is_some()))
+    {
+        // Старые строки можно показать в уже рассчитанном габарите,
+        // пока меняющийся элемент ждёт согласованного нового результата.
+        // Это не подтверждает семантику новой редакции.
+        return previous.result;
     }
+    let prior_floor = previous
+        .filter(|value| stamp.same_layout(value.stamp))
+        .and_then(|value| value.floor);
+    let mut floor = None;
     let result = measure().map(|(value, exact)| {
         if exact {
-            measured.floors.remove(&list);
             value
         } else {
-            if measured.floors.len() == MAX_MEASURED && !measured.floors.contains_key(&list) {
-                measured.floors.clear();
-            }
-            let floor = measured.floors.entry(list).or_insert(value);
-            *floor = floor.aligned(value);
-            *floor
+            let value = prior_floor.map_or(value, |previous| previous.aligned(value));
+            floor = Some(value);
+            value
         }
     });
-    if measured.widths.len() == MAX_MEASURED {
-        measured.widths.clear();
+    if measured.groups.len() == MAX_MEASURED && !measured.groups.contains_key(&list) {
+        measured.groups.clear();
     }
-    measured.widths.insert(list, result);
+    measured.groups.insert(
+        list,
+        Measurement {
+            stamp,
+            result,
+            floor,
+        },
+    );
     result
 }
 

@@ -202,91 +202,103 @@ pub(super) fn measure_list(
         list_backdrop::{Measure, measure_all, measured},
     };
     let typography = Typography::from_context(painter.ctx());
-    let stamp = list_stamp(painter, active)?;
+    let mut stamp = list_stamp(painter, active)?;
+    let visual_pending = stamp.revision != key.revision;
+    stamp.revision = key.revision;
+    // Горизонтальные габариты измеряются по физическим проекциям;
+    // свёртка влияет на видимые индексы, но не на ширину значения.
+    stamp.folds = 0;
     let reveal = numeric_preview::Reveal::default();
-    measured(painter.ctx(), stamp, key.member.list_start, || {
-        let fallback = || {
-            // Габарит большой группы переносится компактной сводкой
-            // исходных интерьеров, без растров скрытых строк.
-            let summary = color_preview::list_summary(painter.ctx(), key)?;
-            let raw_edges = |(physical, [start, end]): (usize, [u16; 2])| {
-                let line = VisualLine::layout_source(
-                    painter,
-                    &active.document,
-                    physical,
-                    None,
-                    palette,
-                    false,
-                    false,
-                );
-                let base = active.document.line_range(physical).start;
-                line.source_edges(
-                    &active.document,
-                    &(base + usize::from(start)..base + usize::from(end)),
-                    0.,
-                )
+    measured(
+        painter.ctx(),
+        stamp,
+        key.member.list_start,
+        visual_pending,
+        || {
+            let fallback = || {
+                // Габарит большой группы переносится компактной сводкой
+                // исходных интерьеров, без растров скрытых строк.
+                let summary = color_preview::list_summary(painter.ctx(), key)?;
+                let raw_edges = |(physical, [start, end]): (usize, [u16; 2])| {
+                    let line = VisualLine::layout_source(
+                        painter,
+                        &active.document,
+                        physical,
+                        None,
+                        palette,
+                        false,
+                        false,
+                    );
+                    let base = active.document.line_range(physical).start;
+                    line.source_edges(
+                        &active.document,
+                        &(base + usize::from(start)..base + usize::from(end)),
+                        0.,
+                    )
+                };
+                let left = raw_edges(summary.left)?.0;
+                let (a, b) = raw_edges(summary.widest)?;
+                let width = b - a + color_preview::preview_padding(typography) * 2.;
+                Some(Measure {
+                    first: summary.first,
+                    last: summary.last,
+                    left,
+                    right: left + width,
+                    has_preview: summary.has_preview,
+                })
             };
-            let left = raw_edges(summary.left)?.0;
-            let (a, b) = raw_edges(summary.widest)?;
-            let width = b - a + color_preview::preview_padding(typography) * 2.;
-            Some(Measure {
-                first: summary.first,
-                last: summary.last,
-                left,
-                right: left + width,
-                has_preview: summary.has_preview,
-            })
-        };
-        let exact = measure_all(
-            key,
-            &active.document,
-            |physical| {
-                let (key, has_preview) = color_preview::list_row(painter.ctx(), active, physical)?;
-                Some((key, has_preview, physical))
-            },
-            |physical, _| {
-                compose_row(
-                    painter,
-                    active,
-                    physical,
-                    palette,
-                    reveal,
-                    ComposeMode::ProjectedMeasure,
-                    None,
-                )?
-                .list_edges()
-            },
-        );
-        if let Some(exact) = exact {
-            return Some((exact, true));
-        }
-        // Даже консервативный габарит исходника может оказаться меньше
-        // фактического нестандартного шрифта. Все уже готовые строки
-        // измеряем ДО выравнивания, чтобы ни одна кавычка не попала в фон.
-        let mut common = fallback()?;
-        for physical in color_preview::list_lines(painter.ctx(), active) {
-            let Some((member, has_preview)) =
-                color_preview::list_row(painter.ctx(), active, physical)
-            else {
-                continue;
-            };
-            if member.member.list_start == key.member.list_start
-                && let Some(edges) = compose_row(
-                    painter,
-                    active,
-                    physical,
-                    palette,
-                    reveal,
-                    ComposeMode::ProjectedMeasure,
-                    None,
-                )
-                .and_then(|line| line.list_edges())
-            {
-                common = common.aligned(Measure::new(physical, edges, has_preview));
+            let exact = measure_all(
+                key,
+                &active.document,
+                |physical| {
+                    let (key, has_preview) =
+                        color_preview::list_row(painter.ctx(), active, physical)?;
+                    Some((key, has_preview, physical))
+                },
+                |physical, _| {
+                    compose_row(
+                        painter,
+                        active,
+                        physical,
+                        palette,
+                        reveal,
+                        ComposeMode::ProjectedMeasure,
+                        None,
+                    )?
+                    .list_edges()
+                },
+            );
+            if let Some(exact) = exact {
+                return Some((exact, true));
             }
-        }
-        Some((common, false))
-    })
+            // Даже консервативный габарит исходника может оказаться меньше
+            // фактического нестандартного шрифта. Все уже готовые строки
+            // измеряем ДО выравнивания, чтобы ни одна кавычка не попала в фон.
+            let mut common = fallback()?;
+            for physical in color_preview::list_lines(painter.ctx(), active) {
+                let Some((member, has_preview)) =
+                    color_preview::list_row(painter.ctx(), active, physical)
+                else {
+                    continue;
+                };
+                if member.member.list_start == key.member.list_start
+                    && let Some(edges) = compose_row(
+                        painter,
+                        active,
+                        physical,
+                        palette,
+                        reveal,
+                        ComposeMode::ProjectedMeasure,
+                        None,
+                    )
+                    .and_then(|line| line.list_edges())
+                {
+                    common = common.aligned(Measure::new(physical, edges, has_preview));
+                }
+            }
+            Some((common, false))
+        },
+    )
 }
 
 // Горизонтальная ширина учитывает реальные отступы общей подложки и

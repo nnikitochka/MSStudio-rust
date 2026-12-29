@@ -980,6 +980,28 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
         super::super::begin(&ctx, &active, false);
         assert_eq!(verify(&active, &[]), before);
         assert_eq!(&*active.document.text, source);
+
+        // Принятая правка ещё не получила новый цветовой пакет:
+        // остальные строки остаются в старом подтверждённом габарите.
+        use crate::presentation::{EditorBatch, EditorInput};
+        let at = active.document.text.find("Long message").unwrap();
+        let change = workspace.apply_editor_batch(
+            EditorBatch {
+                id: active.id,
+                epoch: active.epoch,
+                generation: active.generation,
+                revision: active.editor_buffer.as_ref().unwrap().revision,
+                commands: vec![EditorInput::ReplaceRange {
+                    range: at..at + "Long message".len(),
+                    text: "A substantially different and longer message".into(),
+                }],
+            },
+            std::time::Instant::now(),
+        );
+        assert!(change.changed);
+        test_fixture::sync(&workspace, &mut active);
+        super::super::begin(&ctx, &active, true);
+        assert_eq!(verify(&active, &[1]), before);
     })
     .drop_without_applying_deltas();
 }
