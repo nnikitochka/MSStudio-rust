@@ -51,6 +51,9 @@ impl Studio {
         );
         if let Some(surface) = &mut editor_surface {
             inspection::exclude_presses(ui.ctx(), owner, surface);
+            if let Some(bounds) = code_vision_popup::bounds(ui.ctx(), owner) {
+                surface.preserve_focus_for_overlay(bounds);
+            }
             for bounds in self.completion.bounds(owner).into_iter().flatten() {
                 surface.preserve_focus_for_overlay(bounds);
             }
@@ -101,7 +104,13 @@ impl Studio {
             && projection.is_none()
             && editor_surface.as_ref().is_none_or(|s| !s.composing()))
         .then(|| markdown::View::new(active, viewport.gutter.content().width(), editor_active));
-        let geometry = live.map(|view| markdown::geometry(ui, owner, active, view));
+        let lenses = self.presentation.appearance().code_vision
+            && self.presentation.appearance().hocon_usage_lenses
+            && projection.is_none()
+            && active.editor_buffer.is_some();
+        let geometry = live
+            .map(|view| markdown::geometry(ui, owner, active, view))
+            .or_else(|| code_vision::geometry(ui, owner, active, lenses));
         if let Some(surface) = &mut editor_surface {
             surface.set_markdown(live, geometry.clone());
         }
@@ -149,10 +158,10 @@ impl Studio {
             });
 
         let cell_width = viewport.cell_width;
-        if geometry.is_some() {
+        if live.is_some() {
             viewport::width::clear(ui.ctx());
         }
-        let extent = geometry.is_none().then(|| {
+        let extent = live.is_none().then(|| {
             let width = folding_active
                 .then(|| {
                     viewport::width::measure_folded(
@@ -292,7 +301,7 @@ impl Studio {
                 g.set(caret_row, visual.height());
                 vec2(
                     (x - viewport.gutter.content().width() * 0.4).max(0.),
-                    (g.top(caret_row)
+                    (g.text_top(caret_row)
                         + visual.caret_y(active.editor_buffer.as_ref().unwrap().displayed_caret)
                         - viewport.gutter.content().height() * scroll_anchor)
                         .clamp(
@@ -339,11 +348,12 @@ impl Studio {
                     saved_offset.unwrap_or_default(),
                     cell_width,
                 );
-                if geometry.is_none() {
+                if live.is_none() {
+                    let measured = geometry.as_ref().map(|g| g.lock().unwrap());
                     offset.y = sticky::Layout::reveal_y(
                         active,
                         gutter.content(),
-                        typography.line_height(),
+                        sticky::Coordinates(typography.line_height(), measured.as_deref()),
                         caret_row,
                         offset.y,
                     );
@@ -403,14 +413,15 @@ impl Studio {
                 return;
             }
             let original_clip = content.clip_rect();
-            let sticky_layout = if geometry.is_none() && active.editor_buffer.is_some() {
+            let sticky_layout = if live.is_none() && active.editor_buffer.is_some() {
+                let measured = geometry.as_ref().map(|g| g.lock().unwrap());
                 sticky::Layout::at_rows(
                     active,
                     content,
                     rect,
                     gutter,
                     &rows,
-                    typography.line_height(),
+                    sticky::Coordinates(typography.line_height(), measured.as_deref()),
                     count,
                 )
             } else {
@@ -448,6 +459,17 @@ impl Studio {
                 );
                 if let Some(g) = &geometry {
                     g.lock().unwrap().set(index, visual.height());
+                }
+                let lens = geometry
+                    .as_ref()
+                    .and_then(|g| g.lock().unwrap().anchor(index));
+                if let Some((ordinal, height)) = lens
+                    && let Some(surface) = &mut editor_surface
+                {
+                    code_vision::paint(
+                        self, content, active, owner, ordinal, height, &visual, cell_width,
+                        surface, actions,
+                    );
                 }
                 let range = visual.range();
                 let galley = &visual.galley;
@@ -664,25 +686,42 @@ impl Studio {
                     painter.extend(shapes);
                 }
                 let find_link = |position| {
-                    folding::link_hit(
-                        &visual,
-                        if editor_surface.is_some() && authoritative {
-                            active.document.interactive_links()
-                        } else {
-                            active.document.links()
-                        },
-                        origin,
-                        painter.clip_rect(),
-                        position,
-                    )
+                    let declaration = (editor_surface.is_some() && authoritative)
+                        .then(|| {
+                            code_vision::definition_hit(
+                                active,
+                                &visual,
+                                origin,
+                                painter.clip_rect(),
+                                position,
+                            )
+                        })
+                        .flatten();
+                    declaration.or_else(|| {
+                        folding::link_hit(
+                            &visual,
+                            if editor_surface.is_some() && authoritative {
+                                active.document.interactive_links()
+                            } else {
+                                active.document.links()
+                            },
+                            origin,
+                            painter.clip_rect(),
+                            position,
+                        )
+                    })
                 };
                 if enabled
                     && response.hovered()
                     && let Some(position) = response.hover_pos()
                     && let Some(hit) = find_link(position)
                 {
-                    let reference = active.document.reference_declaration(hit.range).is_some();
-                    let ctrl = ui.input(|input| input.modifiers.ctrl);
+                    let reference = active.document.reference_declaration(hit.range).is_some()
+                        || code_vision::ordinal(active, hit.range).is_some();
+                    let platform = crate::ui::keymap::platform(ui.ctx());
+                    let ctrl = ui.input(|input| {
+                        crate::ui::keymap::navigation_modifier(platform, input.modifiers)
+                    });
                     let can_open = editor_surface.as_ref().map_or(authoritative, |surface| {
                         surface.links_current() && (ctrl || !active.editable && !reference)
                     });
@@ -834,7 +873,14 @@ impl Studio {
             }
         };
         let output = if let Some(g) = &geometry {
-            viewport.show_markdown(ui, &mut child, scroll, g, draw_rows)
+            viewport.show_variable(
+                ui,
+                &mut child,
+                scroll,
+                g,
+                extent.unwrap_or(viewport.gutter.content().width()),
+                draw_rows,
+            )
         } else {
             viewport.show(
                 ui,
@@ -927,7 +973,7 @@ impl Studio {
                     f32::from(viewport::CONTENT_TOP)
                         + geometry.as_ref().map_or_else(
                             || row as f32 * typography.line_height(),
-                            |geometry| geometry.top(row),
+                            |geometry| geometry.text_top(row),
                         )
                 },
             )
@@ -1009,6 +1055,9 @@ impl Studio {
                 overview_stripe::cancel_press(ui.ctx());
                 return update;
             }
+            if code_vision_popup::owns(ui.ctx(), owner) {
+                return None;
+            }
             surface.configure_scroll(ui, &output, cell_width);
             // Пресекаем попадание в реальный widget текущего кадра после
             // определения его геометрии, но до обработки text/PRIMARY.
@@ -1050,6 +1099,7 @@ impl Studio {
             update.as_ref(),
             actions,
         );
+        code_vision_popup::render(self, ui, owner, active, actions, inspection_caret);
         update
     }
 }

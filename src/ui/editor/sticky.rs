@@ -17,6 +17,30 @@ use super::{color, folding, gutter::Gutter, viewport::CONTENT_TOP};
 const MIN_SCOPE_ROWS: usize = 5;
 const MAX_LINES: usize = 5;
 
+/// Positions are in scroll-content coordinates, not physical document lines.
+#[derive(Clone, Copy)]
+pub(super) struct Coordinates<'a>(
+    pub f32,
+    pub Option<&'a super::viewport::row_geometry::Geometry>,
+);
+impl<'a> From<f32> for Coordinates<'a> {
+    fn from(height: f32) -> Self {
+        Self(height, None)
+    }
+}
+impl Coordinates<'_> {
+    fn top(self, row: usize) -> f32 {
+        self.1.map_or(row as f32 * self.0, |g| g.top(row))
+    }
+    fn text_top(self, row: usize) -> f32 {
+        self.1.map_or(row as f32 * self.0, |g| g.text_top(row))
+    }
+    fn containing(self, y: f32) -> usize {
+        self.1
+            .map_or_else(|| (y / self.0).floor() as usize, |g| g.row_at(y))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Candidate {
     row: usize,
@@ -54,7 +78,14 @@ impl Default for Layout {
 impl Layout {
     /// Тот же расчёт, что у VisualStickyLines: один заголовок на видимую
     /// строку, внешние раньше внутренних, последний уходит под предыдущий.
-    fn arrange(mut candidates: Vec<Candidate>, top: f32, height: f32, h: f32) -> (Vec<Slot>, f32) {
+    fn arrange<'a>(
+        mut candidates: Vec<Candidate>,
+        top: f32,
+        height: f32,
+        coords: impl Into<Coordinates<'a>>,
+    ) -> (Vec<Slot>, f32) {
+        let coords = coords.into();
+        let h = coords.0;
         candidates.sort_unstable_by_key(|c| (c.row, std::cmp::Reverse(c.last), c.anchor));
         candidates.dedup_by_key(|c| c.row);
         let mut panel = 0.;
@@ -67,8 +98,8 @@ impl Layout {
                 continue;
             }
             let sticky_y = top + panel + h;
-            let header_bottom = (c.row + 1) as f32 * h;
-            let scope_top = c.last as f32 * h;
+            let header_bottom = coords.text_top(c.row) + h;
+            let scope_top = coords.text_top(c.last);
             let scope_bottom = scope_top + h;
             if header_bottom < sticky_y && sticky_y <= scope_bottom {
                 let overlap = (sticky_y - scope_top).max(0.);
@@ -88,14 +119,16 @@ impl Layout {
         (slots, panel)
     }
 
-    fn from_origin(
+    fn from_origin<'a>(
         active: &EditorDocument,
         viewport: Rect,
         base_x: f32,
         base_y: f32,
-        h: f32,
+        coords: impl Into<Coordinates<'a>>,
         count: usize,
     ) -> Self {
+        let coords = coords.into();
+        let h = coords.0;
         let doc = &active.document;
         let Some(index) = doc
             .highlight_analysis()
@@ -108,7 +141,7 @@ impl Layout {
             return Self::default();
         }
         let top = viewport.top() - base_y;
-        let first = ((top / h).floor() as usize).min(count - 1);
+        let first = coords.containing(top).min(count - 1);
         let last = (first + MAX_LINES + 2).min(count - 1);
         let candidates = Self::visible_scopes(active, index, first..=last)
             .into_iter()
@@ -129,7 +162,7 @@ impl Layout {
                 })
             })
             .collect();
-        let (slots, height) = Self::arrange(candidates, top, viewport.height(), h);
+        let (slots, height) = Self::arrange(candidates, top, viewport.height(), coords);
         Self {
             slots,
             height,
@@ -176,7 +209,7 @@ impl Layout {
         editor: Rect,
         gutter: &Gutter,
         rows: &Range<usize>,
-        h: f32,
+        coords: Coordinates<'_>,
         count: usize,
     ) -> Self {
         let origin = content.next_widget_position();
@@ -185,8 +218,8 @@ impl Layout {
             active,
             viewport,
             origin.x,
-            origin.y - rows.start as f32 * h,
-            h,
+            origin.y - coords.top(rows.start),
+            coords,
             count,
         )
     }
@@ -196,7 +229,7 @@ impl Layout {
     pub(super) fn reveal_y(
         active: &EditorDocument,
         viewport: Rect,
-        h: f32,
+        coords: Coordinates<'_>,
         row: usize,
         y: f32,
     ) -> f32 {
@@ -205,13 +238,13 @@ impl Layout {
             viewport,
             viewport.left(),
             viewport.top() + f32::from(CONTENT_TOP) - y,
-            h,
+            coords,
             folding::row_count(active),
         );
         if layout.height == 0. {
             return y;
         }
-        let target = f32::from(CONTENT_TOP) + row as f32 * h;
+        let target = f32::from(CONTENT_TOP) + coords.text_top(row);
         y.min((target - layout.height - 1.).max(0.))
     }
 
@@ -398,6 +431,29 @@ mod tests {
             last,
             anchor: row,
         }
+    }
+
+    #[test]
+    fn sticky_scope_waits_until_its_text_not_its_usage_lens_has_scrolled_out() {
+        let g = super::super::viewport::row_geometry::Geometry::above(
+            9,
+            22.,
+            22.,
+            vec![(0, 0), (6, 1)],
+        );
+        let coords = Coordinates(22., Some(&g));
+        assert!(
+            Layout::arrange(vec![group(0, 6)], 22., 440., coords)
+                .0
+                .is_empty()
+        );
+        assert_eq!(Layout::arrange(vec![group(0, 6)], 23., 440., coords).1, 22.);
+        // At this offset the end row is still on screen because its lens preceded it.
+        assert_eq!(
+            Layout::arrange(vec![group(0, 6)], 154., 440., coords).1,
+            22.
+        );
+        assert_eq!(Layout::arrange(vec![group(0, 6)], 187., 440., coords).1, 0.);
     }
 
     #[test]

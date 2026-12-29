@@ -884,6 +884,8 @@ struct ScrollAnchor {
     physical: usize,
     within: f32,
     live: bool,
+    lens: Option<u64>,
+    at_start: bool,
 }
 
 pub(super) fn same_projection(
@@ -910,17 +912,22 @@ pub(super) fn restored_y(
         .ctx()
         .data(|d| d.get_temp::<ScrollAnchor>(egui::Id::unique("active-fold-scroll")))?;
     let current = projection(active).map(Arc::downgrade);
+    let lens = geometry.and_then(|_| active.document.hocon_usage_lenses().map(|s| s.stamp));
+    let live = geometry.is_some() && active.document.is_markdown();
     if anchor.owner != owner
         || anchor.revision != model.revision
-        || same_projection(&anchor.projection, &current)
-        || anchor.live != geometry.is_some()
+        || (same_projection(&anchor.projection, &current) && anchor.lens == lens)
+        || anchor.live != live
     {
         return None;
+    }
+    if anchor.at_start {
+        return Some(0.);
     }
     let row = visual(active, anchor.physical).min(row_count(active).saturating_sub(1));
     let top = geometry.map_or(
         row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
-        |g| g.lock().unwrap().top(row),
+        |g| g.lock().unwrap().text_top(row),
     );
     Some((top + anchor.within + f32::from(super::viewport::CONTENT_TOP)).max(0.))
 }
@@ -936,7 +943,9 @@ pub(super) fn remember_scroll(
         return;
     };
     // Capture only when the file can actually fold (including expanded state).
-    if active.folding.is_none() {
+    if active.folding.is_none()
+        && active.document.syntax_format() != Some(crate::workspace::SyntaxFormat::Hocon)
+    {
         ui.ctx()
             .data_mut(|d| d.remove::<ScrollAnchor>(egui::Id::unique("active-fold-scroll")));
         return;
@@ -945,7 +954,7 @@ pub(super) fn remember_scroll(
     let (row, within) = if let Some(geometry) = geometry {
         let g = geometry.lock().unwrap();
         let row = g.row_at(y.max(0.));
-        (row, y - g.top(row))
+        (row, y - g.text_top(row))
     } else {
         let row = (y.max(0.) / super::typography::Typography::from_context(ui.ctx()).line_height())
             .floor() as usize;
@@ -961,7 +970,9 @@ pub(super) fn remember_scroll(
         projection: projection(active).map(Arc::downgrade),
         physical: physical(active, row),
         within,
-        live: geometry.is_some(),
+        live: geometry.is_some() && active.document.is_markdown(),
+        lens: geometry.and_then(|_| active.document.hocon_usage_lenses().map(|s| s.stamp)),
+        at_start: offset <= 0.,
     };
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::unique("active-fold-scroll"), anchor));

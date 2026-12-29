@@ -236,13 +236,22 @@ impl Surface<'_> {
                     if links_current
                         && matches!(hit.kind, PointerKind::Press | PointerKind::Release)
                     {
-                        hit.link = crate::ui::editor::folding::link_hit(
+                        hit.link = crate::ui::editor::code_vision::definition_hit(
+                            self.active,
                             visual,
-                            self.active.document.interactive_links(),
                             origin,
                             text_area,
                             hit.pos,
                         )
+                        .or_else(|| {
+                            crate::ui::editor::folding::link_hit(
+                                visual,
+                                self.active.document.interactive_links(),
+                                origin,
+                                text_area,
+                                hit.pos,
+                            )
+                        })
                         .map(|hit| hit.range.clone());
                     }
                     hit.target = Some(target);

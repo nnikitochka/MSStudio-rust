@@ -38,6 +38,8 @@ keys! {
     CodeVisionPreview => "editor.code_vision.usages.preview",
     CodeVisionSearch => "editor.code_vision.usages.search",
     CodeVisionSettingsToggle => "editor.code_vision.settings.show",
+    CodeVisionHideAll => "editor.code_vision.settings.hide_all",
+    CodeVisionGlobalToggle => "editor.code_vision.settings.global",
     CodeVisionHide => "editor.code_vision.settings.hide",
     CodeVisionSettings => "editor.code_vision.settings.configure",
     SettingsKeymap => "keymap.page",

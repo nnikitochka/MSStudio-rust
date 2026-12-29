@@ -41,6 +41,7 @@ pub(in crate::ui) fn release_widget(data: &mut eframe::egui::util::IdTypeMap, ow
     crate::ui::editor::find::release(data, owner);
     crate::ui::editor::color_preview::release(data, owner);
     markdown::release(data, owner);
+    crate::ui::editor::code_vision::release(data, owner);
     data.remove::<eframe::egui::scroll_area::State>(crate::ui::scroll::state_id(
         "editor-markdown-preview",
         owner,

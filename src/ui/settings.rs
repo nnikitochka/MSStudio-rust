@@ -797,6 +797,20 @@ impl Studio {
                         {
                             actions.push(SettingsAction::HighlightSelectionOccurrences(highlight));
                         }
+                        let mut hints = model.draft.code_vision;
+                        if ui
+                            .checkbox(&mut hints, t.text(Key::CodeVisionGlobalToggle))
+                            .changed()
+                        {
+                            actions.push(SettingsAction::CodeVision(hints));
+                        }
+                        let mut lenses = model.draft.hocon_usage_lenses;
+                        if ui
+                            .checkbox(&mut lenses, t.text(Key::CodeVisionSettingsToggle))
+                            .changed()
+                        {
+                            actions.push(SettingsAction::HoconUsageLenses(lenses));
+                        }
                         let mut group = model.draft.group_numeric_literals;
                         if ui
                             .checkbox(&mut group, t.text(Key::SettingsGroupNumericLiterals))

@@ -698,7 +698,7 @@ impl<'a> Surface<'a> {
                 let local = visual.local_rect(self.state.caret);
                 let height = local.map_or(self.typography.line_height(), |r| r.height());
                 (
-                    g.top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
+                    g.text_top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
                         - height * 0.5,
                     height,
                 )
@@ -724,7 +724,7 @@ impl<'a> Surface<'a> {
             let mut g = geometry.lock().unwrap();
             g.set(index, visual.height());
             let local = visual.local_rect(self.state.caret);
-            let y = g.top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
+            let y = g.text_top(index) + f32::from(CONTENT_TOP) + visual.caret_y(self.state.caret)
                 - local.map_or(0., |r| r.height() * 0.5);
             vec2(
                 ensure_visible(x, old.x, self.viewport_rect.width(), 8.),

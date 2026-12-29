@@ -129,6 +129,11 @@ impl Surface<'_> {
                 |range| {
                     self.active.editable
                         || self.active.document.reference_declaration(range).is_some()
+                        || crate::ui::editor::code_vision::ordinal(self.active, range).is_some()
+                },
+                |range| {
+                    crate::ui::editor::code_vision::ordinal(self.active, range)
+                        .and_then(|_| self.active.document.hocon_usage_lenses().map(|s| s.stamp))
                 },
             )
         {
@@ -140,13 +145,28 @@ impl Surface<'_> {
             self.state.skip_reveal = true;
             if let comment_link::Outcome::Open(range) = link {
                 commands.clear();
-                commands.push(
-                    if self.active.document.reference_declaration(&range).is_some() {
-                        EditorInput::NavigateReference { range }
-                    } else {
-                        EditorInput::OpenCommentLink { range }
-                    },
-                );
+                if let Some(i) = crate::ui::editor::code_vision::ordinal(self.active, &range) {
+                    let at = ui
+                        .ctx()
+                        .pointer_interact_pos()
+                        .unwrap_or(self.viewport_rect.center());
+                    crate::ui::editor::code_vision_popup::activate(
+                        ui,
+                        self.state.owner,
+                        self.active,
+                        i,
+                        at,
+                        actions,
+                    );
+                } else {
+                    commands.push(
+                        if self.active.document.reference_declaration(&range).is_some() {
+                            EditorInput::NavigateReference { range }
+                        } else {
+                            EditorInput::OpenCommentLink { range }
+                        },
+                    );
+                }
             }
         } else if self.enabled {
             if !self.links_current() {

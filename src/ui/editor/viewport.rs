@@ -15,6 +15,7 @@ use crate::{
 
 use super::{color, document_layout, folding, gutter, markdown, scroll, scroll::IslandScrollArea};
 
+pub(super) mod row_geometry;
 pub(super) mod width;
 use super::typography::Typography;
 
@@ -108,12 +109,13 @@ impl Viewport {
         )
     }
 
-    pub(super) fn show_markdown(
+    pub(super) fn show_variable(
         &self,
         parent: &Ui,
         child: &mut Ui,
         area: ScrollArea,
-        geometry: &std::sync::Mutex<markdown::Geometry>,
+        geometry: &std::sync::Mutex<row_geometry::Geometry>,
+        content_width: f32,
         draw_rows: impl FnOnce(&mut Ui, Range<usize>),
     ) -> ScrollAreaOutput<()> {
         use eframe::egui::UiBuilder;
@@ -141,7 +143,7 @@ impl Viewport {
                 .with_max_y(base.top() + total);
             ui.scope_builder(UiBuilder::new().max_rect(rect), |content| {
                 content.skip_ahead_auto_ids(first);
-                content.set_min_width(self.gutter.content().width());
+                content.set_min_width(content_width);
                 draw_rows(content, first..last);
             });
             let total = geometry.lock().unwrap().total();

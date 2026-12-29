@@ -16,6 +16,7 @@ struct Press {
     revision: Revision,
     range: Range<usize>,
     at: Pos2,
+    semantic_stamp: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +54,7 @@ impl LinkGesture {
         pointer: &[PointerHit],
         distance: f32,
         needs_ctrl: impl Fn(&Range<usize>) -> bool,
+        stamp: impl Fn(&Range<usize>) -> Option<u64>,
     ) -> Option<Outcome> {
         let frame = ui.ctx().cumulative_frame_nr();
         if self.released_frame == Some(frame) {
@@ -65,6 +67,7 @@ impl LinkGesture {
         {
             return None;
         }
+        let platform = crate::ui::keymap::platform(ui.ctx());
         ui.input_mut(|input| {
             let mut press = None;
             let mut release = None;
@@ -78,7 +81,13 @@ impl LinkGesture {
                 } = event
                 {
                     let slot = if *pressed { &mut press } else { &mut release };
-                    ambiguous |= slot.replace((index, *pos, modifiers.ctrl)).is_some();
+                    ambiguous |= slot
+                        .replace((
+                            index,
+                            *pos,
+                            crate::ui::keymap::navigation_modifier(platform, *modifiers),
+                        ))
+                        .is_some();
                 }
             }
             ambiguous |= press
@@ -125,6 +134,7 @@ impl LinkGesture {
                 self.press = Some(Press {
                     revision,
                     range: range.clone(),
+                    semantic_stamp: stamp(range),
                     at,
                 });
             }
@@ -144,7 +154,8 @@ impl LinkGesture {
                 return Some(Outcome::Owned);
             }
             if let Some((_, at, ctrl)) = release {
-                let same_click = (ctrl || !needs_ctrl(&held.range))
+                let same_click = held.semantic_stamp == stamp(&held.range)
+                    && (ctrl || !needs_ctrl(&held.range))
                     && at.distance(held.at) <= distance
                     && link_at(at, PointerKind::Release) == Some(&held.range);
                 let held = self.press.take().expect("active link press");

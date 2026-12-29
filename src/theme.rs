@@ -86,6 +86,8 @@ pub(crate) struct EditorPalette {
     pub text: u32,
     pub gutter: u32,
     pub gutter_active: u32,
+    pub usage_lens: u32,
+    pub usage_lens_hover: u32,
     pub fold_icon: u32,
     pub folded_text: u32,
     pub folded_background: u32,
@@ -245,6 +247,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         yaml_fill: 0x402929,
     },
     editor: EditorPalette {
+        usage_lens: 0x727782,
+        usage_lens_hover: 0x71a1fe,
         text: 0xbcbec4,
         gutter: 0x4b5059,
         gutter_active: 0xa1a3ab,
