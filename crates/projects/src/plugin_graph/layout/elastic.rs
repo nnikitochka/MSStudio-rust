@@ -268,3 +268,6 @@ mod tests {
         assert_eq!(path[2], fixed[2]);
     }
 }
+
+mod motion;
+pub(super) use motion::{compensate, finish_heads, neighbour_sum, spaced};

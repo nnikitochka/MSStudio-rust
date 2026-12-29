@@ -2,6 +2,7 @@
 
 mod alternatives;
 mod channels;
+mod clearance;
 mod crossing_candidate;
 mod cycles;
 mod direct;
@@ -16,6 +17,7 @@ mod quality;
 mod repair;
 mod router;
 mod shortest;
+mod tension;
 mod validation;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,12 @@ pub const BRIDGE_TRIM: i32 = 3;
 /// При зазоре шесть между горизонталями соседние маски не сливаются.
 pub const BRIDGE_HALF_HEIGHT: i32 = 2;
 
+/// Геометрия конца стрелки в координатах карты. Рендерер и маршрутизатор
+/// используют один и тот же треугольник, в том числе при изменении масштаба.
+pub const ARROW_TIP_LENGTH: i32 = 7;
+pub const ARROW_TIP_HALF: f32 = ARROW_TIP_LENGTH as f32 * 2.0 / 5.0;
+/// Запас учитывает наконечник, маску мостика, обводку выбранной связи и сглаживание.
+const WIRE_CLEARANCE: i32 = ARROW_TIP_LENGTH + BRIDGE_HALF_HEIGHT + 3;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LayoutEdge {
     pub source: usize,
@@ -129,6 +137,7 @@ pub fn layout<F: Fn() -> bool>(
             repair::refine(&mut board, edges, &cancelled)?;
         }
         port_clarity::improve(&mut board, edges, &cancelled)?;
+        clarify_routes(&mut board, edges, &cancelled)?;
         return Ok(board);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
@@ -136,6 +145,51 @@ pub fn layout<F: Fn() -> bool>(
     build_layout(&topology, node_count, edges, &cancelled, false)
 }
 
+/// Не меняем ни состав, ни направление рёбер: сначала защищаем уже
+/// проложенные стрелки, затем вместе сдвигаем свободные участки их трасс.
+fn clarify_routes(
+    board: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    if board.cards.len() < 3
+        || board.cards.len() > 72
+        || edges.len() < 2
+        || edges.len() > 128
+        || board
+            .routes
+            .iter()
+            .map(|r| r.points.len().saturating_sub(1))
+            .sum::<usize>()
+            > 320
+    {
+        return Ok(());
+    }
+    let before = quality::measure(board.routes.iter());
+    let crowded = board.cards.len() >= 24 && before.crossings() >= 8;
+    let original = clearance::measure(board, edges).0;
+    if !crowded && original.body == 0 && original.source_body == 0 {
+        return Ok(());
+    }
+    let gap = elastic::neighbour_sum(board, edges);
+    elastic::spaced(board, edges, cancelled)?;
+    repair::safety_optimize(board, edges, &before, gap, cancelled)?;
+    elastic::finish_heads(board, edges, &before, gap, cancelled)?;
+    if crowded {
+        let safe = clearance::measure(board, edges).0;
+        if let Some(compact) = tension::candidate(board, edges, false, cancelled)? {
+            let after = clearance::measure(&compact, edges).0;
+            if after.body <= safe.body
+                && after.source_body <= safe.source_body
+                && after.no_worse(original)
+                && elastic::neighbour_sum(&compact, edges) <= gap
+            {
+                *board = compact;
+            }
+        }
+    }
+    Ok(())
+}
 fn build_layout(
     topology: &layers::Topology,
     node_count: usize,

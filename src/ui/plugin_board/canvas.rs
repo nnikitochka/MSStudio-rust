@@ -12,15 +12,18 @@ use eframe::egui::{
 };
 use msstudio_projects::plugin_graph::{
     DependencyGraph, DependencyTrace, GraphRelation, NodeStatus, Strength,
-    layout::{BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, Route, WorldPoint, WorldRect},
+    layout::{
+        ARROW_TIP_HALF, ARROW_TIP_LENGTH, BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, Route,
+        WorldPoint, WorldRect,
+    },
 };
 
 const MIN_ZOOM: f32 = 0.0001;
 const MAX_ZOOM: f32 = 3.;
 const WORLD_INSET: f32 = 18.;
 const STROKE: f32 = 1.65;
-const TIP_LENGTH: f32 = 7.;
-const TIP_HALF: f32 = 2.8;
+const TIP_LENGTH: f32 = ARROW_TIP_LENGTH as f32;
+const TIP_HALF: f32 = ARROW_TIP_HALF;
 
 #[derive(Clone, Copy)]
 pub(super) struct Scene<'a> {
