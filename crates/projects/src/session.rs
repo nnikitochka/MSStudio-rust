@@ -68,9 +68,13 @@ impl SettingsWindowSize {
     pub const MAX: u16 = 32_768;
 
     pub fn from_points(points: [u16; 2]) -> Option<Self> {
+        Self::with_minimum(points, Self::MIN)
+    }
+
+    fn with_minimum(points: [u16; 2], minimum: [u16; 2]) -> Option<Self> {
         points
             .into_iter()
-            .zip(Self::MIN)
+            .zip(minimum)
             .all(|(value, min)| (min..=Self::MAX).contains(&value))
             .then_some(Self(points))
     }
@@ -136,7 +140,7 @@ impl SettingsSidebarWidth {
     }
 }
 
-/// Устойчивый тип полноразмерного диалога, не связанный со сборкой или вкладкой.
+/// Устойчивый вид окна IDE, не связанный со сборкой или вкладкой.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogWindowKind {
@@ -146,6 +150,7 @@ pub enum DialogWindowKind {
     Projects,
     Materials,
     PluginDependencies,
+    Processes,
 }
 
 pub type DialogWindowSize = SettingsWindowSize;
@@ -160,6 +165,18 @@ pub struct DialogWindowState {
 }
 
 impl DialogWindowKind {
+    /// Небольшая немодальная панель не снижает защитный минимум диалогов настроек.
+    pub const fn minimum_size(self) -> [u16; 2] {
+        match self {
+            Self::Processes => [300, 100],
+            _ => SettingsWindowSize::MIN,
+        }
+    }
+
+    pub fn size_from_points(self, points: [u16; 2]) -> Option<DialogWindowSize> {
+        DialogWindowSize::with_minimum(points, self.minimum_size())
+    }
+
     pub fn default_geometry(self) -> DialogWindowState {
         let points = match self {
             Self::Settings => [700, 370],
@@ -168,6 +185,7 @@ impl DialogWindowKind {
             Self::Projects => [508, 410],
             Self::Materials => [572, 500],
             Self::PluginDependencies => [1000, 640],
+            Self::Processes => [300, 100],
         };
         DialogWindowState {
             size: SettingsWindowSize(points),
@@ -177,8 +195,8 @@ impl DialogWindowKind {
 }
 
 impl DialogWindowState {
-    fn valid(self) -> bool {
-        SettingsWindowSize::from_points(self.size.points()).is_some()
+    fn valid_for(self, kind: DialogWindowKind) -> bool {
+        kind.size_from_points(self.size.points()).is_some()
             && SettingsWindowPosition::from_basis_points(self.position.basis_points()).is_some()
     }
 }
@@ -191,22 +209,24 @@ pub struct DialogWindows(BTreeMap<DialogWindowKind, DialogWindowState>);
 
 impl DialogWindows {
     pub fn get(&self, kind: DialogWindowKind) -> DialogWindowState {
-        self.0
-            .get(&kind)
-            .copied()
-            .unwrap_or_else(|| kind.default_geometry())
+        self.saved(kind).unwrap_or_else(|| kind.default_geometry())
+    }
+
+    pub fn saved(&self, kind: DialogWindowKind) -> Option<DialogWindowState> {
+        self.0.get(&kind).copied()
     }
 
     pub fn set(&mut self, kind: DialogWindowKind, state: DialogWindowState) -> bool {
-        if kind == DialogWindowKind::Settings || !state.valid() || self.get(kind) == state {
+        if kind == DialogWindowKind::Settings || !state.valid_for(kind) {
             return false;
         }
-        if state == kind.default_geometry() {
-            self.0.remove(&kind);
+        // Начальная геометрия «Процессов» зависит от содержимого: даже минимальный
+        // размер, явно выбранный пользователем, отличен от отсутствия предпочтения.
+        if kind != DialogWindowKind::Processes && state == kind.default_geometry() {
+            self.0.remove(&kind).is_some()
         } else {
-            self.0.insert(kind, state);
+            self.0.insert(kind, state) != Some(state)
         }
-        true
     }
 
     fn is_empty(&self) -> bool {
@@ -216,7 +236,7 @@ impl DialogWindows {
     fn valid(&self) -> bool {
         self.0
             .iter()
-            .all(|(kind, state)| *kind != DialogWindowKind::Settings && state.valid())
+            .all(|(kind, state)| *kind != DialogWindowKind::Settings && state.valid_for(*kind))
     }
 }
 

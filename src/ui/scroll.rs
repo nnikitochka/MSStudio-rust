@@ -13,12 +13,12 @@ pub(super) mod tabs;
 
 /// ScrollArea берёт цвета из общего набора виджетов. Меняем их только на
 /// время отрисовки его полосы, не затрагивая содержимое, соседние элементы и id.
-fn with_bar_style<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui, Arc<Style>) -> R) -> R {
+fn with_bar_style<R>(ui: &mut Ui, reserved: f32, show: impl FnOnce(&mut Ui, Arc<Style>) -> R) -> R {
     let content_style = ui.style().clone();
     let style = ui.style_mut();
     let bar = &mut style.spacing.scroll;
     bar.floating = true;
-    bar.floating_allocated_width = 0.;
+    bar.floating_allocated_width = reserved;
     bar.foreground_color = false;
     bar.bar_width = metrics::SCROLLBAR_WIDTH;
     bar.floating_width = metrics::SCROLLBAR_WIDTH;
@@ -83,6 +83,15 @@ pub(super) trait IslandScrollArea {
         contents: impl FnOnce(&mut Ui) -> R,
     ) -> ScrollAreaOutput<R>;
 
+    /// Тот же бегунок/стиль, но неперекрываемая колонка бережёт место
+    /// интерактивных элементов справа от содержимого (например, отмены).
+    fn show_island_reserved<R>(
+        self,
+        ui: &mut Ui,
+        width: f32,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> ScrollAreaOutput<R>;
+
     fn show_island_viewport<R>(
         self,
         ui: &mut Ui,
@@ -107,12 +116,26 @@ impl IslandScrollArea for ScrollArea {
         self.show_island_viewport(ui, |ui, _| contents(ui))
     }
 
+    fn show_island_reserved<R>(
+        self,
+        ui: &mut Ui,
+        width: f32,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> ScrollAreaOutput<R> {
+        with_bar_style(ui, width, |ui, style| {
+            self.show(ui, |ui| {
+                ui.set_style(style);
+                contents(ui)
+            })
+        })
+    }
+
     fn show_island_viewport<R>(
         self,
         ui: &mut Ui,
         contents: impl FnOnce(&mut Ui, Rect) -> R,
     ) -> ScrollAreaOutput<R> {
-        with_bar_style(ui, |ui, style| {
+        with_bar_style(ui, 0., |ui, style| {
             self.show_viewport(ui, |ui, viewport| {
                 ui.set_style(style);
                 contents(ui, viewport)
@@ -127,7 +150,7 @@ impl IslandScrollArea for ScrollArea {
         count: usize,
         contents: impl FnOnce(&mut Ui, Range<usize>) -> R,
     ) -> ScrollAreaOutput<R> {
-        with_bar_style(ui, |ui, style| {
+        with_bar_style(ui, 0., |ui, style| {
             self.show_rows(ui, height, count, |ui, rows| {
                 ui.set_style(style);
                 contents(ui, rows)

@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Layout, Painter, Pos2, Rect, Response, Role, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, vec2,
 };
 
 use crate::{
@@ -358,6 +358,97 @@ pub(super) fn control_response(
         response.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         response
+    }
+}
+
+pub(super) fn single_line(
+    painter: &eframe::egui::Painter,
+    rect: Rect,
+    value: &str,
+    size: f32,
+    rgb: u32,
+    align: egui::Align,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let mut job = eframe::egui::text::LayoutJob::simple(
+        value.to_owned(),
+        eframe::egui::FontId::proportional(size),
+        color(rgb),
+        rect.width(),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let painter = painter.with_clip_rect(rect);
+    let galley = painter.layout_job(job);
+    let origin = egui::Align2([align, egui::Align::Center])
+        .align_size_within_rect(galley.size(), rect)
+        .min;
+    painter.galley(origin, galley, color(rgb));
+}
+
+pub(super) const FLOATING_POPUP_HEADER: f32 = 39.;
+
+pub(super) struct FloatingPopupChrome {
+    pub body: Rect,
+    pub draggable_header: Rect,
+    pub hide: Response,
+}
+
+/// Общая шапка немодальных окон статус-бара. Заголовок центрируется
+/// в свободном от кнопки остатке; эта кнопка не участвует в захвате заголовка.
+pub(super) fn floating_popup_chrome(
+    ui: &mut Ui,
+    outer: Rect,
+    caption: &str,
+    hide_hint: &str,
+    palette: &Palette,
+) -> FloatingPopupChrome {
+    let inner = outer.shrink(1.);
+    let header = inner.with_max_y(inner.top() + FLOATING_POPUP_HEADER.min(inner.height()));
+    let body = inner.with_min_y(header.bottom());
+    let p = ui.painter();
+    p.rect_filled(outer, 0, color(0x33353B));
+    p.rect_filled(inner, 0, color(palette.popup));
+    let hide = header
+        .with_min_x(header.right() - 30.)
+        .with_max_x(header.right() - 14.)
+        .shrink2(vec2(0., 4.));
+    // TitlePanel: the title is centered between its left padding
+    // and the action group, not in the entire floating window.
+    let title = header
+        .with_min_x(header.left() + 10.)
+        .with_max_x(header.right() - 38.);
+    p.text(
+        title.center(),
+        Align2::CENTER_CENTER,
+        caption,
+        FontId::new(
+            metrics::BODY_SIZE,
+            egui::FontFamily::Name("inter-reference-bold".into()),
+        ),
+        color(palette.primary),
+    );
+    let button = control_response(ui, "floating-window-hide", hide, hide_hint, true);
+    let center = hide.center();
+    if button.hovered() {
+        ui.painter().rect_filled(
+            Rect::from_center_size(center, vec2(20., 20.)),
+            3,
+            color(palette.toolbar_hover),
+        );
+    }
+    ui.painter().line_segment(
+        [center - vec2(6., 0.), center + vec2(6., 0.)],
+        egui::Stroke::new(1., color(0xCED0D6)),
+    );
+    action_focus(ui.painter(), hide, &button, true, palette);
+    let hide_response = button.on_hover_text(hide_hint);
+    FloatingPopupChrome {
+        body,
+        draggable_header: header.with_max_x(hide.left() - 5.),
+        hide: hide_response,
     }
 }
 

@@ -1055,8 +1055,7 @@ impl eframe::App for Studio {
         ui.painter()
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
-            self.workbench(ui);
-            self.download_progress_docked(ui);
+            self.workbench_with_progress(ui);
             self.color_preview.after_frame(ui.ctx());
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {

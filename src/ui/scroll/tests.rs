@@ -110,3 +110,44 @@ fn island_bars_paint_both_axes_without_taking_space() {
     assert_eq!(offset.x, 0.);
     assert!(offset.y > 0.);
 }
+
+#[test]
+fn popup_reserves_fourteen_points_for_an_island_thumb_only_if_overflowing() {
+    let ctx = Context::default();
+    let idle = Color32::from_rgba_unmultiplied(128, 128, 128, 89);
+    let frame = |time, content_height| {
+        let mut viewport = Rect::NOTHING;
+        let output = ctx.run_headless_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 300.))),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ui| {
+                let outer_style = ui.style().clone();
+                viewport = ScrollArea::vertical()
+                    .max_width(300.)
+                    .max_height(100.)
+                    .auto_shrink([false, false])
+                    .show_island_reserved(ui, 14., |ui| {
+                        assert!(Arc::ptr_eq(ui.style(), &outer_style));
+                        ui.allocate_exact_size(vec2(1., content_height), Sense::hover());
+                    })
+                    .inner_rect;
+                assert!(Arc::ptr_eq(ui.style(), &outer_style));
+            },
+        );
+        (viewport, rectangles(&output, idle))
+    };
+    frame(0., 75.);
+    let (one, bars) = frame(1., 75.);
+    assert!(bars.is_empty());
+    assert_eq!(one.width(), 300.);
+    frame(2., 185.);
+    let (two, bars) = frame(3., 185.);
+    assert_eq!(one.width() - two.width(), 14.);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].width(), 7.);
+    assert_eq!(bars[0].left() - two.right(), 5.);
+    assert_eq!(one.right() - bars[0].right(), 2.);
+}

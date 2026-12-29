@@ -21,13 +21,15 @@ impl Outcome {
 
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
+    pub operation: u64,
     pub progress: DownloadProgress,
     pub done: u8,
     pub outcome: Outcome,
 }
 impl Snapshot {
-    fn new() -> Self {
+    fn new(operation: u64) -> Self {
         Self {
+            operation,
             progress: DownloadProgress::stage(DownloadStage::Cache),
             done: 0,
             outcome: Outcome::Running,
@@ -65,17 +67,17 @@ struct Operation {
 pub(in crate::ui) struct Tracker {
     task: Option<Operation>,
     open: Cell<bool>,
-    acknowledged: Cell<bool>,
+    generation: u64,
     cancel: Cell<bool>,
 }
 impl Tracker {
     pub(in crate::ui) fn start(&mut self, version: String) {
+        self.generation = self.generation.wrapping_add(1);
         self.task = Some(Operation {
             version,
-            state: Arc::new(Mutex::new(Snapshot::new())),
+            state: Arc::new(Mutex::new(Snapshot::new(self.generation))),
         });
         self.open.set(true);
-        self.acknowledged.set(false);
         self.cancel.set(false);
     }
     fn with_snapshot(&self, f: impl FnOnce(&mut Snapshot)) {
@@ -123,22 +125,10 @@ impl Tracker {
     }
     pub(in crate::ui) fn hide(&self) {
         self.open.set(false);
-        if !self.active() {
-            self.acknowledged.set(true);
-        }
     }
-    pub(super) fn acknowledge_if_finished(&self) {
-        if !self.active() {
-            self.acknowledged.set(true);
-        }
-    }
-    pub(super) fn inline(&self) -> Option<(&str, Snapshot)> {
-        self.snapshot()
-            .filter(|(_, s)| s.outcome.active() || !self.acknowledged.get())
-    }
-    pub(super) fn cancel(&self) {
+    pub(super) fn cancel(&self, operation: u64) {
         self.with_snapshot(|s| {
-            if s.outcome == Outcome::Running {
+            if s.operation == operation && s.outcome == Outcome::Running {
                 s.outcome = Outcome::Cancelling;
                 self.cancel.set(true);
             }
@@ -169,15 +159,15 @@ mod tests {
         t.show();
         assert!(t.opened() && t.active());
         t.hide();
-        let (_, s) = t.inline().unwrap();
+        let (_, s) = t.snapshot().unwrap();
         assert!(s.completed(DownloadStage::Cache));
         assert!(!s.completed(DownloadStage::Manifest));
         assert_eq!(s.progress.bytes, 11);
         t.finish(Err(FontError::Network));
-        assert!(!t.inline().unwrap().1.completed(DownloadStage::Manifest));
+        assert!(!t.snapshot().unwrap().1.completed(DownloadStage::Manifest));
         t.show();
         t.hide();
-        assert!(t.inline().is_none());
+        assert!(!t.active());
     }
     #[test]
     fn cached_success_and_cancel_are_not_fake_downloads() {
@@ -188,7 +178,9 @@ mod tests {
         assert!(s.completed(DownloadStage::Cache));
         assert!(!s.completed(DownloadStage::Client));
         t.start("1.20.1".into());
-        t.cancel();
+        t.cancel(1);
+        assert!(!t.take_cancel());
+        t.cancel(2);
         assert!(t.active());
         assert!(t.take_cancel());
         assert!(!t.take_cancel());

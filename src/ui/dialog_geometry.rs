@@ -1,4 +1,4 @@
-//! Положение, размер и необязательный разделитель полноразмерных диалогов IDE.
+//! Положение, размер и необязательный разделитель внутренних окон IDE.
 
 use eframe::egui::{
     self, Area, Context, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, Sense, Stroke,
@@ -95,6 +95,7 @@ struct Limits {
     bounds: Rect,
     center: Pos2,
     frame: Vec2,
+    processes: bool,
 }
 
 impl Limits {
@@ -117,11 +118,30 @@ impl Limits {
                 .with_max_y(viewport.bottom() - bottom),
             center: viewport.center(),
             frame,
+            processes: false,
+        }
+    }
+
+    fn processes(viewport: Rect) -> Self {
+        Self {
+            bounds: viewport,
+            center: viewport.center(),
+            frame: Vec2::ZERO,
+            processes: true,
+        }
+    }
+
+    fn kind(self) -> DialogWindowKind {
+        if self.processes {
+            DialogWindowKind::Processes
+        } else {
+            // Все полноразмерные диалоги имеют общий минимум.
+            DialogWindowKind::Settings
         }
     }
 
     fn minimum(self) -> Vec2 {
-        let [width, height] = SettingsWindowSize::MIN.map(f32::from);
+        let [width, height] = self.kind().minimum_size().map(f32::from);
         (vec2(width, height) + self.frame).min(self.bounds.size())
     }
 
@@ -148,6 +168,47 @@ impl Limits {
         Rect::from_min_size(origin, size)
     }
 
+    fn basis_point(self, rect: Rect, axis: usize) -> Option<u16> {
+        let span = self.bounds.size()[axis] - rect.size()[axis];
+        if span < 1. {
+            return None;
+        }
+        let fraction = ((rect.min[axis] - self.bounds.min[axis]) / span).clamp(0., 1.);
+        Some((fraction * f32::from(SettingsWindowPosition::MAX)).round() as u16)
+    }
+
+    /// Начальная геометрия popup берётся из содержимого, а не из
+    /// центрированного значения по умолчанию. Запоминаем её только в ходе жеста.
+    fn process_initial(self, initial: Rect) -> (Preferences, Rect) {
+        let kind = self.kind();
+        let minimum = kind.minimum_size();
+        let mut preferred_points = [initial.width(), initial.height()].map(|v| v.round() as u16);
+        for (point, min) in preferred_points.iter_mut().zip(minimum) {
+            *point = (*point).clamp(min, SettingsWindowSize::MAX);
+        }
+        let size = kind
+            .size_from_points(preferred_points)
+            .unwrap_or(kind.default_geometry().size);
+        let actual_size = points(size).min(self.maximum());
+        let origin = initial
+            .min
+            .clamp(self.bounds.min, self.bounds.max - actual_size);
+        let rect = Rect::from_min_size(origin, actual_size);
+        let position = SettingsWindowPosition::from_basis_points([
+            self.basis_point(rect, 0),
+            self.basis_point(rect, 1),
+        ])
+        .unwrap_or_default();
+        (
+            Preferences {
+                size,
+                position,
+                sidebar: None,
+            },
+            rect,
+        )
+    }
+
     fn committed_position(
         self,
         previous: SettingsWindowPosition,
@@ -162,10 +223,7 @@ impl Limits {
                 && (before.min[axis].round() != after.min[axis].round()
                     || before.size()[axis].round() != after.size()[axis].round())
             {
-                let fraction =
-                    ((after.min[axis] - self.bounds.min[axis]) / span[axis]).clamp(0., 1.);
-                *axis_position =
-                    Some((fraction * f32::from(SettingsWindowPosition::MAX)).round() as u16);
+                *axis_position = self.basis_point(after, axis);
             }
         }
         SettingsWindowPosition::from_basis_points(position).unwrap_or(previous)
@@ -287,10 +345,14 @@ impl Drag {
         let delta = pointer - self.pointer;
         let Gesture::Resize(edges) = self.gesture else {
             return if self.gesture == Gesture::Move {
-                Rect::from_min_size(
-                    self.magnet.origin(self.start, delta, limits),
-                    self.start.size(),
-                )
+                let origin = if limits.processes {
+                    let delta = vec2(delta.x.round(), delta.y.round());
+                    (self.start.min + delta)
+                        .clamp(limits.bounds.min, limits.bounds.max - self.start.size())
+                } else {
+                    self.magnet.origin(self.start, delta, limits)
+                };
+                Rect::from_min_size(origin, self.start.size())
             } else {
                 self.start
             };
@@ -327,12 +389,16 @@ impl Drag {
         limits: Limits,
     ) -> SettingsWindowPosition {
         let position = limits.committed_position(previous, self.start, self.current);
-        self.magnet.committed(position)
+        if limits.processes {
+            position
+        } else {
+            self.magnet.committed(position)
+        }
     }
 
-    fn committed_size(self, preferred: SettingsWindowSize, frame: Vec2) -> SettingsWindowSize {
-        let before = self.start.size() - frame;
-        let after = self.current.size() - frame;
+    fn committed_size(self, preferred: SettingsWindowSize, limits: Limits) -> SettingsWindowSize {
+        let before = self.start.size() - limits.frame;
+        let after = self.current.size() - limits.frame;
         let mut next = preferred.points();
         // Не трогаем временно сжатую ось, если её размер не изменился.
         for (index, (old, new)) in [(before.x, after.x), (before.y, after.y)]
@@ -343,7 +409,7 @@ impl Drag {
                 next[index] = new.round() as u16;
             }
         }
-        SettingsWindowSize::from_points(next).unwrap_or(preferred)
+        limits.kind().size_from_points(next).unwrap_or(preferred)
     }
 }
 
@@ -473,6 +539,7 @@ pub(super) fn dialog_id(kind: DialogWindowKind) -> Id {
         DialogWindowKind::Projects => "project-manager",
         DialogWindowKind::Materials => "material-catalog",
         DialogWindowKind::PluginDependencies => "plugin-dependencies",
+        DialogWindowKind::Processes => "download-progress-docked",
     })
 }
 
@@ -541,6 +608,7 @@ pub(super) struct Geometry {
     pub sidebar: Option<Sidebar>,
     pub commit: Option<Commit>,
     pub dragging: bool,
+    processes: bool,
 }
 
 impl Geometry {
@@ -552,12 +620,48 @@ impl Geometry {
         frame: Vec2,
     ) -> Self {
         let limits = Limits::new(ctx.content_rect(), frame);
+        let rect = limits.place(preferred.size, preferred.position);
+        Self::prepare_in(ctx, id, preferred, measured_side, limits, rect)
+    }
+
+    pub fn prepare_processes(
+        ctx: &Context,
+        id: Id,
+        saved: Option<DialogWindowState>,
+        initial: Rect,
+    ) -> Self {
+        let limits = Limits::processes(ctx.content_rect());
+        let (preferred, rect) = if let Some(saved) = saved {
+            (
+                Preferences {
+                    size: saved.size,
+                    position: saved.position,
+                    sidebar: None,
+                },
+                limits.place(saved.size, saved.position),
+            )
+        } else {
+            limits.process_initial(initial)
+        };
+        Self::prepare_in(ctx, id, preferred, None, limits, rect)
+    }
+
+    fn prepare_in(
+        ctx: &Context,
+        id: Id,
+        preferred: Preferences,
+        measured_side: Option<f32>,
+        limits: Limits,
+        mut rect: Rect,
+    ) -> Self {
+        let frame = limits.frame;
         let pixels_per_point = ctx.pixels_per_point();
         let previous = ctx.data(|data| data.get_temp::<State>(state_id(id)));
         let compatible = previous.filter(|saved| {
             saved.limits.bounds == limits.bounds
                 && saved.limits.center == limits.center
                 && saved.limits.frame == frame
+                && saved.limits.processes == limits.processes
                 && saved.pixels_per_point == pixels_per_point
         });
         if compatible.is_none() && previous.is_some_and(|saved| saved.drag.is_some()) {
@@ -568,7 +672,6 @@ impl Geometry {
             pixels_per_point,
             drag: None,
         });
-        let mut rect = limits.place(preferred.size, preferred.position);
         let sidebar_for = |rect: Rect| {
             measured_side
                 .map(|measured| Sidebar::new(rect.width() - frame.x, measured, preferred.sidebar))
@@ -576,7 +679,13 @@ impl Geometry {
         let mut sidebar = sidebar_for(rect);
         let mut commit = None;
         let layer = LayerId::new(ORDER, id);
-        let top = ctx.memory(|memory| memory.top_modal_layer()) == Some(layer);
+        let top = ctx.memory(|memory| {
+            if limits.processes {
+                memory.top_modal_layer().is_none()
+            } else {
+                memory.top_modal_layer() == Some(layer)
+            }
+        });
         let available = top && !egui::Popup::is_any_open(ctx) && ctx.input(|input| input.focused);
 
         if available
@@ -626,7 +735,7 @@ impl Geometry {
                                 sidebar = sidebar_for(rect);
                             }
                         } else {
-                            let size = drag.committed_size(preferred.size, frame);
+                            let size = drag.committed_size(preferred.size, limits);
                             let position = drag.committed_position(preferred.position, limits);
                             if size != preferred.size || position != preferred.position {
                                 rect = limits.place(size, position);
@@ -657,7 +766,23 @@ impl Geometry {
             sidebar,
             commit,
             dragging,
+            processes: limits.processes,
         }
+    }
+
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    pub fn popup_area(&self, id: Id) -> Area {
+        Area::new(id)
+            .kind(UiKind::Window)
+            .order(Order::Middle)
+            .sense(Sense::hover())
+            .movable(false)
+            .default_size(self.rect.size())
+            .fixed_pos(self.rect.min)
+            .constrain(false)
     }
 
     pub fn area(&self, id: Id) -> Area {
@@ -704,7 +829,9 @@ impl Geometry {
         header: Rect,
         divider: Option<Rect>,
     ) -> Option<egui::Response> {
-        if egui::Popup::is_any_open(ui.ctx()) {
+        if egui::Popup::is_any_open(ui.ctx())
+            || (self.processes && ui.memory(|memory| memory.top_modal_layer().is_some()))
+        {
             return None;
         }
         // Заголовок не отбирает захват у рамки и углов. Полоса разделителя
@@ -732,6 +859,126 @@ impl Geometry {
 mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
+
+    #[test]
+    fn process_geometry_initial_fit_and_resize_limits_use_the_whole_viewport() {
+        let viewport = Rect::from_min_size(pos2(10., 20.), vec2(1180., 760.));
+        let limits = Limits::processes(viewport);
+        let initial = Rect::from_min_size(pos2(900., 610.), vec2(330., 115.));
+        let (preferred, rect) = limits.process_initial(initial);
+        assert_eq!(rect.right(), viewport.right());
+        assert_eq!(rect.top(), initial.top());
+        assert_eq!(points(preferred.size), vec2(330., 115.));
+        let edges = Edges {
+            x: Side::Right,
+            y: Side::Left,
+        };
+        let pointer = edges.hit(rect).center();
+        let mut drag = Drag::new(Gesture::Resize(edges), rect, pointer, None);
+        drag.current = drag.moved(pointer + vec2(-100., 100.), limits);
+        assert_eq!(drag.current.size(), vec2(300., 100.));
+        assert_eq!(drag.current.left(), rect.left());
+        assert_eq!(drag.current.bottom(), rect.bottom());
+        assert_eq!(
+            drag.committed_size(preferred.size, limits).points(),
+            [300, 100]
+        );
+        let small = Limits::processes(Rect::from_min_size(viewport.min, vec2(220., 90.)));
+        let (preferred, rect) = small.process_initial(initial);
+        assert_eq!(rect, small.bounds);
+        assert_eq!(points(preferred.size), vec2(330., 115.));
+        let mut drag = Drag::new(Gesture::Resize(edges), rect, rect.right_top(), None);
+        drag.current = drag.moved(rect.right_top() + vec2(-200., 100.), small);
+        assert_eq!(drag.current, rect);
+        assert_eq!(drag.committed_size(preferred.size, small), preferred.size);
+    }
+
+    #[test]
+    fn process_window_header_and_edges_commit_only_on_release_without_center_snap() {
+        let ctx = Context::default();
+        let id = dialog_id(DialogWindowKind::Processes);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.));
+        let initial = Rect::from_min_size(pos2(800., 590.), vec2(360., 140.));
+        let mut saved = None;
+        let mut rect = Rect::NOTHING;
+        let mut commit = None;
+        let mut run = |events| {
+            let output = ctx.run_headless_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let geometry = Geometry::prepare_processes(ui.ctx(), id, saved, initial);
+                    assert!(geometry.sidebar.is_none());
+                    geometry.popup_area(id).show(ui.ctx(), |ui| {
+                        let (content, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+                        let header = content.with_max_y(content.top() + 30.);
+                        assert!(geometry.handles(ui, id, content, header, None).is_some());
+                    });
+                    assert!(ui.memory(|m| m.top_modal_layer().is_none()));
+                    rect = geometry.rect();
+                    commit = geometry.window_commit();
+                    if commit.is_some() {
+                        saved = commit;
+                    }
+                },
+            );
+            (rect, commit, output.platform_output.cursor_icon)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![]);
+        assert_eq!(run(vec![]).0, initial);
+
+        let body = initial.center();
+        run(vec![egui::Event::PointerMoved(body)]);
+        assert_eq!(run(vec![button(body, true)]).1, None);
+        assert_eq!(
+            run(vec![egui::Event::PointerMoved(body + vec2(-50., -50.))]).0,
+            initial
+        );
+        assert_eq!(run(vec![button(body + vec2(-50., -50.), false)]).1, None);
+
+        let start = initial.min + vec2(120., 18.);
+        let near_center =
+            Rect::from_center_size(viewport.center(), initial.size()).translate(vec2(5., -4.));
+        let end = start + (near_center.min - initial.min);
+        assert_eq!(
+            run(vec![egui::Event::PointerMoved(start)]).2,
+            CursorIcon::Move
+        );
+        assert_eq!(run(vec![button(start, true)]).1, None);
+        let live = run(vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(live.0, near_center);
+        assert_eq!(live.1, None);
+        let done = run(vec![button(end, false)]);
+        assert_eq!(done.0, near_center);
+        assert_eq!(done.1.unwrap().size.points(), [360, 140]);
+        assert_eq!(run(vec![]).0, near_center);
+
+        let start = near_center.right_center() - vec2(3., 0.);
+        let end = start + vec2(-200., 0.);
+        assert_eq!(
+            run(vec![egui::Event::PointerMoved(start)]).2,
+            CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(run(vec![button(start, true)]).1, None);
+        let live = run(vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(live.0.width(), 300.);
+        assert_eq!(live.0.height(), 140.);
+        assert_eq!(live.0.min, near_center.min);
+        assert_eq!(live.1, None);
+        let done = run(vec![button(end, false)]);
+        assert_eq!(done.0, live.0);
+        assert_eq!(done.1.unwrap().size.points(), [300, 140]);
+        assert_eq!(run(vec![]).0, live.0);
+    }
 
     #[test]
     fn full_window_without_categories_has_no_divider_and_ids_are_independent() {
@@ -836,9 +1083,9 @@ mod tests {
             Sidebar::new(start.width(), 193., None),
         );
         drag.current = drag.moved(pointer + vec2(80., 0.), small);
-        assert_eq!(drag.committed_size(saved, small.frame), saved);
+        assert_eq!(drag.committed_size(saved, small), saved);
         drag.current = drag.moved(pointer - vec2(48., 0.), small);
-        assert_eq!(drag.committed_size(saved, small.frame).points(), [878, 620]);
+        assert_eq!(drag.committed_size(saved, small).points(), [878, 620]);
         assert_eq!(
             large.place(saved, Default::default()).size() - large.frame,
             points(saved)

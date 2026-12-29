@@ -101,6 +101,14 @@ impl Presentation {
         self.session.dialog_windows.get(kind)
     }
 
+    /// Пока пользователь не перемещал и не растягивал окно, UI выбирает
+    /// геометрию по текущим процессам и положению строки состояния.
+    pub fn saved_process_window_geometry(&self) -> Option<DialogWindowState> {
+        self.session
+            .dialog_windows
+            .saved(DialogWindowKind::Processes)
+    }
+
     /// Геометрия не является черновиком запуска или результатом операции
     /// с проектом: сохраняем её даже при загрузке, независимо от ОК/Отмена.
     pub fn set_dialog_window_geometry(
@@ -476,6 +484,33 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_window_only_persists_explicit_geometry() {
+        use crate::domain::session::DialogWindowPosition;
+
+        let mut state = Presentation::default();
+        let kind = DialogWindowKind::Processes;
+        assert!(state.saved_process_window_geometry().is_none());
+        let geometry = DialogWindowState {
+            size: kind.size_from_points([300, 165]).unwrap(),
+            position: DialogWindowPosition::from_basis_points([Some(8300), Some(7350)]).unwrap(),
+        };
+        assert_eq!(
+            state.set_dialog_window_geometry(kind, geometry),
+            Effect::Changed
+        );
+        let revision = state.session_revision();
+        assert_eq!(
+            state.set_dialog_window_geometry(kind, geometry),
+            Effect::None
+        );
+        assert_eq!(state.session_revision(), revision);
+        let mut restored = Presentation::default();
+        restored.load_session(state.session_snapshot(Default::default()));
+        assert_eq!(restored.saved_process_window_geometry(), Some(geometry));
+        assert_eq!(restored.visible_dialog_window_kind(), None);
+    }
 
     #[test]
     fn dialog_windows_revise_global_session_only_on_committed_change() {
