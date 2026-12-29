@@ -27,6 +27,7 @@ pub struct HoconAnalysis {
     references: Vec<ReferenceTarget>,
     dependencies: Vec<PathBuf>,
     needs_graph: bool,
+    has_declarations: bool,
 }
 
 impl std::ops::Deref for HoconAnalysis {
@@ -62,6 +63,11 @@ impl HoconAnalysis {
     /// Синтаксически подтверждены и импорты, и подстановки.
     pub fn needs_graph(&self) -> bool {
         self.needs_graph
+    }
+
+    /// Есть доступное по пути объявление в грамматически корректном документе.
+    pub fn has_declarations(&self) -> bool {
+        self.has_declarations
     }
 
     /// Проверенные и запрошенные локальные зависимости в рамках корня сборки.
@@ -107,6 +113,7 @@ impl HoconAnalysis {
                 references: Vec::new(),
                 dependencies: Vec::new(),
                 needs_graph: false,
+                has_declarations: false,
             })
     }
 }
@@ -230,6 +237,7 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
         .chain(parsed.recovered)
         .collect();
     let graph_start = Instant::now();
+    result.has_declarations = complete && parsed.has_declarations;
     let references = complete
         .then(|| {
             let local = parsed.references?;

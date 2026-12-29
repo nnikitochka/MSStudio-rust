@@ -1,6 +1,6 @@
 //! Переход к объявлению HOCON: координаты относятся к двум конкретным
 //! снимкам текста. Несохранённая вкладка не перечитывается с диска.
-use std::{ops::Range, path::PathBuf, time::Instant};
+use std::{ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -10,8 +10,18 @@ use crate::{
         editor_engine::Revision,
         projects::{ProjectFileId, RootBinding},
     },
-    workspace::{FileId, HoconDependencyVersion, Workspace},
+    workspace::{FileId, HoconDependencyVersion, HoconUsageLenses, Workspace},
 };
+
+#[derive(Debug, PartialEq)]
+enum OriginReference {
+    Declaration(Range<usize>),
+    Usage {
+        stamp: u64,
+        declaration: usize,
+        usage: usize,
+    },
+}
 
 #[derive(Debug, PartialEq)]
 pub struct ReferenceRead {
@@ -20,11 +30,12 @@ pub struct ReferenceRead {
     generation: u64,
     revision: Revision,
     binding: RootBinding,
-    source: Range<usize>,
+    source: OriginReference,
     path: PathBuf,
     target: Range<usize>,
     version: HoconDependencyVersion,
     verified: bool,
+    hint_count: Option<usize>,
 }
 
 impl ReferenceRead {
@@ -32,12 +43,71 @@ impl ReferenceRead {
         if workspace.active_file() != Some(origin) {
             return None;
         }
-        let root = workspace.file(origin)?.source.as_ref()?.root_id();
         let document = workspace.document(origin)?;
         let (Some(path), target) = document.analysis()?.reference_declaration(&source)? else {
             return None;
         };
         let version = document.hocon_dependency_version(path)?;
+        Self::target(
+            workspace,
+            origin,
+            OriginReference::Declaration(source),
+            path.to_owned(),
+            target,
+            version,
+            None,
+        )
+    }
+
+    fn usage(
+        workspace: &Workspace,
+        origin: FileId,
+        snapshot: &Arc<HoconUsageLenses>,
+        declaration: usize,
+        usage: usize,
+    ) -> Option<Self> {
+        if workspace.active_file() != Some(origin) {
+            return None;
+        }
+        let doc = workspace.document(origin)?;
+        let current = doc.hocon_usage_lenses()?;
+        if !Arc::ptr_eq(current, snapshot) {
+            return None;
+        }
+        let site = current.site(declaration, usage)?;
+        let entry = current.declarations.get(declaration)?;
+        let sites = &entry.usages;
+        let hint_count = (current.complete
+            && entry.complete
+            && sites
+                .iter()
+                .all(|other| other.path == site.path && other.line == site.line))
+        .then_some(sites.len());
+        Self::target(
+            workspace,
+            origin,
+            OriginReference::Usage {
+                stamp: current.stamp,
+                declaration,
+                usage,
+            },
+            site.path.to_path_buf(),
+            site.range.clone(),
+            site.version,
+            hint_count,
+        )
+    }
+
+    fn target(
+        workspace: &Workspace,
+        origin: FileId,
+        source: OriginReference,
+        path: PathBuf,
+        target: Range<usize>,
+        version: HoconDependencyVersion,
+        hint_count: Option<usize>,
+    ) -> Option<Self> {
+        let root = workspace.file(origin)?.source.as_ref()?.root_id();
         Some(Self {
             origin,
             epoch: workspace.epoch(),
@@ -45,10 +115,11 @@ impl ReferenceRead {
             revision: workspace.editor_buffer_view(origin)?.revision,
             binding: workspace.root_binding(root)?.clone(),
             source,
-            path: path.to_owned(),
+            path,
             target,
             version,
             verified: false,
+            hint_count,
         })
     }
 
@@ -99,6 +170,58 @@ impl Presentation {
         let Some(pin) = ReferenceRead::capture(&self.workspace, origin, source) else {
             return Effect::None;
         };
+        self.open_reference_target(pin)
+    }
+
+    pub fn open_hocon_usage(
+        &mut self,
+        origin: FileId,
+        snapshot: &Arc<HoconUsageLenses>,
+        declaration: usize,
+        usage: usize,
+    ) -> Effect {
+        self.hocon_usage_hint = None;
+        if self.project_busy()
+            || self.project_is_modal()
+            || self.show_menu
+            || self.search.is_some()
+            || self.switcher.is_some()
+            || self.virtual_editor_active()
+        {
+            return Effect::None;
+        }
+        self.sync_hocon_graph();
+        let Some(pin) = ReferenceRead::usage(&self.workspace, origin, snapshot, declaration, usage)
+        else {
+            return Effect::None;
+        };
+        self.open_reference_target(pin)
+    }
+
+    pub(super) fn open_hocon_usage_by_stamp(
+        &mut self,
+        origin: FileId,
+        stamp: u64,
+        declaration: usize,
+        usage: usize,
+    ) -> Effect {
+        let Some(snapshot) = self
+            .workspace
+            .document(origin)
+            .and_then(|doc| doc.hocon_usage_lenses().cloned())
+            .filter(|snapshot| snapshot.stamp == stamp)
+        else {
+            return Effect::None;
+        };
+        self.open_hocon_usage(origin, &snapshot, declaration, usage)
+    }
+
+    pub fn take_successful_hocon_usage_hint(&mut self) -> Option<(FileId, usize, usize)> {
+        self.hocon_usage_hint.take()
+    }
+
+    fn open_reference_target(&mut self, pin: ReferenceRead) -> Effect {
+        let origin = pin.origin;
         let destination = pin.destination();
         match pin.version {
             HoconDependencyVersion::Open {
@@ -126,7 +249,7 @@ impl Presentation {
                     return Effect::None;
                 }
                 self.open_file(id);
-                self.jump_to_reference(id, pin.target);
+                self.jump_to_verified_reference(id, &pin);
                 self.session_changed();
                 Effect::Changed
             }
@@ -169,22 +292,53 @@ impl Presentation {
         let Some(document) = workspace.document(pin.origin) else {
             return false;
         };
-        document
-            .analysis()
-            .and_then(|a| a.reference_declaration(&pin.source))
-            .is_some_and(|(path, target)| path == Some(pin.path.as_path()) && target == pin.target)
-            && document.hocon_dependency_version(&pin.path) == Some(pin.version)
+        match &pin.source {
+            OriginReference::Declaration(source) => {
+                document
+                    .analysis()
+                    .and_then(|a| a.reference_declaration(source))
+                    .is_some_and(|(path, target)| {
+                        path == Some(pin.path.as_path()) && target == pin.target
+                    })
+                    && document.hocon_dependency_version(&pin.path) == Some(pin.version)
+            }
+            OriginReference::Usage {
+                stamp,
+                declaration,
+                usage,
+            } => document
+                .hocon_usage_lenses()
+                .filter(|snapshot| snapshot.stamp == *stamp)
+                .and_then(|snapshot| snapshot.site(*declaration, *usage))
+                .is_some_and(|site| {
+                    site.path.as_ref() == pin.path
+                        && site.range == pin.target
+                        && site.version == pin.version
+                }),
+        }
     }
 
-    pub(super) fn jump_to_reference(&mut self, id: FileId, target: Range<usize>) {
-        if let Some(document) = self.workspace.document(id)
+    pub(super) fn jump_to_verified_reference(&mut self, id: FileId, pin: &ReferenceRead) {
+        let target = pin.declaration();
+        if self.jump_to_reference(id, target.clone())
+            && let Some(count) = pin.hint_count
+        {
+            self.hocon_usage_hint = Some((id, target.start, count));
+        }
+    }
+
+    fn jump_to_reference(&mut self, id: FileId, target: Range<usize>) -> bool {
+        if self.workspace.active_file() == Some(id)
+            && let Some(document) = self.workspace.document(id)
             && document.text.get(target.clone()).is_some()
         {
             let (line, column) = document.line_column(target.start);
             self.set_focus(FocusTarget::Editor);
             // Штатный переход снимает выделение, раскрывает fold и показывает каретку.
             self.jump_to_caret(id, line, column);
+            return true;
         }
+        false
     }
 }
 
@@ -206,11 +360,12 @@ mod tests {
             generation: workspace.edit_generation(f.file),
             revision: workspace.editor_buffer_view(f.file).unwrap().revision,
             binding: workspace.root_binding(root).unwrap().clone(),
-            source: 0..5,
+            source: OriginReference::Declaration(0..5),
             path: "other.conf".into(),
             target: target..target + 6,
             version: HoconDependencyVersion::Disk(Sha256::digest(displayed).into()),
             verified: false,
+            hint_count: None,
         };
         let raw = "\u{feff}# π\r\nanswer = 42\r\n";
         let loaded = LoadedDocument::new(raw.into(), Ok(None), &read.path);

@@ -184,3 +184,32 @@ fn links_never_escape_root_and_cancellation_does_not_replace_record() {
         Some("x")
     );
 }
+
+#[test]
+fn batch_keeps_document_versions_and_can_stop_before_more_shards() {
+    let area = TestArea::new();
+    let root = area.dir("batch");
+    let paths = ["first.conf", "second.conf", "third.conf"].map(row);
+    for path in &paths {
+        fs::write(root.join(path), "field=value").unwrap();
+    }
+    refresh_paths(&root, &paths, true, 1, facts, || false).unwrap();
+    fs::write(root.join(&paths[1]), "changed_field=value").unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    visit_loaded(&root, &paths, 1, |path, value: Option<String>| {
+        seen.insert(path.to_owned(), value);
+        true
+    })
+    .unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[&paths[0]].as_deref(), Some("field"));
+    assert_eq!(seen[&paths[1]], None);
+    assert_eq!(seen[&paths[2]].as_deref(), Some("field"));
+    let mut n = 0;
+    visit_loaded::<String>(&root, &paths, 1, |_, _| {
+        n += 1;
+        false
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+}

@@ -1588,6 +1588,7 @@ impl Workspace {
                             editor.metadata.max_line_columns.max(max_columns);
                         editor.metadata.first_error = None;
                         editor.metadata.analysis = None;
+                        editor.metadata.hocon_usage_lenses = None;
                         editor.metadata.indent_guides = None;
                         editor.metadata.markdown = None;
                         if let Some(configuration) = &mut editor.metadata.configuration {
@@ -1609,6 +1610,7 @@ impl Workspace {
                 let current = editor.preview();
                 let mut metadata = editor.metadata.clone();
                 metadata.analysis = before.projected_analysis(&current.text);
+                metadata.hocon_usage_lenses = None;
                 metadata.indent_guides = before.projected_guides(&current);
                 metadata.configuration = before.projected_configuration(&current.text);
                 if self.reserve_preview(

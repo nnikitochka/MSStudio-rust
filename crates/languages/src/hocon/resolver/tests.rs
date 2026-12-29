@@ -301,3 +301,68 @@ fn later_opaque_include_cannot_hide_a_previous_nested_self_definition() {
     let (_, range) = target(&resolved, source, "value}").unwrap();
     assert_eq!(range, 6..11);
 }
+
+#[test]
+fn reverse_edges_are_the_inverse_of_click_with_overrides_and_repeated_includes() {
+    let source = "include \"common.conf\"\ninclude \"common.conf\"\nold=${score}\nscore=${score}\ncurrent=${score}\nlabel=\"score\"\n# ${score}\n";
+    let common = "# α\nscore=7\n";
+    let root = Path::new("types/main.conf");
+    let file = Path::new("types/common.conf");
+    let parsed = parse_facts(source).unwrap();
+    let facts = Arc::new(parse_facts(common).unwrap());
+    let reverse = indexed_references(root, &parsed, |p, _| {
+        if p == file {
+            Load::Facts(facts.clone())
+        } else {
+            Load::Missing
+        }
+    })
+    .unwrap();
+    let forward = check(
+        root.to_str().unwrap(),
+        source,
+        &[(file.to_str().unwrap(), common)],
+    );
+    let destinations: Vec<_> = reverse
+        .targets(root)
+        .map(|(p, r)| (p, r.source(), r.declaration()))
+        .collect();
+    let expected: Vec<_> = forward
+        .reference_targets()
+        .iter()
+        .map(|r| {
+            (
+                forward.reference_document(r).unwrap_or(root),
+                r.source(),
+                r.declaration(),
+            )
+        })
+        .collect();
+    assert_eq!(destinations, expected);
+    assert_eq!(destinations.len(), 3);
+    assert_eq!(
+        destinations.iter().filter(|(p, _, _)| *p == file).count(),
+        1
+    );
+    assert_eq!(
+        destinations.iter().filter(|(p, _, _)| *p == root).count(),
+        2
+    );
+}
+
+#[test]
+fn contextual_child_without_a_standalone_target_is_not_a_proven_usage() {
+    let source = "copy=${someValue}";
+    let query = parse_facts(source).unwrap();
+    let result = indexed_references(Path::new("child.conf"), &query, |_, _| Load::Missing).unwrap();
+    assert_eq!(result.targets(Path::new("child.conf")).count(), 0);
+    assert_eq!(result.uncertain, ["someValue"]);
+}
+
+#[test]
+fn declaration_only_documents_request_lenses_but_array_entries_and_invalid_documents_do_not() {
+    assert!(crate::hocon::analyze("section.value=2").has_declarations());
+    assert!(!crate::hocon::analyze("[{x=2}]").has_declarations());
+    assert!(!crate::hocon::analyze("broken = }").has_declarations());
+    assert!(!crate::hocon::analyze("# nothing").has_declarations());
+}

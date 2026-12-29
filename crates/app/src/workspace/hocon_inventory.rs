@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 #[derive(Default)]
 pub(super) struct Inventory {
     files: Vec<FileId>,
+    generation: u64,
     dirty: Option<Changes>,
 }
 
@@ -20,6 +21,7 @@ impl Inventory {
         if files == self.files {
             return false;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.files = files;
         self.dirty = Some(Changes::Inventory);
         true
@@ -44,6 +46,7 @@ impl Inventory {
             }
             HoconChanges::Paths(_) => return false,
         }
+        self.generation = self.generation.wrapping_add(1);
         true
     }
 }
@@ -57,6 +60,33 @@ pub(crate) struct IndexRequest {
 }
 
 impl Workspace {
+    pub(crate) fn hocon_inventory_revision(&self, root: ServerRootId) -> Option<(u64, RootHealth)> {
+        let tree = self.server_trees.iter().find(|tree| tree.id == root)?;
+        Some((tree.hocon.generation, tree.health))
+    }
+
+    pub(crate) fn hocon_usage_inventory(&self, root: ServerRootId) -> (Vec<PathBuf>, bool) {
+        const MAX_CANDIDATES: usize = 512;
+        let Some(tree) = self.server_trees.iter().find(|tree| tree.id == root) else {
+            return (Vec::new(), false);
+        };
+        let paths: Vec<_> = tree
+            .hocon
+            .files
+            .iter()
+            .take(MAX_CANDIDATES)
+            .filter_map(|id| {
+                self.files
+                    .get(id)?
+                    .source
+                    .as_ref()
+                    .map(|source| source.relative_path().to_owned())
+            })
+            .collect();
+        let complete = tree.health == RootHealth::Ready && paths.len() == tree.hocon.files.len();
+        (paths, complete)
+    }
+
     pub(crate) fn hocon_cache_watch(&mut self, scope: &WatchScope, changes: &HoconChanges) {
         if self.project_id() == Some(scope.project)
             && let Some(root) = self
