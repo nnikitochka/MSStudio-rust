@@ -835,6 +835,10 @@ impl Workspace {
             if let Some(editor) = state.editor_buffer.as_ref()
                 && matches!(&preview.text, super::TextSource::Buffer(snapshot) if snapshot.revision() == editor.buffer.revision())
             {
+                if preview.may_preserve_hocon_usage_labels() {
+                    preview.metadata.pending_hocon_usage_labels =
+                        editor.metadata.pending_hocon_usage_labels.clone();
+                }
                 if preview.metadata.indent_guides.is_none() {
                     preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
                 }

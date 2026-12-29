@@ -650,6 +650,56 @@ fn raw_read_only_preserves_mixed_bytes_and_never_accepts_mutating_dispatch() {
 }
 
 #[test]
+fn precise_rebase_preserves_unedited_bytes_between_deltas_of_undo_and_redo() {
+    let mut buffer = buffer("abc\n123\nxyz");
+    let old = buffer.revision();
+    buffer
+        .apply(
+            old,
+            &[edit(0..1, "A!"), edit(8..9, "Y")],
+            &[Selection::caret(10)],
+            0,
+        )
+        .unwrap();
+    let edited = buffer.revision();
+    assert_eq!(
+        buffer.rebase_unchanged_range(old, 4..7),
+        Some(SourceRangeRebase {
+            range: 5..8,
+            touches_left: false,
+            touches_right: false,
+        })
+    );
+    assert_eq!(
+        buffer.rebase_unchanged_range(old, 1..8),
+        Some(SourceRangeRebase {
+            range: 2..9,
+            touches_left: true,
+            touches_right: true,
+        })
+    );
+    assert!(buffer.rebase_unchanged_range(old, 0..2).is_none());
+    assert!(buffer.rebase_unchanged_range(edited, 5..8).is_none());
+    run(&mut buffer, Command::Undo);
+    let undone = buffer.revision();
+    assert_eq!(
+        buffer.rebase_unchanged_range(edited, 5..8).unwrap().range,
+        4..7
+    );
+    assert!(buffer.rebase_unchanged_range(old, 4..7).is_none());
+    run(&mut buffer, Command::Redo);
+    let restored = buffer.revision();
+    assert_eq!(
+        buffer.rebase_unchanged_range(undone, 4..7).unwrap().range,
+        5..8
+    );
+    buffer
+        .apply(restored, &[edit(6..6, "X")], &[Selection::caret(7)], 0)
+        .unwrap();
+    assert!(buffer.rebase_unchanged_range(restored, 5..8).is_none());
+}
+
+#[test]
 fn accepted_change_envelope_is_exact_for_batch_undo_redo_and_ignores_selection_only() {
     let mut buffer = buffer("abc\n123\nxyz");
     let old = buffer.revision();

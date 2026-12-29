@@ -22,7 +22,7 @@ pub mod guides;
 mod hocon_graph;
 mod hocon_inventory;
 pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
-pub use hocon_graph::{HoconUsageDeclaration, HoconUsageLenses, HoconUsageSite};
+pub use hocon_graph::{HoconUsageDeclaration, HoconUsageLabel, HoconUsageLenses, HoconUsageSite};
 pub(crate) use hocon_inventory::IndexRequest;
 mod image;
 mod large_text;
@@ -270,6 +270,7 @@ struct PreviewMetadata {
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
     hocon_usage_lenses: Option<Arc<HoconUsageLenses>>,
+    pending_hocon_usage_labels: Option<Arc<Vec<HoconUsageLabel>>>,
     // Геометрия проецируется на текущую ревизию отдельно от семантики.
     indent_guides: Option<Arc<guides::IndentGuides>>,
     first_error: Option<SyntaxErrorPosition>,
@@ -313,6 +314,13 @@ impl PreviewMetadata {
                 .hocon_usage_lenses
                 .as_deref()
                 .map_or(0, HoconUsageLenses::bytes)
+            + self
+                .pending_hocon_usage_labels
+                .as_ref()
+                .map_or(0, |labels| {
+                    size_of::<Vec<HoconUsageLabel>>()
+                        + labels.capacity() * size_of::<HoconUsageLabel>()
+                })
             + self
                 .indent_guides
                 .as_ref()
@@ -1003,6 +1011,9 @@ impl Workspace {
     fn set_active(&mut self, file: Option<FileId>) {
         let file = file.filter(|id| !self.background_files.contains(id));
         if self.active_file != file {
+            if let Some(previous) = self.active_file {
+                self.release_pending_hocon_usage_labels(previous);
+            }
             self.end_editor_typing();
             self.release_active_image();
             self.release_active_nbt();

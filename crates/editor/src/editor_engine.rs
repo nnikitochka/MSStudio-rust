@@ -107,15 +107,25 @@ pub struct EditImpact {
     pub after_retained_bytes: usize,
 }
 
-/// Conservative contiguous envelope of an accepted text transaction. Multi-
-/// range edits include intervening bytes, so consumers may drop choices inside
-/// the envelope without retaining a full old snapshot or guessing a diff.
+/// Консервативная общая оболочка принятой текстовой транзакции. Для
+/// правок нескольких диапазонов включает и промежуточный текст; точный
+/// перенос неизменённого диапазона доступен через rebase_unchanged_range.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceChange {
     pub from: Revision,
     pub to: Revision,
     pub old: Range<usize>,
     pub inserted_len: usize,
+    forward: bool,
+}
+
+/// Диапазон неповреждённых байтов после принятой транзакции.
+/// Граница могла прилегать к вставке или замене; её смысл проверяет потребитель.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRangeRebase {
+    pub range: Range<usize>,
+    pub touches_left: bool,
+    pub touches_right: bool,
 }
 
 /// Диапазон в исходном снимке, а не после применения предыдущих правок.
@@ -236,6 +246,66 @@ impl EditorBuffer {
             .filter(|change| change.from == revision && change.to == self.revision())
     }
 
+    /// Используем уже сохранённые дельты последней транзакции (в том числе
+    /// Undo/Redo). Не клонируем историю и не сравниваем снимки. Пересечение
+    /// с реально заменёнными байтами или вставка внутрь диапазона запрещены.
+    pub fn rebase_unchanged_range(
+        &self,
+        from: Revision,
+        range: Range<usize>,
+    ) -> Option<SourceRangeRebase> {
+        let change = self.change_from(from)?;
+        let forward = change.forward;
+        let entry = if forward {
+            self.history.undo.back()?
+        } else {
+            self.history.redo.last()?
+        };
+        let old_len = if forward {
+            entry.before_len
+        } else {
+            entry.after_len
+        };
+        if range.is_empty() || range.end > old_len {
+            return None;
+        }
+        let old_range = |delta: &Delta| {
+            if forward {
+                delta.before..delta.before + delta.deleted.len()
+            } else {
+                delta.after..delta.after + delta.inserted.len()
+            }
+        };
+        let after = entry
+            .changes
+            .partition_point(|delta| old_range(delta).end <= range.start);
+        let mut start = range.start;
+        let mut touches_left = false;
+        if let Some(delta) = after.checked_sub(1).map(|i| &entry.changes[i]) {
+            let replaced = old_range(delta);
+            let inserted_end = if forward {
+                delta.after + delta.inserted.len()
+            } else {
+                delta.before + delta.deleted.len()
+            };
+            start = inserted_end + (range.start - replaced.end);
+            touches_left = replaced.end == range.start;
+        }
+        let mut touches_right = false;
+        if let Some(delta) = entry.changes.get(after) {
+            let replaced = old_range(delta);
+            if replaced.start < range.end {
+                return None;
+            }
+            touches_right = replaced.start == range.end;
+        }
+        Some(SourceRangeRebase {
+            range: start..start + range.len(),
+            touches_left,
+            touches_right,
+        })
+    }
+
     fn record_change(&mut self, from: Revision, entry: &Entry, forward: bool) {
         let first = entry.changes.first().expect("accepted transaction");
         let last = entry.changes.last().expect("accepted transaction");
@@ -254,6 +324,7 @@ impl EditorBuffer {
             to: self.revision(),
             old,
             inserted_len: new.len(),
+            forward,
         });
     }
 
