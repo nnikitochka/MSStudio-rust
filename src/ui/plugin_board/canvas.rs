@@ -1353,6 +1353,149 @@ mod tests {
     }
 
     #[test]
+    fn canvas_paints_heads_after_card_outlines_and_picks_the_canonical_relation() {
+        use crate::theme::ISLAND_DARK;
+        use crate::ui::test_support::HeadlessContextExt;
+        use eframe::egui::{Context, RawInput};
+        use msstudio_projects::plugin_graph::{GraphNode, RelationKind};
+        let node = |name: &str| GraphNode {
+            name: name.into(),
+            version: None,
+            status: NodeStatus::Present,
+            aliases: vec![],
+            jar: None,
+            platforms: vec![],
+            candidates: vec![],
+            bootstrapper: false,
+        };
+        let relation = |source, target, reciprocal| GraphRelation {
+            source,
+            target,
+            strength: Strength::Soft,
+            kind: RelationKind::Dependency,
+            declarations: vec![],
+            cyclic: true,
+            cycle_phases: vec![],
+            optional_order_cycle_phases: vec![],
+            hard_presence_cycle: true,
+            reciprocal: Some(reciprocal),
+        };
+        let graph = DependencyGraph {
+            nodes: vec![node("A"), node("B")],
+            relations: vec![relation(1, 0, 1), relation(0, 1, 0)],
+            displayed: vec![1],
+            self_provided: Default::default(),
+            complete: true,
+            runtime_known: true,
+            paper_loader: false,
+            legacy_paper: false,
+        };
+        let layout = BoardLayout {
+            cards: vec![
+                WorldRect {
+                    x: 16,
+                    y: 16,
+                    width: 208,
+                    height: 60,
+                },
+                WorldRect {
+                    x: 272,
+                    y: 16,
+                    width: 208,
+                    height: 60,
+                },
+            ],
+            routes: vec![Route {
+                edge: 0,
+                points: vec![WorldPoint { x: 224, y: 46 }, WorldPoint { x: 272, y: 46 }],
+            }],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 496,
+                height: 92,
+            },
+        };
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+        let scene = Scene {
+            graph: &graph,
+            layout: &layout,
+            nodes: None,
+            relations: &[1],
+        };
+        // Не задействуем шрифты: данный тест проверяет команды отрисовки и геометрию.
+        let mut camera = Camera {
+            center: pos2(248., 46.),
+            zoom: 0.38,
+            fit: false,
+            initial: false,
+        };
+        let marks = details::Marks::default();
+        let ctx = Context::default();
+        let frame = ctx.run_headless_ui(
+            RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| {
+                show(
+                    ui,
+                    view,
+                    scene,
+                    &mut camera,
+                    &ISLAND_DARK,
+                    Localization::russian(),
+                    None,
+                    Some(1),
+                    None,
+                    &marks,
+                    true,
+                );
+            },
+        );
+        let ink = color(ISLAND_DARK.success);
+        let source = camera.rect(view, layout.cards[0]);
+        let target = camera.rect(view, layout.cards[1]);
+        let source_tip = camera.screen(view, 224., 46.);
+        let target_tip = camera.screen(view, 272., 46.);
+        for (rect, tip) in [(source, source_tip), (target, target_tip)] {
+            let outline = frame
+                .shapes
+                .iter()
+                .rposition(|s| match &s.shape {
+                    Shape::Rect(shape) => shape.rect == rect && shape.stroke.color == ink,
+                    _ => false,
+                })
+                .expect("видимая обводка выбранного конца");
+            let triangle = frame
+                .shapes
+                .iter()
+                .position(|s| match &s.shape {
+                    Shape::Path(shape) => {
+                        shape.fill == ink && shape.points.len() == 3 && shape.points[0] == tip
+                    }
+                    _ => false,
+                })
+                .expect("видимый наконечник выбранной связи");
+            assert!(triangle > outline, "обводка не перекрывает наконечник");
+            assert!(tip.x == rect.left() || tip.x == rect.right());
+        }
+        let shaft_middle = source_tip.lerp(target_tip, 0.5);
+        assert!(matches!(
+            hit(&camera, view, scene, shaft_middle),
+            Some(Hover::Edge(1))
+        ));
+        assert!(matches!(
+            hit(&camera, view, scene, source.center()),
+            Some(Hover::Node(0))
+        ));
+        assert!(matches!(
+            hit(&camera, view, scene, target.center()),
+            Some(Hover::Node(1))
+        ));
+    }
+
+    #[test]
     fn bridge_hover_uses_visible_route_at_and_near_crossing() {
         use msstudio_projects::plugin_graph::layout::Route;
 
