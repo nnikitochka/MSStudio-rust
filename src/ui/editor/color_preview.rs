@@ -53,8 +53,10 @@ struct Batch {
     document: PreviewText,
     rows: BTreeSet<usize>,
     visible: BTreeSet<usize>,
+    onscreen: BTreeSet<usize>,
     bitmap_budget: usize,
-    long_lists: Vec<LongList>,
+    summarize: Vec<LongList>,
+    active_lists: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,6 +104,7 @@ pub(super) struct ListKey {
     revision: msstudio::editor_engine::Revision,
     pub(super) member: ListMember,
     literal: [u16; 2],
+    interior: [u16; 2],
 }
 
 impl ListKey {
@@ -111,8 +114,16 @@ impl ListKey {
     }
 
     pub(super) fn range(self, doc: &PreviewText, line: usize) -> Range<usize> {
+        self.absolute(doc, line, self.literal)
+    }
+
+    pub(super) fn interior(self, doc: &PreviewText, line: usize) -> Range<usize> {
+        self.absolute(doc, line, self.interior)
+    }
+
+    fn absolute(self, doc: &PreviewText, line: usize, range: [u16; 2]) -> Range<usize> {
         let start = doc.line_range(line).start;
-        start + self.literal[0] as usize..start + self.literal[1] as usize
+        start + usize::from(range[0])..start + usize::from(range[1])
     }
 }
 
@@ -135,7 +146,7 @@ fn advance_generation(ctx: &Context, generation: u64, enabled: bool) {
         }
     });
 }
-fn owner(doc: &EditorDocument) -> Id {
+pub(super) fn owner(doc: &EditorDocument) -> Id {
     super::surface::widget_id(doc.epoch, doc.id, doc.generation)
 }
 fn config(ctx: &Context) -> FrameConfig {
@@ -243,7 +254,12 @@ fn preview_rows(
     active: &EditorDocument,
     physical: impl Iterator<Item = usize>,
     cache: &Cache,
-) -> (BTreeSet<usize>, Vec<LongList>) {
+) -> (
+    BTreeSet<usize>,
+    BTreeSet<usize>,
+    Vec<LongList>,
+    BTreeSet<u32>,
+) {
     let mut visible = BTreeSet::new();
     let mut lists = BTreeSet::new();
     for row in physical {
@@ -256,7 +272,9 @@ fn preview_rows(
             }
         }
     }
-    let mut long_lists = Vec::new();
+    let onscreen = visible.clone();
+    let mut summarize = Vec::new();
+    let mut active_lists = BTreeSet::new();
     for list in lists {
         let lines = list.lines(&active.document);
         if lines.len() <= MAX_ROWS
@@ -264,11 +282,14 @@ fn preview_rows(
                 <= MAX_ROWS
         {
             visible.extend(lines);
-        } else if !cache.summarized(list) {
-            long_lists.push(list);
+        }
+        if !cache.summarized(list) {
+            summarize.push(list);
+        } else if cache.summary_for(list).is_some() {
+            active_lists.insert(list.start as u32);
         }
     }
-    (visible, long_lists)
+    (visible, onscreen, summarize, active_lists)
 }
 
 // Один набор кандидатов на viewport: с включённым предпросмотром
@@ -293,14 +314,15 @@ pub(super) fn prepare_visible(
             return true;
         }
         let opening = cache.opening(frame);
-        let (visible, long_lists) = preview_rows(c, active, physical_rows, &cache);
+        let (visible, onscreen, summarize, active_lists) =
+            preview_rows(c, active, physical_rows, &cache);
         if !visible.is_empty() {
             let analyzed = active.document.analysis().is_some();
             if c.resources_pending || (!analyzed && c.analysis_pending == Some(owner)) {
                 return !opening;
             }
             if analyzed
-                && (!long_lists.is_empty() || visible.iter().any(|&row| !cache.confirmed(row)))
+                && (!summarize.is_empty() || visible.iter().any(|&row| !cache.confirmed(row)))
             {
                 // Первый пакет атомарно заменяет частично готовый экран,
                 // следующие сохраняют готовый растр той же видимой области.
@@ -326,8 +348,10 @@ pub(super) fn prepare_visible(
                         document: active.document.clone(),
                         rows,
                         visible,
+                        onscreen,
                         bitmap_budget,
-                        long_lists,
+                        summarize,
+                        active_lists,
                     },
                 );
                 return !opening;
@@ -405,6 +429,30 @@ pub(super) fn row(
     })
 }
 
+pub(super) fn list_lines(ctx: &Context, active: &EditorDocument) -> Vec<usize> {
+    let c = config(ctx);
+    if !c.enabled || !supported(active) {
+        return Vec::new();
+    }
+    ctx.data(|d| {
+        let Some(cache) = d.get_temp::<SharedCache>(Id::unique(CACHE)) else {
+            return Vec::new();
+        };
+        let cache = cache.lock().unwrap();
+        if !cache.accepts(c.generation, owner(active), &active.document) {
+            return Vec::new();
+        }
+        cache.list_lines().collect()
+    })
+}
+
+pub(super) fn list_focused(ctx: &Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<SharedCache>(Id::unique(CACHE))
+            .is_some_and(|cache| cache.lock().unwrap().focused())
+    })
+}
+
 pub(super) fn list_epoch(ctx: &Context) -> (u64, u64) {
     ctx.data(|d| {
         let c = d
@@ -468,6 +516,10 @@ impl Row {
         &self.values
     }
 }
+pub(super) fn preview_padding(typography: Typography) -> f32 {
+    4. * typography.factor()
+}
+
 impl Value {
     pub(super) fn append(
         &self,
@@ -476,7 +528,7 @@ impl Value {
         typography: Typography,
     ) -> Option<BitmapLayout> {
         let font = FontId::monospace(typography.font_size());
-        let padding = 4. * typography.factor();
+        let padding = preview_padding(typography);
         let cell = painter
             .ctx()
             .fonts_mut(|f| f.glyph_width(&font, ' '))

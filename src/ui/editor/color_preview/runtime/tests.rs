@@ -28,12 +28,12 @@ fn list_backdrop_membership_is_independent_of_plain_font_policy() {
         "mixed.conf",
         true,
     );
-    let a = prepare_row(&mixed.document, 1, false).list.unwrap();
-    let b = prepare_row(&mixed.document, 2, false).list.unwrap();
-    assert_eq!(a.member.next_item_start, Some(b.member.item_start));
+    assert!(prepare_row(&mixed.document, 1, false).list.is_none());
+    let list = super::super::list_at_line(&mixed.document, 1).unwrap();
+    assert!(prepare_list_summary(&mixed.document, list, false).is_none());
     let mixed = prepare_row(&mixed.document, 1, true);
     assert_eq!(mixed.values.len(), 2);
-    assert!(mixed.list == Some(a));
+    assert!(mixed.list.is_none());
 }
 
 #[test]
@@ -799,4 +799,171 @@ fn long_list_keeps_offscreen_colour_without_retaining_its_rows() {
             .list
             .is_some()
     );
+}
+
+#[test]
+fn active_list_projects_all_plain_empty_and_style_only_members_but_not_other_lists() {
+    let source = "lore: \n  - '&f'\n  - 'Игровой текст без кодов'\n  - ''\nplain: \n  - 'обычный'\n  - 'ещё'\noutside: 'IDE'\n";
+    let (_, active) = crate::ui::editor::test_fixture::editor(source, "list.yml", true);
+    let ctx = Context::default();
+    set_config(
+        &ctx,
+        FrameConfig {
+            generation: 1,
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    super::super::begin(&ctx, &active, false);
+    assert!(!super::super::prepare_visible(&ctx, &active, 0..8));
+    let batch = take_request(&ctx).unwrap();
+    let result = prepare_batch_rows(&batch, false);
+    assert_eq!(
+        result.summaries.iter().filter(|(_, s)| s.is_some()).count(),
+        1
+    );
+    let row = |index| {
+        &result
+            .rows
+            .iter()
+            .find(|(line, _)| *line == index)
+            .unwrap()
+            .1
+    };
+    for (index, expected) in [(1, ""), (2, "Игровой текст без кодов"), (3, "")]
+    {
+        let row = row(index);
+        assert!(row.list.is_some());
+        let value = &row.values[0];
+        assert_eq!(value.styled.text, expected);
+        assert_eq!(
+            value.boundaries.last().unwrap().byte as usize,
+            value.interior.len()
+        );
+    }
+    for line in [5, 6] {
+        let row = row(line);
+        assert!(row.values.is_empty() && row.list.is_none());
+    }
+    assert!(prepare_row(&active.document, 7, false).values.is_empty());
+}
+
+#[test]
+fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned() {
+    use crate::ui::{
+        Studio,
+        editor::{folding, test_fixture},
+        test_support::HeadlessContextExt,
+    };
+    use eframe::egui::{RawInput, Rect, pos2, text::CharIndex, vec2};
+    use msstudio::editor_engine::Selection;
+    let ctx = Context::default();
+    let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+    let source =
+        "lore = [\n  \"&aLong message\",\n    \"short\", # comment\n  \"&f\",\n  \"\"\n]\n";
+    let (mut workspace, mut active) = test_fixture::editor(source, "list.conf", true);
+    set_config(
+        &ctx,
+        FrameConfig {
+            generation: 1,
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    ctx.run_headless_ui(RawInput::default(), |ui| {
+        super::super::begin(&ctx, &active, false);
+        assert!(!super::super::prepare_visible(&ctx, &active, 0..7));
+        let batch = take_request(&ctx).unwrap();
+        let PreparedBatch { rows, summaries } = prepare_batch_rows(&batch, false);
+        publish(
+            &ctx,
+            &batch,
+            rows.into_iter()
+                .map(|(index, prepared)| {
+                    (
+                        index,
+                        Row {
+                            list: prepared.list,
+                            raw: prepared.raw,
+                            values: prepared
+                                .values
+                                .into_iter()
+                                .map(|p| Value {
+                                    range: p.range,
+                                    interior: p.interior,
+                                    styled: p.styled,
+                                    boundaries: p.boundaries,
+                                    bitmap: None,
+                                })
+                                .collect(),
+                        },
+                    )
+                })
+                .collect(),
+            summaries,
+        );
+        let layout = |doc, line| {
+            folding::layout(
+                ui.painter(),
+                doc,
+                line,
+                None,
+                None,
+                &ISLAND_DARK.editor,
+                Localization::russian(),
+            )
+        };
+        let verify = |doc: &crate::presentation::EditorDocument| {
+            let first = layout(doc, 1);
+            let expected = first.list_edges().unwrap();
+            let tolerance = 1. / ui.pixels_per_point() + 0.1;
+            for line in 1..=4 {
+                let visual = layout(doc, line);
+                let actual = visual.list_edges().unwrap();
+                assert!(
+                    (actual.0 - expected.0).abs() <= tolerance,
+                    "{line}: {actual:?} {expected:?}"
+                );
+                assert!(
+                    (actual.1 - expected.1).abs() <= tolerance,
+                    "{line}: {actual:?} {expected:?}"
+                );
+                let raw = doc.document.line(line);
+                let start = doc.document.line_range(line).start;
+                let open = start + raw.find('"').unwrap();
+                let close = start + raw.rfind('"').unwrap();
+                let map = visual.fold_map().unwrap();
+                let galley = &visual.galley;
+                let row = &galley.rows[0];
+                let x = |byte| {
+                    let glyph = map.source_glyph_index(byte, galley.text()).unwrap();
+                    (
+                        row.x_offset(CharIndex(glyph)),
+                        row.x_offset(CharIndex(glyph + 1)),
+                    )
+                };
+                let (left, right) = map.list_edges(galley).unwrap();
+                assert!(x(open).1 <= left + tolerance && x(close).0 >= right - tolerance);
+                if line == 2 {
+                    let origin = visual.origin(
+                        Rect::from_min_size(pos2(0., 0.), vec2(500., visual.height())),
+                        0.,
+                    );
+                    let gap = origin + vec2(right - 2., row.height() / 2.);
+                    assert_eq!(visual.hit(gap, origin).0, close);
+                }
+                assert!(!galley.text().contains("&a") && !galley.text().contains("&f"));
+            }
+            expected
+        };
+        let before = verify(&active);
+        let empty =
+            active.document.line_range(4).start + active.document.line(4).find('"').unwrap() + 1;
+        test_fixture::select(&mut workspace, &mut active, Selection::caret(empty));
+        super::super::begin(&ctx, &active, true);
+        let after = verify(&active);
+        assert!((before.1 - after.1).abs() <= 1. / ui.pixels_per_point() + 0.1);
+        assert_eq!(&*active.document.text, source);
+    })
+    .drop_without_applying_deltas();
 }

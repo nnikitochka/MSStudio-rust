@@ -185,6 +185,12 @@ impl Studio {
                         displayed_caret,
                     )
                 });
+            let width = width.max(folding::aligned_list_extent(
+                ui.painter(),
+                active,
+                &palette.editor,
+                cell_width,
+            ));
             projection.as_ref().map_or(width, |projection| {
                 width.max(projection.content_width(ui.painter(), &active.document, &palette.editor))
             })
@@ -458,82 +464,11 @@ impl Studio {
             let mut list_backdrops = color_preview::list_backdrop::Backdrops::default();
             let drawn = rows.clone();
             let list_clip = painter.clip_rect();
-            let list_epoch = color_preview::list_epoch(content.ctx());
-            let mut list_extent = |key: color_preview::ListKey| {
-                use color_preview::list_backdrop::{Stamp, measure_all, measured};
-                let bounds = key.bounds(&active.document);
-                // Целиком видимый список уже измерен его обычными строками.
-                if drawn.contains(&folding::visual(active, bounds.start))
-                    && drawn.contains(&folding::visual(active, bounds.end - 1))
-                {
-                    return None;
-                }
-                let caret = active.editor_buffer.as_ref()?.primary;
-                let stamp = Stamp {
-                    owner,
-                    revision: active.editor_buffer.as_ref()?.revision,
-                    preview_epoch: list_epoch,
-                    dpi: painter.ctx().pixels_per_point().to_bits(),
-                    font: typography.factor().to_bits(),
-                    folds: folding::projection(active)
-                        .map_or(0, |projection| std::sync::Arc::as_ptr(projection) as usize),
-                    reveal: (editor_focused
-                        && (bounds.contains(&active.document.line_index(caret.head))
-                            || bounds.contains(&active.document.line_index(caret.anchor))))
-                    .then_some((caret.head, caret.anchor)),
-                };
-                measured(painter.ctx(), stamp, key.member.list_start, || {
-                    let fallback = || {
-                        let summary = color_preview::list_summary(painter.ctx(), key)?;
-                        let raw_edges = |(physical, [start, end]): (usize, [u16; 2])| {
-                            let line = viewport::VisualLine::layout_source(
-                                &painter,
-                                &active.document,
-                                physical,
-                                None,
-                                &palette.editor,
-                                false,
-                                false,
-                            );
-                            let base = active.document.line_range(physical).start;
-                            line.list_edges(
-                                &active.document,
-                                &(base + usize::from(start)..base + usize::from(end)),
-                                cell_width,
-                            )
-                        };
-                        use color_preview::list_backdrop::Measure;
-                        Some(Measure {
-                            first: folding::visual(active, summary.first),
-                            last: folding::visual(active, summary.last),
-                            left: raw_edges(summary.left)?.0,
-                            right: raw_edges(summary.widest)?.1,
-                            has_preview: summary.has_preview,
-                        })
-                    };
-                    measure_all(
-                        key,
-                        &active.document,
-                        |physical| {
-                            let display = folding::visual(active, physical);
-                            if folding::physical(active, display) != physical {
-                                return None;
-                            }
-                            let (key, has_preview) =
-                                color_preview::list_row(painter.ctx(), active, physical)?;
-                            Some((key, has_preview, display))
-                        },
-                        |display, literal| {
-                            let line = layout_line(
-                                &painter,
-                                display,
-                                (display == caret_row).then_some(column),
-                            );
-                            line.list_edges(&active.document, &literal, cell_width)
-                        },
-                    )
-                    .or_else(fallback)
-                })
+            let mut list_extent = |key| {
+                let mut measure = folding::measure_list(&painter, active, key, &palette.editor)?;
+                measure.first = folding::visual(active, measure.first);
+                measure.last = folding::visual(active, measure.last);
+                Some(measure)
             };
             for index in rows {
                 let physical = folding::physical(active, index);
@@ -591,7 +526,7 @@ impl Studio {
                 let mut literal = None;
                 if let Some((key, has_preview)) = list {
                     let range = key.range(&active.document, physical);
-                    if let Some(edges) = visual.list_edges(&active.document, &range, cell_width) {
+                    if let Some(edges) = visual.list_edges() {
                         list_backdrops.push(
                             color_preview::list_backdrop::Mark {
                                 display: index,

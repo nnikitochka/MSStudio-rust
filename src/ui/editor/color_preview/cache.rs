@@ -294,6 +294,17 @@ impl Cache {
         }
     }
 
+    pub(super) fn list_lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.active
+            .iter()
+            .flat_map(|active| active.rows.iter())
+            .filter_map(|(&line, entry)| entry.row.list.is_some().then_some(line))
+    }
+
+    pub(super) fn focused(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.focused)
+    }
+
     pub(super) fn pending_list(&self, line: usize) -> bool {
         self.active
             .as_ref()
@@ -340,14 +351,21 @@ impl Cache {
     }
 
     pub(super) fn summary(&self, key: ListKey) -> Option<ListSummary> {
+        self.summary_for(LongList {
+            start: key.member.list_start as usize,
+            end: key.member.list_end as usize,
+        })
+    }
+
+    pub(super) fn summary_for(&self, list: LongList) -> Option<ListSummary> {
         let active = self.active.as_ref()?;
         if active.rows_generation != self.generation {
             return None;
         }
         active
             .summaries
-            .get(&key.member.list_start)
-            .filter(|entry| entry.end == key.member.list_end as usize)?
+            .get(&(list.start as u32))
+            .filter(|entry| entry.end == list.end)?
             .summary
     }
 
@@ -371,7 +389,7 @@ impl Cache {
             .active
             .as_mut()
             .expect("принимается только активный документ");
-        active.center = batch.visible.first().copied().unwrap_or(active.center);
+        active.center = batch.onscreen.first().copied().unwrap_or(active.center);
         active.rows.extend(rows.into_iter().map(|(line, row)| {
             (
                 line,
@@ -381,7 +399,7 @@ impl Cache {
                 },
             )
         }));
-        for ((key, summary), list) in summaries.into_iter().zip(&batch.long_lists) {
+        for ((key, summary), list) in summaries.into_iter().zip(&batch.summarize) {
             debug_assert_eq!(key as usize, list.start);
             active.summaries.insert(
                 key,
@@ -394,7 +412,7 @@ impl Cache {
         let max_summaries = MAX_ROWS;
         if active.summaries.len() > max_summaries {
             // Отбрасываем далёкие сводки; текущий набор помещается в лимит.
-            let keep_start = batch.long_lists.first().map_or(0, |list| list.start as u32);
+            let keep_start = batch.summarize.first().map_or(0, |list| list.start as u32);
             let mut keys: Vec<_> = active.summaries.keys().copied().collect();
             keys.sort_unstable_by_key(|&key| key.abs_diff(keep_start));
             for key in keys.into_iter().skip(max_summaries) {
@@ -469,9 +487,11 @@ mod tests {
             owner: owner(doc),
             document: doc.document.clone(),
             visible: rows.clone(),
+            onscreen: rows.clone(),
             rows,
             bitmap_budget: MAX_BITMAP_BYTES,
-            long_lists: Vec::new(),
+            summarize: Vec::new(),
+            active_lists: BTreeSet::new(),
         }
     }
 
@@ -558,6 +578,10 @@ mod tests {
                     (value.range.start - doc.document.line_range(line).start) as u16,
                     (value.range.end - doc.document.line_range(line).start) as u16,
                 ],
+                interior: [
+                    (value.range.start - doc.document.line_range(line).start + 1) as u16,
+                    (value.range.end - doc.document.line_range(line).start - 1) as u16,
+                ],
             });
             row
         };
@@ -619,6 +643,7 @@ mod tests {
             revision: doc.editor_buffer.as_ref().unwrap().revision,
             member,
             literal: [4, 13],
+            interior: [5, 12],
         };
         let list = super::super::LongList {
             start: member.list_start as usize,
@@ -626,7 +651,7 @@ mod tests {
         };
         let mut cache = Cache::new(1);
         let mut batch = batch(&doc, [1]);
-        batch.long_lists.push(list);
+        batch.summarize.push(list);
         cache.begin(1, &doc, SyntaxFormat::Yaml, 1, true);
         let summary = ListSummary {
             first: 1,

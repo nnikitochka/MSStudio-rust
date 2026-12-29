@@ -631,7 +631,12 @@ impl VisualLine {
         self.inline_backdrop(painter, row, None);
     }
 
-    pub(super) fn list_edges(
+    pub(super) fn list_edges(&self) -> Option<(f32, f32)> {
+        let (left, right) = self.folded.as_ref()?.list_edges(&self.galley)?;
+        Some((self.inset(0.) + left, self.inset(0.) + right))
+    }
+
+    pub(super) fn source_edges(
         &self,
         doc: &PreviewText,
         literal: &Range<usize>,
@@ -643,7 +648,7 @@ impl VisualLine {
         }
         let x = |byte| self.source_caret_x(byte, doc.line_column(byte).1, cell_width);
         let (left, right) = (x(literal.start)?, x(literal.end)?);
-        (left < right).then_some((left, right))
+        (left <= right).then_some((left, right))
     }
 
     fn inline_backdrop(&self, painter: &Painter, row: Rect, list: Option<&Range<usize>>) {

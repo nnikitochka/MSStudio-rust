@@ -50,6 +50,7 @@ impl Mark {
         self.list.revision == next.list.revision
             && self.list.member.list_start == next.list.member.list_start
             && self.list.member.next_item_start == Some(next.list.member.item_start)
+            && self.display + 1 == next.display
     }
 }
 
@@ -86,6 +87,17 @@ impl Measure {
             has_preview: self.has_preview || next.has_preview,
         }
     }
+    pub(in crate::ui::editor) fn aligned(self, next: Self) -> Self {
+        let left = self.left.max(next.left);
+        let width = (self.right - self.left).max(next.right - next.left);
+        Self {
+            first: self.first.min(next.first),
+            last: self.last.max(next.last),
+            left,
+            right: left + width,
+            has_preview: self.has_preview || next.has_preview,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,35 +111,61 @@ pub(in crate::ui::editor) struct Stamp {
     pub reveal: Option<(usize, usize)>,
 }
 
+impl Stamp {
+    pub(in crate::ui::editor) fn same_layout(self, mut previous: Self) -> bool {
+        // Публикация новых видимых строк той же ревизии не меняет шрифт
+        // или исходную структуру. Для большой группы сохраняем нижний предел.
+        previous.preview_epoch.1 = self.preview_epoch.1;
+        self == previous
+    }
+}
+
 struct Measured {
     stamp: Stamp,
     widths: BTreeMap<u32, Option<Measure>>,
+    floors: BTreeMap<u32, Measure>,
 }
 
 pub(in crate::ui::editor) fn measured(
     ctx: &Context,
     stamp: Stamp,
     list: u32,
-    measure: impl FnOnce() -> Option<Measure>,
+    measure: impl FnOnce() -> Option<(Measure, bool)>,
 ) -> Option<Measure> {
     let cache = ctx.data_mut(|data| {
         data.get_temp_mut_or_insert_with(Id::unique("list-backdrop-extent"), || {
             Arc::new(Mutex::new(Measured {
                 stamp,
                 widths: BTreeMap::new(),
+                floors: BTreeMap::new(),
             }))
         })
         .clone()
     });
     let mut measured = cache.lock().unwrap();
     if measured.stamp != stamp {
+        if !stamp.same_layout(measured.stamp) {
+            measured.floors.clear();
+        }
         measured.stamp = stamp;
         measured.widths.clear();
     }
     if let Some(result) = measured.widths.get(&list) {
         return *result;
     }
-    let result = measure();
+    let result = measure().map(|(value, exact)| {
+        if exact {
+            measured.floors.remove(&list);
+            value
+        } else {
+            if measured.floors.len() == MAX_MEASURED && !measured.floors.contains_key(&list) {
+                measured.floors.clear();
+            }
+            let floor = measured.floors.entry(list).or_insert(value);
+            *floor = floor.aligned(value);
+            *floor
+        }
+    });
     if measured.widths.len() == MAX_MEASURED {
         measured.widths.clear();
     }
@@ -156,9 +194,10 @@ pub(in crate::ui::editor) fn measure_all(
         }
         // Не принимаем недоступный, сложный или вложенный элемент за
         // незаметную щель. В смешанном списке есть только локальные группы.
-        if list_previous
-            .is_some_and(|previous| previous.member.next_item_start != Some(next.member.item_start))
-        {
+        if list_previous.map_or(
+            next.member.first_item_start != next.member.item_start,
+            |previous| previous.member.next_item_start != Some(next.member.item_start),
+        ) {
             return None;
         }
         list_previous = Some(next);
@@ -172,7 +211,7 @@ pub(in crate::ui::editor) fn measure_all(
     let mut measure = None::<Measure>;
     for (display, literal, has_preview) in members {
         let member = Measure::new(display, edges(display, literal)?, has_preview);
-        measure = Some(measure.map_or(member, |prior| prior.merge(member)));
+        measure = Some(measure.map_or(member, |prior| prior.aligned(member)));
     }
     measure
 }
@@ -281,6 +320,7 @@ mod tests {
                     next_item_start: Some((line as u32 + 1) * 10),
                 },
                 literal: [2, 4],
+                interior: [3, 3],
             },
             row: Rect::from_min_max(pos2(0., y), pos2(300., y + 20.25)),
             edges: (18., right),

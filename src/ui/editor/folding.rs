@@ -127,6 +127,9 @@ enum PartKind {
         markdown: Option<(Arc<markdown::SourceMap>, usize)>,
     },
     Placeholder,
+    // Визуальный интервал без добавленных байтов исходника. Нажатие
+    // переносит на его действительную граничную позицию.
+    Gap,
     GroupedNumber(numeric_preview::Grouping),
     Preview {
         bitmap: Option<super::color_preview::BitmapLayout>,
@@ -137,6 +140,7 @@ enum PartKind {
 /// One row only. Keep sparse segments, not the hidden text or one entry per
 /// hidden byte. The Galley owns rendered fragments shared with existing UI.
 pub(super) struct RowMap {
+    list_glyphs: Option<Range<usize>>,
     pub last: usize,
     pub live: bool,
     pub height: f32,
@@ -153,6 +157,7 @@ impl RowMap {
             return None;
         }
         match &part.kind {
+            PartKind::Gap => None,
             PartKind::Placeholder => {
                 if byte == part.source.start {
                     Some(part.glyphs.start)
@@ -205,6 +210,22 @@ impl RowMap {
         }
     }
     pub(super) fn cursor(&self, byte: usize, rendered: &str) -> Option<usize> {
+        if self
+            .parts
+            .iter()
+            .any(|part| matches!(part.kind, PartKind::Gap) && part.source.start == byte)
+        {
+            // Следующая настоящая кавычка, а не левый край виртуального
+            // промежутка, является позицией данного байта исходника.
+            if let Some(index) = self
+                .parts
+                .iter()
+                .filter(|part| part.source.start == byte && !part.source.is_empty())
+                .find_map(|part| Self::to_display(part, byte, rendered))
+            {
+                return Some(index);
+            }
+        }
         self.parts
             .iter()
             .find_map(|p| Self::to_display(p, byte, rendered))
@@ -220,6 +241,7 @@ impl RowMap {
         };
         let local = index.saturating_sub(p.glyphs.start).min(p.glyphs.len());
         match &p.kind {
+            PartKind::Gap => (p.source.start, p.start_col),
             PartKind::Placeholder => {
                 if local * 2 < p.glyphs.len() {
                     (p.source.start, p.start_col)
@@ -321,7 +343,7 @@ impl RowMap {
     pub(super) fn glyph(&self, index: usize, rendered: &str) -> Option<usize> {
         let p = self.parts.iter().find(|p| p.glyphs.contains(&index))?;
         match &p.kind {
-            PartKind::Placeholder | PartKind::Preview { .. } => None,
+            PartKind::Placeholder | PartKind::Preview { .. } | PartKind::Gap => None,
             PartKind::GroupedNumber(grouping) => {
                 let local = index - p.glyphs.start;
                 (!grouping.synthetic(local)).then_some(p.source.start + grouping.raw(local))
@@ -352,6 +374,21 @@ impl RowMap {
             .filter(|p| matches!(p.kind, PartKind::Placeholder))
             .map(|p| (p.source.clone(), p.glyphs.clone()))
     }
+    pub(super) fn list_edges(&self, galley: &Galley) -> Option<(f32, f32)> {
+        let range = self.list_glyphs.clone()?;
+        if range.is_empty() {
+            let at = galley
+                .pos_from_cursor(egui::text::CCursor::new(range.start))
+                .left();
+            return Some((at, at));
+        }
+        let rects = glyph_rects(galley, range, Pos2::ZERO);
+        let [rect] = rects.as_slice() else {
+            return None;
+        };
+        Some((rect.left(), rect.right()))
+    }
+
     pub(super) fn decorate_previews(
         &self,
         painter: &Painter,
@@ -401,6 +438,19 @@ impl RowMap {
     ) -> Vec<Rect> {
         let mut intervals: Vec<Range<usize>> = Vec::new();
         for p in &self.parts {
+            if matches!(p.kind, PartKind::Gap) {
+                if selected.start < p.source.start && selected.end >= p.source.start {
+                    if let Some(last) = intervals
+                        .last_mut()
+                        .filter(|last| last.end >= p.glyphs.start)
+                    {
+                        last.end = last.end.max(p.glyphs.end);
+                    } else {
+                        intervals.push(p.glyphs.clone());
+                    }
+                }
+                continue;
+            }
             let start = selected.start.max(p.source.start);
             let end = selected.end.min(p.source.end);
             if start >= end {
@@ -502,6 +552,30 @@ fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize
 
 /// Non-folded rows reuse the existing exact source or Markdown live path.
 /// Only an effective collapsed row composes a new row from visible fragments.
+pub(super) fn aligned_list_extent(
+    painter: &Painter,
+    active: &EditorDocument,
+    palette: &EditorPalette,
+    cell_width: f32,
+) -> f32 {
+    inline::aligned_extent(painter, active, palette, cell_width)
+}
+
+pub(super) fn measure_list(
+    painter: &Painter,
+    active: &EditorDocument,
+    key: super::color_preview::ListKey,
+    palette: &EditorPalette,
+) -> Option<super::color_preview::list_backdrop::Measure> {
+    inline::measure_list(
+        painter,
+        active,
+        key,
+        palette,
+        numeric_preview::Reveal::for_editor(active),
+    )
+}
+
 pub(super) fn layout(
     painter: &Painter,
     active: &EditorDocument,
@@ -583,6 +657,7 @@ fn layout_mode(
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let mut map = RowMap {
+        list_glyphs: None,
         last: projected.last,
         live: live.is_some(),
         height: typography.line_height(),
