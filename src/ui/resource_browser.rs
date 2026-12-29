@@ -460,6 +460,11 @@ impl Studio {
                     None
                 }
             });
+            if target.is_some() {
+                // Egui уже запланировал геометрический переход в начале кадра.
+                // Оставляем ровно один шаг по собственному списку заголовков.
+                ui.memory_mut(|memory| memory.move_focus(eframe::egui::FocusDirection::None));
+            }
             if let Some(target) = target.filter(|&target| target != event_index) {
                 let row = &model.rows[target];
                 actions.push(Action::Resource(ResourceAction::FocusEvent(row.handle)));
