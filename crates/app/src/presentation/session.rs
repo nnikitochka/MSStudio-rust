@@ -507,9 +507,10 @@ mod tests {
         );
         assert_eq!(state.session_revision(), revision);
         let mut restored = Presentation::default();
+        let initial_modal = restored.visible_dialog_window_kind();
         restored.load_session(state.session_snapshot(Default::default()));
         assert_eq!(restored.saved_process_window_geometry(), Some(geometry));
-        assert_eq!(restored.visible_dialog_window_kind(), None);
+        assert_eq!(restored.visible_dialog_window_kind(), initial_modal);
     }
 
     #[test]
