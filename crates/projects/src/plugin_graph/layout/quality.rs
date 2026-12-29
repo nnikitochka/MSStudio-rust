@@ -11,6 +11,14 @@ pub(super) struct Quality {
     longest: u32,
 }
 impl Quality {
+    /// Более плотную расстановку принимаем, только если сокращаются и пересечения, и суммарный путь.
+    pub(super) fn warm_improvement(&self, old: &Self) -> bool {
+        self.crossings < old.crossings
+            && self.length < old.length
+            && self.tail <= old.tail
+            && self.longest <= old.longest
+    }
+
     /// После свободной расстановки требуем выигрыша одновременно по
     /// пересечениям и расстояниям; длинные стрелки не жертвуем ради числа.
     pub(super) fn free_improvement(&self, old: &Self) -> bool {
@@ -70,6 +78,9 @@ impl Quality {
     }
 
     pub(super) fn improves(&self, old: Self) -> bool {
+        self.improves_ref(&old)
+    }
+    pub(super) fn improves_ref(&self, old: &Self) -> bool {
         self.length < old.length
             && self.crossings <= old.crossings
             && self.tail <= old.tail

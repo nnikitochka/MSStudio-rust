@@ -43,6 +43,7 @@ fn orient(a: Pos, b: Pos, c: Pos) -> i64 {
 struct Metric<'a> {
     edges: &'a [LayoutEdge],
     cards: &'a [WorldRect],
+    tension: Option<&'a [i32]>,
     cross: i32,
     block: i32,
     len_weight: i32,
@@ -152,7 +153,13 @@ impl Metric<'_> {
             ))
             .max(0);
         let d = hx + vy;
-        d / 8 * i64::from(self.len_weight)
+        d / 8
+            * i64::from(
+                self.len_weight
+                    + self
+                        .tension
+                        .map_or(0, |w| w[e.source * self.cards.len() + e.target]),
+            )
             + ((d - 240).max(0) / 48).pow(2) * i64::from(self.tail_weight)
     }
     fn local(
@@ -328,6 +335,7 @@ fn place(
         pos[i] = slots[slot];
     }
     let m = Metric {
+        tension: None,
         edges,
         cards,
         cross: CROSS_WEIGHT,
@@ -614,6 +622,27 @@ pub(super) fn improve_free(
     baseline: BoardLayout,
     cancelled: &impl Fn() -> bool,
 ) -> Result<BoardLayout, LayoutError> {
+    improve_free_or_warm(topology, edges, baseline, false, cancelled)
+}
+
+/// Ограниченное уточнение существующей расстановки. Все связи остаются
+/// на месте в модели; веса отражают результат реальной трассировки.
+pub(super) fn improve_warm(
+    topology: &Topology,
+    edges: &[LayoutEdge],
+    baseline: BoardLayout,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BoardLayout, LayoutError> {
+    improve_free_or_warm(topology, edges, baseline, true, cancelled)
+}
+
+fn improve_free_or_warm(
+    topology: &Topology,
+    edges: &[LayoutEdge],
+    baseline: BoardLayout,
+    warm: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BoardLayout, LayoutError> {
     if cancelled() {
         return Err(LayoutError::Cancelled);
     }
@@ -628,7 +657,7 @@ pub(super) fn improve_free(
                 super::quality::measure(c.edges.iter().map(|&id| &baseline.routes[id])),
             )
         })
-        .filter(|(_, q)| q.crossings() >= 32)
+        .filter(|(_, q)| q.crossings() >= if warm { 8 } else { 32 })
         .max_by_key(|(i, q)| (q.crossings(), std::cmp::Reverse(*i)));
     let Some((index, old)) = candidate else {
         return Ok(baseline);
@@ -652,16 +681,33 @@ pub(super) fn improve_free(
     let mut alternative_budget = super::alternatives::Budget::default();
     let baseline_quality = super::quality::measure(baseline.routes.iter());
     let mut best: Option<(super::quality::Quality, BoardLayout)> = None;
-    for profile in [
-        FreeProfile {
-            seed: 1,
-            tail_weight: 1,
-        },
-        FreeProfile {
-            seed: 2,
-            tail_weight: 4,
-        },
-    ] {
+    let warm_heat = if warm {
+        match route_heat(c, &baseline, &local_edges, cancelled)? {
+            Some(data) => Some(data),
+            None => return Ok(baseline),
+        }
+    } else {
+        None
+    };
+    let improves = |q: &super::quality::Quality, reference: &super::quality::Quality| {
+        if warm {
+            q.warm_improvement(reference)
+        } else {
+            q.free_improvement(reference)
+        }
+    };
+    for pass in 0..2 {
+        let profile = if warm {
+            FreeProfile {
+                seed: 1,
+                tail_weight: 4,
+            }
+        } else {
+            FreeProfile {
+                seed: 1 + pass,
+                tail_weight: if pass == 0 { 1 } else { 4 },
+            }
+        };
         if cancelled() {
             return Err(LayoutError::Cancelled);
         }
@@ -675,7 +721,12 @@ pub(super) fn improve_free(
                 .collect(),
             bounds: WorldRect::default(),
         };
-        place_free(&mut trial.cards, &local_edges, profile, cancelled)?;
+        let hint = warm_heat.as_ref().map(|(node, edge)| WarmHint {
+            node,
+            edge,
+            mirror: pass != 0,
+        });
+        place_with_hint(&mut trial.cards, &local_edges, profile, hint, cancelled)?;
         let Some(ports) = super::ports::assign(&local_edges, &trial.cards) else {
             continue;
         };
@@ -707,7 +758,7 @@ pub(super) fn improve_free(
             cancelled,
         )?;
         if !trial.validate(c.nodes.len(), &local_edges)
-            || !super::quality::measure(trial.routes.iter()).free_improvement(&old)
+            || !improves(&super::quality::measure(trial.routes.iter()), &old)
         {
             continue;
         }
@@ -730,8 +781,18 @@ pub(super) fn improve_free(
         let q = super::quality::measure(result.routes.iter());
         let old_area = i64::from(baseline.bounds.width) * i64::from(baseline.bounds.height);
         let new_area = i64::from(result.bounds.width) * i64::from(result.bounds.height);
-        if result.validate(baseline.cards.len(), edges)
-            && q.free_improvement(&baseline_quality)
+        if (!warm
+            || result.cards.iter().enumerate().all(|(i, a)| {
+                result.cards[..i].iter().all(|b| {
+                    (a.x - b.right())
+                        .max(b.x - a.right())
+                        .max(a.y - b.bottom())
+                        .max(b.y - a.bottom())
+                        >= super::router::CARD_GAP
+                })
+            }))
+            && result.validate(baseline.cards.len(), edges)
+            && improves(&q, &baseline_quality)
             && new_area * 5 <= old_area * 6
             && result.bounds.width * 5 <= baseline.bounds.width * 7
             && result.bounds.height * 5 <= baseline.bounds.height * 7
@@ -746,6 +807,74 @@ pub(super) fn improve_free(
     Ok(best.map_or(baseline, |(_, result)| result))
 }
 
+#[derive(Clone, Copy)]
+struct WarmHint<'a> {
+    node: &'a [usize],
+    edge: &'a [i32],
+    mirror: bool,
+}
+type Heat = (Vec<usize>, Vec<i32>);
+fn route_heat(
+    c: &Component,
+    board: &BoardLayout,
+    edges: &[LayoutEdge],
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<Heat>, LayoutError> {
+    // На очень сложных картах уже есть проверенный результат. Не тратим
+    // неограниченное время на попарный разбор полилиний.
+    let segments = c
+        .edges
+        .iter()
+        .map(|&i| board.routes[i].points.len().saturating_sub(1))
+        .sum::<usize>();
+    if segments > 768 {
+        return Ok(None);
+    }
+    let n = c.nodes.len();
+    let mut node = vec![0usize; n];
+    let mut edge = vec![0i32; n * n];
+    let mut crossing = vec![0usize; edges.len()];
+    let hit = |v: &[super::WorldPoint], h: &[super::WorldPoint]| {
+        v[0].x == v[1].x
+            && h[0].y == h[1].y
+            && h[0].x.min(h[1].x) < v[0].x
+            && v[0].x < h[0].x.max(h[1].x)
+            && v[0].y.min(v[1].y) < h[0].y
+            && h[0].y < v[0].y.max(v[1].y)
+    };
+    for (i, &id) in c.edges.iter().enumerate() {
+        if cancelled() {
+            return Err(LayoutError::Cancelled);
+        }
+        let r = &board.routes[id];
+        for (j, &other) in c.edges[..i].iter().enumerate() {
+            let q = &board.routes[other];
+            let mut cross = 0;
+            for a in r.points.windows(2) {
+                for b in q.points.windows(2) {
+                    cross += usize::from(hit(a, b) || hit(b, a));
+                }
+            }
+            crossing[i] += cross;
+            crossing[j] += cross;
+        }
+    }
+    for (i, &id) in c.edges.iter().enumerate() {
+        let len = board.routes[id]
+            .points
+            .windows(2)
+            .map(|p| p[0].x.abs_diff(p[1].x) as u64 + p[0].y.abs_diff(p[1].y) as u64)
+            .sum::<u64>();
+        let cr = crossing[i];
+        let e = edges[i];
+        edge[e.source * n + e.target] = 2 * ((len / 200 + cr as u64 / 2).min(10) as i32);
+        let score = 1u64 + cr as u64 + (len / 140).pow(2);
+        for v in [e.source, e.target] {
+            node[v] = node[v].max(usize::try_from(score).unwrap_or(usize::MAX));
+        }
+    }
+    Ok(Some((node, edge)))
+}
 #[derive(Clone, Copy)]
 struct FreeProfile {
     seed: u64,
@@ -775,10 +904,21 @@ fn extent(cards: &[WorldRect], pos: &[Pos]) -> i64 {
     );
     (i64::from(c) - i64::from(a) + i64::from(d) - i64::from(b)) / 8
 }
+#[cfg(test)]
 fn place_free(
     cards: &mut [WorldRect],
     edges: &[LayoutEdge],
     profile: FreeProfile,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    place_with_hint(cards, edges, profile, None, cancelled)
+}
+
+fn place_with_hint(
+    cards: &mut [WorldRect],
+    edges: &[LayoutEdge],
+    profile: FreeProfile,
+    hint: Option<WarmHint<'_>>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), LayoutError> {
     let n = cards.len();
@@ -786,7 +926,7 @@ fn place_free(
     let sx = super::router::CARD_WIDTH + super::router::PORT_PITCH;
     let sy = 2 * gap + cards.iter().map(|r| r.height).min().unwrap_or(60);
     let mut rng = Random(profile.seed + 0x9e3779b97f4a7c15);
-    let force = force(edges, n, &mut rng, 150, cancelled)?;
+
     let mut pos = vec![Pos { x: 0, y: 0 }; n];
     let mut placed = Vec::<usize>::new();
     let mut neighbors = vec![vec![]; n];
@@ -799,87 +939,102 @@ fn place_free(
             incident[e.target].push(i);
         }
     }
-    let mut order: Vec<_> = (0..n).collect();
-    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(incident[i].len()), i));
-    for i in order {
-        if cancelled() {
-            return Err(LayoutError::Cancelled);
-        }
-        let start = snap(Pos {
-            x: (force[i].0 * sx as f64) as i32,
-            y: (force[i].1 * sy as f64) as i32,
-        });
-        let free = |p| {
-            placed
-                .iter()
-                .all(|&j| !free_collision(i, p, j, pos[j], cards, gap))
-        };
-        let p = if free(start) {
-            start
-        } else {
-            let mut xs = vec![start.x];
-            let mut ys = vec![start.y];
-            for &j in &placed {
-                let p = pos[j];
-                let x = (cards[i].width + cards[j].width) / 2 + gap + 8;
-                let y = (cards[i].height + cards[j].height) / 2 + gap + 6;
-                xs.extend([p.x - x, p.x + x]);
-                ys.extend([p.y - y, p.y + y]);
+    if let Some(hint) = hint {
+        for (i, c) in cards.iter().enumerate() {
+            pos[i] = snap(Pos {
+                x: c.x + c.width / 2,
+                y: c.y + c.height / 2,
+            });
+            if hint.mirror {
+                pos[i].x = -pos[i].x;
+                pos[i].y = -pos[i].y;
             }
-            xs.sort_unstable_by_key(|&x| (x.abs_diff(start.x), x));
-            xs.dedup();
-            ys.sort_unstable_by_key(|&y| (y.abs_diff(start.y), y));
-            ys.dedup();
-            let mut best = None;
-            for &x in xs.iter().take(24) {
-                for &y in ys.iter().take(24) {
-                    let p = snap(Pos { x, y });
-                    if !free(p) {
-                        continue;
-                    }
-                    let dx = i64::from(p.x - start.x);
-                    let dy = i64::from(p.y - start.y);
-                    let key = (dx * dx + dy * dy, p.x, p.y);
-                    if best.is_none_or(|b| key < b) {
-                        best = Some(key);
+        }
+    } else {
+        let force = force(edges, n, &mut rng, 150, cancelled)?;
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_unstable_by_key(|&i| (std::cmp::Reverse(incident[i].len()), i));
+        for i in order {
+            if cancelled() {
+                return Err(LayoutError::Cancelled);
+            }
+            let start = snap(Pos {
+                x: (force[i].0 * sx as f64) as i32,
+                y: (force[i].1 * sy as f64) as i32,
+            });
+            let free = |p| {
+                placed
+                    .iter()
+                    .all(|&j| !free_collision(i, p, j, pos[j], cards, gap))
+            };
+            let p = if free(start) {
+                start
+            } else {
+                let mut xs = vec![start.x];
+                let mut ys = vec![start.y];
+                for &j in &placed {
+                    let p = pos[j];
+                    let x = (cards[i].width + cards[j].width) / 2 + gap + 8;
+                    let y = (cards[i].height + cards[j].height) / 2 + gap + 6;
+                    xs.extend([p.x - x, p.x + x]);
+                    ys.extend([p.y - y, p.y + y]);
+                }
+                xs.sort_unstable_by_key(|&x| (x.abs_diff(start.x), x));
+                xs.dedup();
+                ys.sort_unstable_by_key(|&y| (y.abs_diff(start.y), y));
+                ys.dedup();
+                let mut best = None;
+                for &x in xs.iter().take(24) {
+                    for &y in ys.iter().take(24) {
+                        let p = snap(Pos { x, y });
+                        if !free(p) {
+                            continue;
+                        }
+                        let dx = i64::from(p.x - start.x);
+                        let dy = i64::from(p.y - start.y);
+                        let key = (dx * dx + dy * dy, p.x, p.y);
+                        if best.is_none_or(|b| key < b) {
+                            best = Some(key);
+                        }
                     }
                 }
-            }
-            if let Some((_, x, y)) = best {
-                Pos { x, y }
-            } else {
-                let right = placed
-                    .iter()
-                    .map(|&j| pos[j].x + cards[j].width / 2)
-                    .max()
-                    .unwrap()
-                    + gap
-                    + cards[i].width / 2
-                    + 8;
-                snap(Pos {
-                    x: right,
-                    y: start.y,
-                })
-            }
-        };
-        pos[i] = p;
-        placed.push(i);
+                if let Some((_, x, y)) = best {
+                    Pos { x, y }
+                } else {
+                    let right = placed
+                        .iter()
+                        .map(|&j| pos[j].x + cards[j].width / 2)
+                        .max()
+                        .unwrap()
+                        + gap
+                        + cards[i].width / 2
+                        + 8;
+                    snap(Pos {
+                        x: right,
+                        y: start.y,
+                    })
+                }
+            };
+            pos[i] = p;
+            placed.push(i);
+        }
     }
     let metric = Metric {
+        tension: hint.filter(|h| !h.mirror).map(|h| h.edge),
         edges,
         cards,
-        cross: CROSS_WEIGHT,
+        cross: if hint.is_some() { 500 } else { CROSS_WEIGHT },
         block: OBSTACLE_WEIGHT,
         len_weight: 4,
         tail_weight: profile.tail_weight,
     };
-    let space = 20;
+    let space = if hint.is_some() { 15 } else { 20 };
     let (current0, _) = metric.total(&pos);
     let mut current = current0 + extent(cards, &pos) * space;
     let mut best = current;
     let mut bestpos = pos.clone();
-    let iters = 12_000;
-    let temp_factor = 240.0_f64;
+    let iters = if hint.is_some() { 5_000 } else { 12_000 };
+    let temp_factor = if hint.is_some() { 80.0_f64 } else { 240.0_f64 };
     let mut affected = Vec::new();
     let mut mask = vec![false; edges.len()];
     let mut work = 8_000_000usize;
@@ -887,9 +1042,17 @@ fn place_free(
         if it % 64 == 0 && cancelled() {
             return Err(LayoutError::Cancelled);
         }
-        let a = rng.idx(n);
+        let mut a = rng.idx(n);
+        if let Some(hint) = hint
+            && rng.idx(4) != 0
+        {
+            let b = rng.idx(n);
+            if hint.node[b] > hint.node[a] {
+                a = b;
+            }
+        }
         let old = pos[a];
-        let typ = rng.idx(5);
+        let typ = rng.idx(if hint.is_some() { 8 } else { 5 });
         let b = if typ == 0 {
             let b = rng.idx(n);
             (b != a).then_some(b)
@@ -899,6 +1062,15 @@ fn place_free(
         let oldb = b.map(|b| pos[b]);
         let next = if let Some(b) = b {
             pos[b]
+        } else if hint.is_some() && typ == 5 && neighbors[a].len() >= 2 {
+            let mut xs: Vec<_> = neighbors[a].iter().map(|&n| pos[n].x).collect();
+            let mut ys: Vec<_> = neighbors[a].iter().map(|&n| pos[n].y).collect();
+            xs.sort_unstable();
+            ys.sort_unstable();
+            Pos {
+                x: xs[xs.len() / 2] + (rng.idx(15) as i32 - 7) * 16,
+                y: ys[ys.len() / 2] + (rng.idx(15) as i32 - 7) * 12,
+            }
         } else if typ <= 2 && !neighbors[a].is_empty() {
             let k = neighbors[a][rng.idx(neighbors[a].len())];
             let p = pos[k];

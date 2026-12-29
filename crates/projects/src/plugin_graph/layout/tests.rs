@@ -946,16 +946,24 @@ fn free_placement_improves_three_installed_topologies_without_squeezing_cards() 
                 .len()
         };
         assert!(distinct_columns(&board) > distinct_columns(&previous));
-        for (i, a) in board.cards.iter().enumerate() {
-            for b in &board.cards[..i] {
-                let gap = (a.x - b.right())
-                    .max(b.x - a.right())
-                    .max(a.y - b.bottom())
-                    .max(b.y - a.bottom());
-                assert!(gap >= 24);
+        let refined = checked(n, &edges);
+        for candidate in [&board, &refined] {
+            for (i, a) in candidate.cards.iter().enumerate() {
+                for b in &candidate.cards[..i] {
+                    let gap = (a.x - b.right())
+                        .max(b.x - a.right())
+                        .max(a.y - b.bottom())
+                        .max(b.y - a.bottom());
+                    assert!(gap >= router::CARD_GAP);
+                }
             }
         }
-        assert_eq!(board, checked(n, &edges));
+        assert!(
+            quality::measure(refined.routes.iter())
+                .free_improvement(&quality::measure(board.routes.iter())),
+            "сокращаем и пересечения, и суммарную длину, не удлиняя хвост"
+        );
+        assert_eq!(refined, checked(n, &edges));
     }
 }
 
