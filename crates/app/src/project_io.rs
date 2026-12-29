@@ -52,6 +52,7 @@ mod deletion;
 mod documents;
 mod file_copy;
 mod java_catalog;
+mod hocon_graph;
 mod movement;
 mod naming;
 mod nbt;
@@ -87,6 +88,7 @@ pub struct ProjectIo {
     build_watch: DirectorySubscription,
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
     plugin_board_pending: Option<plugin_board::Job>,
+    hocon_pending: Option<Box<hocon_graph::Pending>>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -166,6 +168,7 @@ impl ProjectIo {
             build_watch: DirectorySubscription::default(),
             build_pending: None,
             plugin_board_pending: None,
+            hocon_pending: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),

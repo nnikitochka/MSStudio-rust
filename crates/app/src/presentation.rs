@@ -23,6 +23,7 @@ mod diagnostic_reason;
 mod editing;
 mod hocon_navigation;
 pub use hocon_navigation::ReferenceRead;
+pub(crate) mod hocon_graph;
 mod editor_popup;
 pub use editor_popup::{EditorFoldGroup, EditorMenuEntry, EditorMenuIntent, EditorPopupOwner};
 #[cfg(test)]
@@ -464,6 +465,7 @@ pub struct Presentation {
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     build_live: build_live::BuildLive,
+    hocon_active: Option<Box<hocon_graph::Active>>,
     plugin_board: plugin_board::PluginBoard,
     sizes: PanelSizes,
     server_console_ratio: crate::domain::session::ServerConsoleRatio,
@@ -576,6 +578,7 @@ impl Presentation {
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
             build_live: build_live::BuildLive::default(),
+            hocon_active: None,
             plugin_board: Default::default(),
             sizes: PanelSizes::default(),
             server_console_ratio: crate::domain::session::ServerConsoleRatio::default(),

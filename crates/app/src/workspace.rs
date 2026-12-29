@@ -19,6 +19,8 @@ pub use edit::buffer::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove, FoldView,
 };
 pub mod guides;
+mod hocon_graph;
+pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
 mod image;
 mod large_text;
 mod nbt;
@@ -168,6 +170,7 @@ struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
     interactive_links: Option<Box<[std::ops::Range<usize>]>>,
+    hocon_graph: Option<Box<hocon_graph::Projection>>,
 }
 
 impl SyntaxSnapshot {
@@ -194,6 +197,7 @@ impl SyntaxSnapshot {
             analysis,
             links,
             interactive_links,
+            hocon_graph: None,
         })
     }
 }
@@ -288,6 +292,7 @@ impl PreviewMetadata {
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
             ) => {
                 snapshot.analysis.bytes()
+                    + snapshot.hocon_graph.as_deref().map_or(0, hocon_graph::Projection::bytes)
                     + std::mem::size_of_val(snapshot.links.as_ref())
                     + snapshot
                         .interactive_links
