@@ -7,9 +7,12 @@ mod path;
 mod references;
 
 pub use material::material_value_context;
-pub use references::ReferenceTarget;
+pub use references::{ReferenceTarget, resolver};
 
-use std::time::Instant;
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use crate::syntax::{
     Analysis, Diagnostic, Highlight, HighlightError, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES,
@@ -22,6 +25,8 @@ type Syntax = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
 pub struct HoconAnalysis {
     syntax: Syntax,
     references: Vec<ReferenceTarget>,
+    dependencies: Vec<PathBuf>,
+    needs_graph: bool,
 }
 
 impl std::ops::Deref for HoconAnalysis {
@@ -44,7 +49,32 @@ impl HoconAnalysis {
     }
 
     pub fn bytes(&self) -> usize {
-        self.syntax.bytes() + self.references.capacity() * size_of::<ReferenceTarget>()
+        self.syntax.bytes()
+            + self.references.capacity() * size_of::<ReferenceTarget>()
+            + self.dependencies.capacity() * size_of::<PathBuf>()
+            + self
+                .dependencies
+                .iter()
+                .map(|path| path.capacity())
+                .sum::<usize>()
+    }
+
+    /// Синтаксически подтверждены и импорты, и подстановки.
+    pub fn needs_graph(&self) -> bool {
+        self.needs_graph
+    }
+
+    /// Проверенные и запрошенные локальные зависимости в рамках корня сборки.
+    pub fn dependencies(&self) -> &[PathBuf] {
+        &self.dependencies
+    }
+
+    /// None означает объявление в том же снимке документа.
+    pub fn reference_document(&self, target: &ReferenceTarget) -> Option<&Path> {
+        usize::from(target.document())
+            .checked_sub(1)
+            .and_then(|i| self.dependencies.get(i))
+            .map(PathBuf::as_path)
     }
 
     pub fn project_visuals(&self, before: &str, after: &str) -> Option<Self> {
@@ -75,6 +105,8 @@ impl HoconAnalysis {
             .map(|syntax| Self {
                 syntax,
                 references: Vec::new(),
+                dependencies: Vec::new(),
+                needs_graph: false,
             })
     }
 }
@@ -137,6 +169,10 @@ pub enum HoconDiagnosticReason {
 /// Проверяет единственный снимок текста, не создавая дерево значений. Никаких
 /// операций с окружением, другими файлами или сетью, даже для include.
 pub fn analyze(source: &str) -> HoconAnalysis {
+    analyze_with(source, None)
+}
+
+fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAnalysis {
     if source.len() > MAX_SOURCE_BYTES {
         return limited();
     }
@@ -193,9 +229,30 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         .map(|token| token.range())
         .chain(parsed.recovered)
         .collect();
+    let graph_start = Instant::now();
     let references = complete
-        .then(|| parsed.references?.finish(source, &lexical.tokens, deadline))
+        .then(|| {
+            let local = parsed.references?;
+            result.needs_graph = local.needs_graph();
+            if let Some(input) = graph.as_mut() {
+                resolver::resolve(
+                    input,
+                    local,
+                    source,
+                    &lexical.tokens,
+                    deadline,
+                    &mut result.dependencies,
+                )
+            } else {
+                local.finish(source, &lexical.tokens, deadline)
+            }
+        })
         .flatten();
+    let deadline = if graph.is_some() && result.needs_graph {
+        deadline + graph_start.elapsed()
+    } else {
+        deadline
+    };
     for token in lexical.tokens {
         if let Some(kind) = token.style {
             if lexical.spans.len() == MAX_HIGHLIGHTS {
