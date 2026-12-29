@@ -926,3 +926,7 @@ mod refine_tests {
 
 mod safety;
 pub(super) use safety::optimize as safety_optimize;
+
+#[path = "repair/straight_all.rs"]
+mod straight_all;
+pub(super) use straight_all::improve as straighten_connections;

@@ -138,6 +138,7 @@ pub fn layout<F: Fn() -> bool>(
         }
         port_clarity::improve(&mut board, edges, &cancelled)?;
         clarify_routes(&mut board, edges, &cancelled)?;
+        repair::straighten_connections(&mut board, edges, &cancelled)?;
         return Ok(board);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
