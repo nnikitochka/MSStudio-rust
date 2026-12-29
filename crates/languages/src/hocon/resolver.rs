@@ -1,0 +1,354 @@
+//! Локальный структурный граф HOCON: никаких чтений ФС, сети или окружения.
+//! Хранилище проекта поставляет только явно запрошенные снимки внутри одной сборки.
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use super::{Builder, Definition, Field, Node, ReferenceTarget, path, widen};
+use crate::{
+    hocon::{HoconAnalysis, HoconDiagnostic, lexer::Token},
+    syntax::{MAX_HIGHLIGHTS, MAX_SOURCE_BYTES},
+};
+#[path = "resolver/facts.rs"]
+mod facts;
+pub use facts::{DocumentFacts, FACTS_VERSION, parse_facts};
+use facts::{Event, Local};
+
+const MAX_DOCUMENTS: usize = 64;
+const MAX_INCLUSIONS: usize = 512;
+const MAX_DEPTH: usize = 32;
+// Бюджет применяется к каждому разворачиванию, а не только к уникальным файлам.
+const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Вызывающий код предпочтительно поставляет сохранённый индекс совпадающей версии.
+/// Missing — точно нет файла. Ошибка чтения, небезопасный путь и неподдерживаемый
+/// источник не доказывают отсутствия объявления.
+pub enum Load {
+    Facts(Arc<DocumentFacts>),
+    Text(Arc<str>),
+    Missing,
+    Unknown,
+}
+type Loader<'a> = dyn FnMut(&Path, usize) -> Load + 'a;
+
+pub(in crate::hocon) struct Input<'a> {
+    path: &'a Path,
+    load: &'a mut Loader<'a>,
+}
+
+pub fn analyze(
+    root_relative: &Path,
+    source: &str,
+    mut load: impl FnMut(&Path, usize) -> Load,
+) -> HoconAnalysis {
+    crate::hocon::analyze_with(
+        source,
+        Some(Input {
+            path: root_relative,
+            load: &mut load,
+        }),
+    )
+}
+
+type References = (Vec<ReferenceTarget>, Vec<HoconDiagnostic>);
+
+pub(in crate::hocon) fn resolve(
+    input: &mut Input<'_>,
+    local: Builder,
+    source: &str,
+    tokens: &[Token],
+    deadline: Instant,
+    dependencies: &mut Vec<PathBuf>,
+) -> Option<References> {
+    if !local.needs_graph() || !root_path_ok(input.path) {
+        return local.finish(source, tokens, deadline);
+    }
+    let facts = facts::from_builder(local, source, tokens, deadline)?;
+    let mut graph = Graph {
+        load: input.load,
+        root: input.path,
+        deadline,
+        dependencies,
+        sources: Vec::new(),
+        stack: vec![0],
+        occurrences: 0,
+        expanded_bytes: 0,
+        index: Builder::default(),
+        addresses: Vec::new(),
+        root_fields: BTreeMap::new(),
+    };
+    graph.expand(&facts, 0, 0)?;
+    graph.finish(&facts)
+}
+
+#[derive(Clone)]
+enum Source {
+    Ready(Arc<DocumentFacts>),
+    Missing,
+    Unknown,
+}
+struct Address {
+    document: u16,
+    range: Range<u32>,
+}
+struct Graph<'a> {
+    load: &'a mut Loader<'a>,
+    root: &'a Path,
+    deadline: Instant,
+    dependencies: &'a mut Vec<PathBuf>,
+    sources: Vec<Source>,
+    stack: Vec<u16>,
+    occurrences: usize,
+    expanded_bytes: usize,
+    // Единственный порядок для всех операций, физический адрес хранится отдельно.
+    index: Builder,
+    addresses: Vec<Address>,
+    root_fields: BTreeMap<u32, Field>,
+}
+
+impl Graph<'_> {
+    fn expand(&mut self, facts: &DocumentFacts, document: u16, scope: usize) -> Option<()> {
+        self.expanded_bytes = self.expanded_bytes.checked_add(facts.source_bytes())?;
+        if self.expanded_bytes > MAX_EXPANDED_BYTES || Instant::now() >= self.deadline {
+            return None;
+        }
+        let mut keys = vec![None; facts.names().len() + 1];
+        keys[0] = Some(scope);
+        for (i, event) in facts.events().iter().enumerate() {
+            if i % 128 == 0 && Instant::now() >= self.deadline {
+                return None;
+            }
+            match event {
+                Event::Define { key, range, shape } => {
+                    let k = usize::from(*key);
+                    let name = &facts.names()[k.checked_sub(1)?];
+                    let parent = keys[usize::from(name.parent)]?;
+                    let node = if let Some(node) = keys[k] {
+                        node
+                    } else if let Some(&node) = self.index.nodes[parent].children.get(&name.name) {
+                        node
+                    } else {
+                        let node = self.index.nodes.len();
+                        self.index.nodes.push(Node::default());
+                        self.index.nodes[parent]
+                            .children
+                            .insert(name.name.clone(), node);
+                        node
+                    };
+                    keys[k] = Some(node);
+                    let pos = self.address(document, range.clone())?;
+                    let definitions = &mut self.index.nodes[node].definitions;
+                    if document == 0 {
+                        self.root_fields.insert(
+                            range.start,
+                            Field {
+                                node,
+                                index: definitions.len(),
+                            },
+                        );
+                    }
+                    definitions.push(Definition {
+                        range: pos..pos + 1,
+                        shape: *shape,
+                        after_replacement: 0,
+                        after_opaque: None,
+                    });
+                }
+                Event::Include {
+                    scope,
+                    required,
+                    resource,
+                    ..
+                } => {
+                    let target = keys[usize::from(*scope)]?;
+                    self.include(document, target, resource, *required)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn address(&mut self, document: u16, range: Range<u32>) -> Option<u32> {
+        if self.addresses.len() >= MAX_HIGHLIGHTS {
+            return None;
+        }
+        let order = self.addresses.len() as u32;
+        self.addresses.push(Address { document, range });
+        Some(order)
+    }
+
+    fn opaque(&mut self, scope: usize) -> Option<()> {
+        let marker = self.address(0, 0..0)?;
+        self.index.nodes[scope].includes.push(marker);
+        Some(())
+    }
+
+    fn include(
+        &mut self,
+        document: u16,
+        scope: usize,
+        resource: &Local,
+        required: bool,
+    ) -> Option<()> {
+        self.occurrences += 1;
+        if self.occurrences > MAX_INCLUSIONS {
+            return None;
+        }
+        let from = if document == 0 {
+            self.root
+        } else {
+            &self.dependencies[usize::from(document) - 1]
+        };
+        let Some(local) = local_path(from, resource) else {
+            return self.opaque(scope);
+        };
+        // ConfigFactory.parse{File,Resources}AnySyntax: при отсутствии суффикса
+        // conf > json > properties. Если не понимаем нижний формат, он не скрывает
+        // доказанное более позднее определение, но и не вызывает ложную ошибку.
+        let ext = local.extension().and_then(|e| e.to_str());
+        let exact = matches!(ext, Some("conf" | "hocon" | "json" | "properties"));
+        let mut present = false;
+        for suffix in if exact {
+            &[""][..]
+        } else {
+            &[".properties", ".json", ".conf"][..]
+        } {
+            let path = if suffix.is_empty() {
+                local.clone()
+            } else {
+                let mut p = local.clone().into_os_string();
+                p.push(suffix);
+                PathBuf::from(p)
+            };
+            if path == self.root {
+                self.opaque(scope)?;
+                present = true;
+                continue;
+            }
+            let (id, source) = self.fetch(path)?;
+            match source {
+                Source::Missing => {}
+                Source::Unknown => {
+                    self.opaque(scope)?;
+                    present = true;
+                }
+                Source::Ready(facts) => {
+                    present = true;
+                    if self.stack.len() >= MAX_DEPTH || self.stack.contains(&id) {
+                        self.opaque(scope)?;
+                    } else {
+                        self.stack.push(id);
+                        self.expand(&facts, id, scope)?;
+                        self.stack.pop();
+                    }
+                }
+            }
+        }
+        if !present && (required || matches!(resource, Local::Sibling(_))) {
+            // required исчез; у bare include возможен classpath fallback.
+            self.opaque(scope)?;
+        }
+        Some(())
+    }
+
+    fn fetch(&mut self, path: PathBuf) -> Option<(u16, Source)> {
+        if let Some(i) = self.dependencies.iter().position(|p| p == &path) {
+            return Some((i as u16 + 1, self.sources[i].clone()));
+        }
+        if self.dependencies.len() >= MAX_DOCUMENTS || Instant::now() >= self.deadline {
+            return None;
+        }
+        let budget = MAX_SOURCE_BYTES.min(MAX_EXPANDED_BYTES.saturating_sub(self.expanded_bytes));
+        let properties = path.extension().is_some_and(|ext| ext == "properties");
+        let source = match (self.load)(&path, budget) {
+            Load::Facts(facts) if !properties && facts.source_bytes() <= budget => {
+                Source::Ready(facts)
+            }
+            Load::Text(text) if !properties && text.len() <= budget => {
+                facts::parse_before(&text, self.deadline)
+                    .map(|facts| Source::Ready(Arc::new(facts)))
+                    .unwrap_or(Source::Unknown)
+            }
+            Load::Missing => Source::Missing,
+            _ => Source::Unknown,
+        };
+        self.dependencies.push(path);
+        self.sources.push(source.clone());
+        Some((self.dependencies.len() as u16, source))
+    }
+
+    fn finish(mut self, facts: &DocumentFacts) -> Option<References> {
+        self.index.prepare();
+        let mut targets = Vec::new();
+        let mut diagnostics = Vec::new();
+        for query in facts.queries() {
+            if Instant::now() >= self.deadline {
+                return None;
+            }
+            let parts: Vec<_> = query
+                .parts
+                .iter()
+                .map(|p| path::Segment {
+                    name: p.name.clone(),
+                    range: widen(&p.range),
+                })
+                .collect();
+            let owner = query
+                .owner_at
+                .and_then(|at| self.root_fields.get(&at).copied());
+            self.index.collect(
+                &parts,
+                owner,
+                query.optional,
+                |range| {
+                    query
+                        .parts
+                        .iter()
+                        .any(|p| p.range.start as usize == range.start && p.selectable)
+                },
+                &mut targets,
+                &mut diagnostics,
+            )?;
+        }
+        for target in &mut targets {
+            let address = self.addresses.get(target.declaration.start as usize)?;
+            target.declaration = address.range.clone();
+            target.document = address.document;
+        }
+        Some((targets, diagnostics))
+    }
+}
+
+fn root_path_ok(root: &Path) -> bool {
+    !root.as_os_str().is_empty() && root.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn local_path(from: &Path, resource: &Local) -> Option<PathBuf> {
+    let (parent, raw) = match resource {
+        Local::File(raw) => (Path::new(""), raw),
+        Local::Sibling(raw) => (from.parent()?, raw),
+        Local::External => return None,
+    };
+    if raw.is_empty() || raw.len() > 4096 || raw.starts_with('/') || raw.contains(['\\', ':', '\0'])
+    {
+        return None;
+    }
+    let mut path = parent.to_owned();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(name) if !name.eq_ignore_ascii_case(".msstudio") => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if path.pop() => {}
+            _ => return None,
+        }
+    }
+    root_path_ok(&path).then_some(path)
+}
+
+#[cfg(test)]
+#[path = "resolver/tests.rs"]
+mod tests;

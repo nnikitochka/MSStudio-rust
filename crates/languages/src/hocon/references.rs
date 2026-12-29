@@ -6,15 +6,24 @@ use std::{collections::BTreeMap, ops::Range, time::Instant};
 use super::{HoconDiagnostic, HoconDiagnosticKind, lexer::Token, path};
 use crate::syntax::MAX_HIGHLIGHTS;
 
+// Разрешение проекта использует те же правила выбора объявления, что локальный индекс.
+#[path = "resolver.rs"]
+pub mod resolver;
+
 const MAX_MISSING: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct ReferenceTarget {
+    document: u16,
     source: Range<u32>,
     declaration: Range<u32>,
 }
 
 impl ReferenceTarget {
+    pub(super) fn document(&self) -> u16 {
+        self.document
+    }
+
     pub fn source(&self) -> Range<usize> {
         widen(&self.source)
     }
@@ -32,7 +41,7 @@ fn narrow(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Shape {
     Object,
     Leaf,
@@ -67,7 +76,21 @@ struct Pending {
     optional: bool,
 }
 
+pub(super) enum Resource {
+    Sibling(Range<usize>),
+    File(Range<usize>),
+    External,
+}
+
+struct Import {
+    offset: u32,
+    scope: usize,
+    required: bool,
+    resource: Resource,
+}
+
 pub(super) struct Builder {
+    imports: Vec<Import>,
     nodes: Vec<Node>,
     pending: Vec<Pending>,
     entries: usize,
@@ -77,6 +100,7 @@ impl Default for Builder {
     fn default() -> Self {
         Self {
             nodes: vec![Node::default()],
+            imports: Vec::new(),
             pending: Vec::new(),
             entries: 0,
         }
@@ -133,8 +157,20 @@ impl Builder {
         self.nodes[field.node].definitions[field.index].shape = shape;
     }
 
-    pub(super) fn include(&mut self, scope: usize, offset: usize) {
+    pub(super) fn include(
+        &mut self,
+        scope: usize,
+        offset: usize,
+        required: bool,
+        resource: Resource,
+    ) {
         self.nodes[scope].includes.push(offset as u32);
+        self.imports.push(Import {
+            scope,
+            offset: offset as u32,
+            required,
+            resource,
+        });
     }
 
     pub(super) fn reference(&mut self, tokens: Range<usize>, owner: Option<Field>, optional: bool) {
@@ -151,6 +187,33 @@ impl Builder {
         tokens: &[Token],
         deadline: Instant,
     ) -> Option<(Vec<ReferenceTarget>, Vec<HoconDiagnostic>)> {
+        self.prepare();
+        let mut targets = Vec::new();
+        let mut diagnostics = Vec::new();
+        for pending in &self.pending {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(path) = path::segments(source, &tokens[pending.tokens.clone()]) else {
+                continue;
+            };
+            self.collect(
+                &path,
+                pending.owner,
+                pending.optional,
+                |range| !source[range.clone()].contains(['\r', '\n']),
+                &mut targets,
+                &mut diagnostics,
+            )?;
+        }
+        Some((targets, diagnostics))
+    }
+
+    pub(super) fn needs_graph(&self) -> bool {
+        !self.imports.is_empty() && !self.pending.is_empty()
+    }
+
+    fn prepare(&mut self) {
         for node in &mut self.nodes {
             let mut cutoff = 0;
             let mut opaque = None;
@@ -167,58 +230,60 @@ impl Builder {
                 }
             }
         }
-        let mut targets = Vec::new();
-        let mut diagnostics = Vec::new();
-        for pending in &self.pending {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            let Some(path) = path::segments(source, &tokens[pending.tokens.clone()]) else {
-                continue;
-            };
-            let (resolved, missing) = self.resolve(&path, pending.owner);
-            if let Some(last) = resolved.last() {
-                let anchor = last.selected.range.start;
-                for (i, (part, resolved)) in path.iter().zip(&resolved).enumerate() {
-                    let range = part.range.clone();
-                    if range.is_empty() || source[range.clone()].contains(['\r', '\n']) {
-                        continue;
-                    }
-                    let declaration = if i + 1 == path.len() {
-                        resolved.selected
-                    } else {
-                        // Точный суффикс определяет, к какому объявлению
-                        // общего dotted-префикса нужен переход.
-                        let end = resolved
-                            .visible
-                            .partition_point(|item| item.range.start <= anchor);
-                        resolved
-                            .visible
-                            .get(end.saturating_sub(1))
-                            .unwrap_or(resolved.selected)
-                    };
-                    if targets.len() >= MAX_HIGHLIGHTS {
-                        return None;
-                    }
-                    targets.push(ReferenceTarget {
-                        source: narrow(range),
-                        declaration: declaration.range.clone(),
-                    });
+    }
+
+    fn collect(
+        &self,
+        path: &[path::Segment],
+        owner: Option<Field>,
+        optional: bool,
+        selectable: impl Fn(&Range<usize>) -> bool,
+        targets: &mut Vec<ReferenceTarget>,
+        diagnostics: &mut Vec<HoconDiagnostic>,
+    ) -> Option<()> {
+        let (resolved, missing) = self.resolve(path, owner);
+        if let Some(last) = resolved.last() {
+            let anchor = last.selected.range.start;
+            for (i, (part, resolved)) in path.iter().zip(&resolved).enumerate() {
+                let range = part.range.clone();
+                if range.is_empty() || !selectable(&range) {
+                    continue;
                 }
-            }
-            if let Some(index) = missing
-                && !pending.optional
-                && !conventional_environment_name(&path)
-                && diagnostics.len() < MAX_MISSING
-            {
-                diagnostics.push(HoconDiagnostic {
-                    range: path[index].range.start..path.last()?.range.end,
-                    kind: HoconDiagnosticKind::UnresolvedReference,
-                    reason: None,
+                let declaration = if i + 1 == path.len() {
+                    resolved.selected
+                } else {
+                    // Точный суффикс определяет, к какому объявлению
+                    // общего dotted-префикса нужен переход.
+                    let end = resolved
+                        .visible
+                        .partition_point(|item| item.range.start <= anchor);
+                    resolved
+                        .visible
+                        .get(end.saturating_sub(1))
+                        .unwrap_or(resolved.selected)
+                };
+                if targets.len() >= MAX_HIGHLIGHTS {
+                    return None;
+                }
+                targets.push(ReferenceTarget {
+                    document: 0,
+                    source: narrow(range),
+                    declaration: declaration.range.clone(),
                 });
             }
         }
-        Some((targets, diagnostics))
+        if let Some(index) = missing
+            && !optional
+            && !conventional_environment_name(path)
+            && diagnostics.len() < MAX_MISSING
+        {
+            diagnostics.push(HoconDiagnostic {
+                range: path[index].range.start..path.last()?.range.end,
+                kind: HoconDiagnosticKind::UnresolvedReference,
+                reason: None,
+            });
+        }
+        Some(())
     }
 
     fn resolve<'a>(
