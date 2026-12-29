@@ -74,7 +74,7 @@ fn endpoints(r: &Route, e: LayoutEdge) -> [(usize, WorldPoint); 2] {
     ]
 }
 
-fn clear_spacing(board: &BoardLayout, edges: &[LayoutEdge], changed: &[usize]) -> bool {
+pub(super) fn clear_spacing(board: &BoardLayout, edges: &[LayoutEdge], changed: &[usize]) -> bool {
     for &i in changed {
         let route = &board.routes[i];
         for (j, other) in board.routes.iter().enumerate().filter(|(j, _)| *j != i) {

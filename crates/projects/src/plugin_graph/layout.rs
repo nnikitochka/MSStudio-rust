@@ -3,12 +3,14 @@
 mod alternatives;
 mod channels;
 mod crossing_candidate;
+mod cycles;
 mod direct;
 mod elastic;
 mod hub;
 mod layers;
 mod ordering;
 mod pocket;
+mod port_clarity;
 mod ports;
 mod quality;
 mod repair;
@@ -112,18 +114,21 @@ pub fn layout<F: Fn() -> bool>(
     if result.validate(node_count, edges) {
         let v11 = crossing_candidate::improve(&topology, edges, result, &cancelled)?;
         let mut board = crossing_candidate::improve_free(&topology, edges, v11, &cancelled)?;
-        // Планарные, малые и предельные графы не оплачивают дополнительные
-        // проходы. В частности, компактные карты выбранного плагина не меняются.
-        if !(24..=96).contains(&node_count)
-            || edges.len() > 192
-            || quality::measure(board.routes.iter()).crossings() < 8
+        // Большую укладку пересчитываем только при заметном переплетении.
+        // У небольшого или планарного графа могут совпасть порты на разных
+        // сторонах карточки — для него достаточно лёгкой проверки портов.
+        if (24..=96).contains(&node_count)
+            && edges.len() <= 192
+            && quality::measure(board.routes.iter()).crossings() >= 8
         {
-            return Ok(board);
+            board = crossing_candidate::improve_warm(&topology, edges, board, &cancelled)?;
+            pocket::refine(&mut board, edges, &cancelled)?;
+            repair::improve(&mut board, edges, &cancelled)?;
+            elastic::improve(&mut board, edges, &cancelled)?;
+            pocket::pendants(&mut board, edges, &cancelled)?;
+            repair::refine(&mut board, edges, &cancelled)?;
         }
-        board = crossing_candidate::improve_warm(&topology, edges, board, &cancelled)?;
-        pocket::refine(&mut board, edges, &cancelled)?;
-        repair::improve(&mut board, edges, &cancelled)?;
-        elastic::improve(&mut board, edges, &cancelled)?;
+        port_clarity::improve(&mut board, edges, &cancelled)?;
         return Ok(board);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная
@@ -188,6 +193,11 @@ fn build_layout(
                 (&mut hub_budget, &mut direct_budget, &mut alternative_budget),
                 cancelled,
             )?
+        } else {
+            size
+        };
+        let size = if shorten {
+            cycles::try_component(component, topology, edges, &mut result, size, cancelled)?
         } else {
             size
         };

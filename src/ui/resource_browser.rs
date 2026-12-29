@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use super::{
     Studio,
+    icons::glyph,
     scroll::{self, IslandScrollArea, panel_bottom_margin, tabs},
     tool_windows::Heading,
     widgets::{color, control_action, header_divider, section},
@@ -14,8 +15,8 @@ use super::{
 use crate::{
     localization::{Key, Localization},
     presentation::{
-        Action, Control, Icon, PanelId, ResourceAction, ResourceHandle, ResourcePreloadModel,
-        ResourcePreloadPhase, ResourceTab, ResourcesModel,
+        Action, Control, Icon, PanelId, ResourceAction, ResourceListRow, ResourcePreloadModel,
+        ResourcePreloadPhase, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
     },
     theme::metrics,
 };
@@ -24,8 +25,8 @@ const ROW: f32 = 26.;
 const INSET: f32 = 8.;
 const TAB_ROLE: &str = "resource-groups";
 
-fn row_id(handle: ResourceHandle) -> (&'static str, u64, u32) {
-    ("resource-row", handle.revision, handle.index)
+fn row_id(resource_id: &str) -> (&'static str, &str) {
+    ("resource-row", resource_id)
 }
 
 fn control(
@@ -349,199 +350,217 @@ impl Studio {
             }
             return;
         }
-        let expanded = model.selected_row.filter(|&index| {
-            model
-                .rows
-                .get(index)
-                .is_some_and(|row| Some(row.handle) == model.selected)
-        });
-        let extra = expanded.map_or(0, |_| model.variants.len().max(1));
-        let count = model.rows.len().saturating_add(extra);
-        area.show_island_rows(&mut list, ROW, count, |ui, rows| {
-            for virtual_index in rows {
-                let i = if let Some(selected) = expanded {
-                    if (selected + 1..=selected + extra).contains(&virtual_index) {
-                        self.resource_variant(ui, model, virtual_index - selected - 1, actions);
-                        continue;
+        area.show_island_rows(&mut list, ROW, model.list_len(), |ui, rows| {
+            for index in rows {
+                match model.list_row(index) {
+                    Some(ResourceListRow::Header(row)) => {
+                        self.resource_event(ui, model, row, index, actions);
                     }
-                    if virtual_index > selected + extra {
-                        virtual_index - extra
-                    } else {
-                        virtual_index
+                    Some(ResourceListRow::Variant(row, variant)) => {
+                        self.resource_variant(ui, model, row, variant, actions);
                     }
-                } else {
-                    virtual_index
-                };
-                let Some(row) = model.rows.get(i) else {
-                    break;
-                };
-                let (bounds, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-                if !bounds.is_positive() {
-                    continue;
-                }
-                let action_left = (bounds.right() - 2. * ROW).max(bounds.left());
-                let label_rect = bounds.with_max_x(action_left);
-                let response = ui.interact(
-                    label_rect,
-                    ui.make_persistent_id(row_id(row.handle)),
-                    Sense::click(),
-                );
-                let selected = model.selected == Some(row.handle);
-                response.widget_info(|| {
-                    eframe::egui::WidgetInfo::selected(
-                        eframe::egui::Role::Button,
-                        ui.is_enabled(),
-                        selected,
-                        row.id.as_ref(),
-                    )
-                });
-                if selected || response.hovered() {
-                    let fill = if selected {
-                        if model.active {
-                            self.palette.selection
-                        } else {
-                            self.palette.inactive_selection
-                        }
-                    } else {
-                        self.palette.row_hover
-                    };
-                    ui.painter()
-                        .rect_filled(bounds, metrics::CONTROL_RADIUS, color(fill));
-                }
-                if label_rect.width() > 8. {
-                    // Clipped galley avoids changing layout to fit a long namespace.
-                    let text = ui.painter().layout_no_wrap(
-                        row.id.to_string(),
-                        FontId::proportional(metrics::BODY_SIZE),
-                        color(if row.available {
-                            self.palette.primary
-                        } else {
-                            self.palette.muted
-                        }),
-                    );
-                    ui.painter()
-                        .with_clip_rect(label_rect.shrink2(vec2(4., 0.)).intersect(ui.clip_rect()))
-                        .galley(
-                            label_rect.left_center() + vec2(4., -text.size().y * 0.5),
-                            text,
-                            color(self.palette.primary),
-                        );
-                }
-                if response.clicked_by(eframe::egui::PointerButton::Primary) {
-                    response.request_focus();
-                }
-                if response.clicked() {
-                    actions.push(Action::Resource(ResourceAction::Select(row.handle)));
-                } else if response.has_focus() && !model.active {
-                    actions.push(Action::FocusPanel(PanelId::Resources));
-                }
-                if response.has_focus() && ui.is_enabled() {
-                    let target = ui.input_mut(|input| {
-                        if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowUp) {
-                            Some(i.saturating_sub(1))
-                        } else if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowDown) {
-                            Some((i + 1).min(model.rows.len() - 1))
-                        } else if input.consume_key(Modifiers::NONE, KeyboardKey::Home) {
-                            Some(0)
-                        } else if input.consume_key(Modifiers::NONE, KeyboardKey::End) {
-                            Some(model.rows.len() - 1)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(target) = target.filter(|&target| target != i) {
-                        let handle = model.rows[target].handle;
-                        actions.push(Action::Resource(ResourceAction::Select(handle)));
-                        let id = ui.make_persistent_id(row_id(handle));
-                        ui.memory_mut(|memory| memory.request_focus(id));
-                        ui.scroll_to_rect_animation(
-                            bounds
-                                .translate(vec2(0., (target as f32 - virtual_index as f32) * ROW)),
-                            None,
-                            ScrollAnimation::none(),
-                        );
-                    }
-                }
-                response.on_hover_text(row.id.as_ref());
-                let copy_rect = bounds
-                    .with_min_x(action_left)
-                    .with_max_x((action_left + ROW).min(bounds.right()));
-                let favorite_rect = bounds.with_min_x(copy_rect.right());
-                for (id, hit, spec) in [
-                    (
-                        "copy",
-                        copy_rect,
-                        control(
-                            Key::ResourcesCopyId,
-                            Icon::Copy,
-                            ResourceAction::CopyId(row.handle),
-                            false,
-                            true,
-                        ),
-                    ),
-                    (
-                        "favorite",
-                        favorite_rect,
-                        control(
-                            if row.favorite {
-                                Key::ResourcesFavoriteRemove
-                            } else {
-                                Key::ResourcesFavoriteAdd
-                            },
-                            Icon::Favorite,
-                            ResourceAction::ToggleFavorite(row.handle),
-                            row.favorite,
-                            true,
-                        ),
-                    ),
-                ] {
-                    if hit.width() >= 16. {
-                        actions.extend(control_action(
-                            ui,
-                            (id, row.handle.revision, row.handle.index),
-                            hit,
-                            spec,
-                            self.localization,
-                            self.palette,
-                            15.,
-                        ));
-                    }
+                    None => break,
                 }
             }
         });
+    }
+
+    fn resource_event(
+        &self,
+        ui: &mut Ui,
+        model: &ResourcesModel,
+        row: &ResourceRow,
+        virtual_index: usize,
+        actions: &mut Vec<Action>,
+    ) {
+        let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        if !bounds.is_positive() {
+            return;
+        }
+        let action_left = (bounds.right() - 2. * ROW).max(bounds.left());
+        let label_rect = bounds.with_max_x(action_left);
+        let response = ui.interact(
+            label_rect,
+            ui.make_persistent_id(row_id(&row.id)),
+            Sense::click(),
+        );
+        let selected = model.selected == Some(row.handle);
+        let event_index = row.handle.index as usize;
+        response.widget_info(|| {
+            eframe::egui::WidgetInfo::selected(
+                eframe::egui::Role::Button,
+                ui.is_enabled(),
+                selected,
+                row.id.as_ref(),
+            )
+        });
+        if selected || response.hovered() {
+            let fill = if selected {
+                if model.active {
+                    self.palette.selection
+                } else {
+                    self.palette.inactive_selection
+                }
+            } else {
+                self.palette.row_hover
+            };
+            ui.painter()
+                .rect_filled(bounds, metrics::CONTROL_RADIUS, color(fill));
+        }
+        if label_rect.width() > 18. {
+            let rgb = if row.unavailable.is_some() {
+                self.palette.muted
+            } else {
+                self.palette.primary
+            };
+            let painter = ui
+                .painter()
+                .with_clip_rect(label_rect.shrink2(vec2(2., 0.)).intersect(ui.clip_rect()));
+            glyph(
+                &painter,
+                if model.group_expanded(event_index) {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                label_rect.left_center() + vec2(9., 0.),
+                14.,
+                rgb,
+            );
+            let text = painter.layout_no_wrap(
+                row.id.to_string(),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(rgb),
+            );
+            painter.galley(
+                label_rect.left_center() + vec2(18., -text.size().y * 0.5),
+                text,
+                color(rgb),
+            );
+        }
+        if response.clicked_by(eframe::egui::PointerButton::Primary) {
+            response.request_focus();
+        }
+        if response.clicked() {
+            actions.push(Action::Resource(ResourceAction::ToggleGroup(row.handle)));
+        } else if response.has_focus() && !model.active {
+            actions.push(Action::FocusPanel(PanelId::Resources));
+        }
+        if response.has_focus() && ui.is_enabled() {
+            let target = ui.input_mut(|input| {
+                if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowUp) {
+                    Some(event_index.saturating_sub(1))
+                } else if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowDown) {
+                    Some((event_index + 1).min(model.rows.len() - 1))
+                } else if input.consume_key(Modifiers::NONE, KeyboardKey::Home) {
+                    Some(0)
+                } else if input.consume_key(Modifiers::NONE, KeyboardKey::End) {
+                    Some(model.rows.len() - 1)
+                } else {
+                    None
+                }
+            });
+            if target.is_some() {
+                // Egui уже запланировал геометрический переход в начале кадра.
+                // Оставляем ровно один шаг по собственному списку заголовков.
+                ui.memory_mut(|memory| memory.move_focus(eframe::egui::FocusDirection::None));
+            }
+            if let Some(target) = target.filter(|&target| target != event_index) {
+                let row = &model.rows[target];
+                actions.push(Action::Resource(ResourceAction::FocusEvent(row.handle)));
+                let id = ui.make_persistent_id(row_id(&row.id));
+                ui.memory_mut(|memory| memory.request_focus(id));
+                let target_index = model.header_index(target);
+                ui.scroll_to_rect_animation(
+                    bounds.translate(vec2(0., (target_index as f32 - virtual_index as f32) * ROW)),
+                    None,
+                    ScrollAnimation::none(),
+                );
+            }
+        }
+        response.on_hover_ui(|ui| {
+            ui.label(row.id.as_ref());
+            if let Some(reason) = row.unavailable {
+                ui.label(self.localization.text(reason));
+            }
+        });
+        let copy_rect = bounds
+            .with_min_x(action_left)
+            .with_max_x((action_left + ROW).min(bounds.right()));
+        let favorite_rect = bounds.with_min_x(copy_rect.right());
+        for (id, hit, spec) in [
+            (
+                "copy",
+                copy_rect,
+                control(
+                    Key::ResourcesCopyId,
+                    Icon::Copy,
+                    ResourceAction::CopyId(row.handle),
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "favorite",
+                favorite_rect,
+                control(
+                    if row.favorite {
+                        Key::ResourcesFavoriteRemove
+                    } else {
+                        Key::ResourcesFavoriteAdd
+                    },
+                    Icon::Favorite,
+                    ResourceAction::ToggleFavorite(row.handle),
+                    row.favorite,
+                    true,
+                ),
+            ),
+        ] {
+            if hit.width() >= 16. {
+                actions.extend(control_action(
+                    ui,
+                    (id, row.id.as_ref()),
+                    hit,
+                    spec,
+                    self.localization,
+                    self.palette,
+                    15.,
+                ));
+            }
+        }
     }
 
     fn resource_variant(
         &self,
         ui: &mut Ui,
         model: &ResourcesModel,
-        index: usize,
+        row: &ResourceRow,
+        variant: Option<&ResourceVariantRow>,
         actions: &mut Vec<Action>,
     ) {
-        let Some(handle) = model.selected else {
-            return;
-        };
         let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let bounds = bounds.with_min_x((bounds.left() + INSET).min(bounds.right()));
-        let Some(variant) = model.variants.get(index) else {
+        let Some(variant) = variant else {
+            let reason = row.unavailable.unwrap_or(Key::ResourcesEventNoRecording);
             let mut label = section(
                 ui,
-                "resource-variant-empty",
+                ("resource-variant-empty", row.id.as_ref()),
                 bounds,
                 Layout::left_to_right(Align::Center),
             );
-            label.add(
-                eframe::egui::Label::new(self.localization.text(Key::ResourcesVariantUnavailable))
-                    .truncate(),
-            );
+            label
+                .add(eframe::egui::Label::new(self.localization.text(reason)).truncate())
+                .on_hover_text(self.localization.text(reason));
             return;
         };
-        let active = model.playing == Some((handle, variant.index));
+        let active = model
+            .playing
+            .as_ref()
+            .is_some_and(|(event, index)| event == &row.id && *index == variant.index);
         let button = bounds.with_max_x((bounds.left() + ROW).min(bounds.right()));
         actions.extend(control_action(
             ui,
-            ("variant-play", handle.revision, handle.index, variant.index),
+            ("variant-play", row.id.as_ref(), variant.index),
             button,
             control(
                 if active {
@@ -561,7 +580,7 @@ impl Studio {
                 if active {
                     ResourceAction::Stop
                 } else {
-                    ResourceAction::Play(handle, variant.index)
+                    ResourceAction::Play(row.handle, variant.index)
                 },
                 active,
                 active || (variant.available && variant.playable && !model.loading),
@@ -574,12 +593,7 @@ impl Studio {
         if label_rect.is_positive() {
             let mut label = section(
                 ui,
-                (
-                    "variant-label",
-                    handle.revision,
-                    handle.index,
-                    variant.index,
-                ),
+                ("variant-label", row.id.as_ref(), variant.index),
                 label_rect,
                 Layout::left_to_right(Align::Center),
             );
@@ -590,7 +604,12 @@ impl Studio {
             }));
             label
                 .add(eframe::egui::Label::new(name).truncate())
-                .on_hover_text(variant.id.as_ref());
+                .on_hover_ui(|ui| {
+                    ui.label(variant.id.as_ref());
+                    if !variant.available {
+                        ui.label(self.localization.text(Key::ResourcesVariantUnavailable));
+                    }
+                });
         }
     }
 }

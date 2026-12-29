@@ -466,12 +466,12 @@ fn unsupported_or_ambiguous_contexts_are_never_completed() {
         "root:\n  - example<caret>: 1",
         "root:\n  {a<caret>: 1}",
         "root:\n  x: [1,\n    <caret>]",
-        "\"quoted\":\n  ex<caret>",
-        "\"quoted<caret>\": 1",
         "root: &anchor\n  ex<caret>",
         "root: !tag\n  ex<caret>",
         "root:\n  <<: *base\n  ex<caret>",
         "root:\n  a: 1\n  a: 2\n  ex<caret>",
+        "root:\n  a: 1\n  'a': 2\n  ex<caret>",
+        "root:\n  'a: b': 1\n  \"a: b\": 2\n  ex<caret>",
         "root:\n  a: 1\nroot:\n  ex<caret>",
         "root:\n  42<caret>: 1",
         "root:\n  true<caret>: 1",
@@ -483,6 +483,46 @@ fn unsupported_or_ambiguous_contexts_are_never_completed() {
         let (source, caret) = marked(input);
         assert_eq!(key_completion_context(&source, caret), None, "{input:?}");
     }
+}
+
+#[test]
+fn schema_key_context_preserves_direct_siblings_and_edited_key_identity() {
+    for input in [
+        "items:\n  sample:\n    existing: 1\n    <caret>\n    after: 2\n  other: 3",
+        "items:\n  sample:\n    existing: 1\n    ca<caret>ndidate: 9 # note\n    after: 2",
+        "items:\n  sample:\n    existing: 1\n    ca<caret>ndidate\n    after: 2",
+    ] {
+        let (source, caret) = marked(input);
+        let context = key_completion_context(&source, caret).unwrap();
+        assert_eq!(context.mapping_path, ["items", "sample"], "{input}");
+        assert_eq!(
+            context.present_keys,
+            [Cow::Borrowed("existing"), Cow::Borrowed("after")].into(),
+            "{input}"
+        );
+        assert!(context.catalog_eligible);
+    }
+    let (source, caret) = marked("items:\n  sample:\n    <caret>");
+    let context = key_completion_context(&source, caret).unwrap();
+    assert_eq!(context.mapping_path, ["items", "sample"]);
+    assert!(context.present_keys.is_empty());
+}
+
+#[test]
+fn schema_quotes_are_literal_without_expanding_catalog_context() {
+    let (source, caret) =
+        marked("items:\n  'quoted name':\n    'O''Brien: old': 1\n    \"sa<caret>mple\": 2");
+    let context = key_completion_context(&source, caret).unwrap();
+    assert_eq!(context.mapping_path, ["items", "quoted name"]);
+    assert_eq!(context.present_keys, [Cow::Borrowed("O'Brien: old")].into());
+    assert_eq!(context.prefix, "sa");
+    assert!(context.quoted);
+    assert!(!context.catalog_eligible);
+    assert_eq!(
+        schema_key_completion_prefix("'O''Br'", 6).as_deref(),
+        Some("O'Br")
+    );
+    assert!(schema_key_completion_prefix("new: ", 5).is_none());
 }
 
 #[test]

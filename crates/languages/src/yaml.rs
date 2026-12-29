@@ -11,7 +11,7 @@ mod validate;
 pub use completion::{
     YamlKeyCompletionContext, YamlMaterialValueContext, YamlValueCompletionContext,
     key_completion_context, material_value_context, resource_value_completion_prefix,
-    value_completion_context, value_completion_prefix,
+    schema_key_completion_prefix, value_completion_context, value_completion_prefix,
 };
 pub use reason::YamlDiagnosticReason;
 pub use scalars::{YamlScalarValue, scalar_values};

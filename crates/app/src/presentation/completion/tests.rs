@@ -445,3 +445,107 @@ fn material_plans_use_confirmed_context_in_each_config_format() {
         }
     }
 }
+
+#[test]
+fn schema_completion_lists_only_available_named_components_of_this_mapping() {
+    let manifest = Manifest::parse(
+        br#"{
+        "api_version":1,"id":"dev.components","file":["plugins","ExamplePlugin","config.yml"],
+        "rules":[
+            {"path":["items","*","size"],"constraint":{"type":"integer","min":1,"max":64}},
+            {"path":["items","*","action"],"constraint":{"type":"mapping"}},
+            {"path":["items","*","action","time"],"constraint":{"type":"number","min":0,"max":9}},
+            {"path":["items","special","action"],"constraint":{"type":"mapping"}},
+            {"path":["items","special","label"],"constraint":{"type":"string"}},
+            {"path":["items","*","*"],"constraint":{"type":"string"}},
+            {"path":["default","size"],"constraint":{"type":"integer","min":1,"max":64}}
+        ],
+        "key_completions":[{"path":["items"],"source":"bukkit_materials"}]
+    }"#,
+    )
+    .unwrap();
+    let provider = CompletionProvider::Extension(&manifest);
+    for (text, expected) in [
+        ("items:\n  ordinary:\n    |", &["size", "action"][..]),
+        ("items:\n  special:\n    |", &["size", "action", "label"]),
+        (
+            "items:\n  special:\n    'size': 1\n    |",
+            &["action", "label"],
+        ),
+        ("items:\n  special:\n    action:\n      |", &["time"]),
+        ("default:\n  |", &["size"]),
+        (
+            "items:\n  special:\n    si|ze: 1 # keep",
+            &["size", "action", "label"],
+        ),
+    ] {
+        let caret = text.find('|').unwrap();
+        let text = text.replace('|', "");
+        let plan = provider.plan(&text, caret).unwrap();
+        let CompletionSource::DeclaredKeys(keys) = plan.source else {
+            panic!("declared schema source");
+        };
+        assert_eq!(keys, expected, "{text}");
+        let items = CompletionItems::declared_keys(plan.range, plan.prefix, plan.needs_colon, keys);
+        let index = items.matching_indices()[0];
+        let (range, replacement) = items.replacement(index, caret, false).unwrap();
+        if text.contains("# keep") {
+            assert_eq!(&text[range], "size");
+            assert_eq!(replacement, "size");
+        } else {
+            assert_eq!(range, caret..caret);
+            assert_eq!(replacement, format!("{}: ", expected[0]));
+        }
+    }
+    let text = "items:\n  ";
+    assert!(matches!(
+        provider.plan(text, text.len()).unwrap().source,
+        CompletionSource::Materials { .. }
+    ));
+    for text in [
+        "unrelated:\n  ordinary:\n    ",
+        "items:\n  'quoted': 1\n  ",
+        "items:\n  ordinary: invalid\n    ",
+        "items:\n  ordinary:\n    action: 1\n    size: 2\n    ",
+    ] {
+        assert!(provider.plan(text, text.len()).is_none(), "{text:?}");
+    }
+}
+
+#[test]
+fn declared_keys_quote_exact_names_and_replace_whole_token() {
+    let manifest = Manifest::parse(
+        br#"{
+        "api_version":1,"id":"dev.keys","file":["plugins","ExamplePlugin","config.yml"],
+        "rules":[
+            {"path":["parent","true"],"constraint":{"type":"boolean"}},
+            {"path":["parent","O'Brien: # note"],"constraint":{"type":"string"}},
+            {"path":["parent","42"],"constraint":{"type":"string"}},
+            {"path":["parent","ON"],"constraint":{"type":"string"}}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let provider = CompletionProvider::Extension(&manifest);
+    for (marked, expected) in [
+        ("parent:\n  tr|ails", "parent:\n  'true': "),
+        ("parent:\n  4|2suffix", "parent:\n  '42': "),
+        ("parent:\n  o|nvalue", "parent:\n  'ON': "),
+        (
+            "parent:\n  \"O'B|ad\": 9 # preserve",
+            "parent:\n  'O''Brien: # note': 9 # preserve",
+        ),
+    ] {
+        let caret = marked.find('|').unwrap();
+        let mut text = marked.replace('|', "");
+        let plan = provider.plan(&text, caret).unwrap();
+        let CompletionSource::DeclaredKeys(keys) = plan.source else {
+            panic!("declared schema source");
+        };
+        let items = CompletionItems::declared_keys(plan.range, plan.prefix, plan.needs_colon, keys);
+        let index = items.matching_indices()[0];
+        let (range, insertion) = items.replacement(index, caret, false).unwrap();
+        text.replace_range(range, &insertion);
+        assert_eq!(text, expected);
+    }
+}

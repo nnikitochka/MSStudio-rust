@@ -8,6 +8,9 @@ const MAX_PROPOSALS: usize = 8192;
 const MAX_FREE_POSITIONS: usize = 256;
 // Верхняя оценка числа сравнений карточек и участков для всех перебираемых путей.
 const MAX_PATH_CHECKS: usize = 120_000_000;
+// Отдельный ограниченный бюджет для переноса небольших ветвей после перепрокладки.
+const MAX_PENDANT_PATH_CHECKS: usize = 36_000_000;
+const MAX_PENDANT_POSITIONS: usize = 768;
 use super::router::CARD_GAP;
 const TRACK_GAP: u32 = 6;
 const PORT_GAP: u32 = 8;
@@ -137,6 +140,9 @@ fn minlen(a: R, b: R) -> u32 {
 }
 impl Search<'_> {
     fn find(&self, budget: &mut usize) -> Option<(Score, Vec<P>)> {
+        self.find_hint(budget, None)
+    }
+    fn find_hint(&self, budget: &mut usize, hint: Option<(P, P)>) -> Option<(Score, Vec<P>)> {
         let r = self.cards[self.a];
         let t = self.cards[self.b];
         let mut best = None;
@@ -187,8 +193,22 @@ impl Search<'_> {
         };
         for i in 0..4 {
             for j in 0..4 {
-                let (a, b) = interval(r, i);
-                let (c, d) = interval(t, j);
+                let (mut a, mut b) = interval(r, i);
+                let (mut c, mut d) = interval(t, j);
+                if hint.is_some() {
+                    a -= 2;
+                    b += 2;
+                    c -= 2;
+                    d += 2;
+                }
+                let a0 = hint
+                    .map(|h| if i < 2 { h.0.y } else { h.0.x })
+                    .unwrap_or((a + b) / 2)
+                    .clamp(a, b);
+                let b0 = hint
+                    .map(|h| if j < 2 { h.1.y } else { h.1.x })
+                    .unwrap_or((c + d) / 2)
+                    .clamp(c, d);
                 if i ^ 1 == j {
                     let lo = max(a, c);
                     let hi = min(b, d);
@@ -196,6 +216,16 @@ impl Search<'_> {
                         let mid = (lo + hi) / 2;
                         let mut candidates = [
                             mid,
+                            if hint.is_some() {
+                                a0.clamp(lo, hi)
+                            } else {
+                                mid
+                            },
+                            if hint.is_some() {
+                                b0.clamp(lo, hi)
+                            } else {
+                                mid
+                            },
                             lo,
                             hi,
                             (lo + mid) / 2,
@@ -216,8 +246,16 @@ impl Search<'_> {
                     let p1 = pt(r, i, (a + b) / 2);
                     let p2 = pt(t, j, (c + d) / 2);
                     if out(p1, p2, i) && out(p2, p1, j) {
-                        for u in [(a + b) / 2, a, b] {
-                            for v in [(c + d) / 2, c, d] {
+                        for u in [(a + b) / 2, a, b, a0].into_iter().take(if hint.is_some() {
+                            4
+                        } else {
+                            3
+                        }) {
+                            for v in [(c + d) / 2, c, d, b0].into_iter().take(if hint.is_some() {
+                                4
+                            } else {
+                                3
+                            }) {
                                 let p = pt(r, i, u);
                                 let q = pt(t, j, v);
                                 let (u0, u1) = if i < 2 { (p.x, q.x) } else { (p.y, q.y) };
@@ -250,8 +288,8 @@ impl Search<'_> {
                     } else {
                         min(max(r.x + r.width / 2, c), d)
                     };
-                    let us = [x, (a + b) / 2, a, b];
-                    let vs = [y, (c + d) / 2, c, d];
+                    let us = [x, (a + b) / 2, a, b, a0];
+                    let vs = [y, (c + d) / 2, c, d, b0];
                     for (iu, &u) in us.iter().enumerate() {
                         if us[..iu].contains(&u) {
                             continue;
@@ -710,5 +748,439 @@ mod tests {
         assert_eq!(a.pair(Seg::new(P::new(0, 12), P::new(70, 12))), None);
         assert_eq!(a.pair(Seg::new(P::new(3, 0), P::new(3, 60))), None);
         assert_eq!(a.pair(Seg::new(P::new(40, 0), P::new(40, 60))), Some(1));
+    }
+}
+
+// Лист не удерживает своего единственного соседа на старом месте: рассматриваем
+// их как фрагмент с общими внешними связями. Длины между несвязанными карточками
+// не входят в оценку.
+fn vacant(c: R, cards: &[R], i: usize, fixed: impl Iterator<Item = Seg>, bounds: R) -> bool {
+    c.x >= 8
+        && c.y >= 8
+        && c.right() + 8 <= bounds.width
+        && c.bottom() + 8 <= bounds.height
+        && !cards.iter().enumerate().any(|(j, r)| {
+            j != i
+                && c.x < r.right() + CARD_GAP
+                && c.right() + CARD_GAP > r.x
+                && c.y < r.bottom() + CARD_GAP
+                && c.bottom() + CARD_GAP > r.y
+        })
+        && !fixed.into_iter().any(|s| s.blocks(c, 5))
+}
+fn adjacent(c: R, base: R) -> Vec<R> {
+    let mut rs = Vec::new();
+    for w in -4..=4 {
+        let x = c.x + (c.width - base.width) / 2 + w * (c.width + base.width - 32) / 8;
+        let y = c.y + (c.height - base.height) / 2 + w * (c.height + base.height - 32) / 8;
+        rs.extend([
+            R::new(x, c.y - CARD_GAP - base.height, base.width, base.height),
+            R::new(x, c.bottom() + CARD_GAP, base.width, base.height),
+            R::new(c.x - CARD_GAP - base.width, y, base.width, base.height),
+            R::new(c.right() + CARD_GAP, y, base.width, base.height),
+        ]);
+    }
+    rs.sort_by_key(|r| (r.x.abs_diff(base.x) + r.y.abs_diff(base.y), r.x, r.y));
+    rs.dedup();
+    rs
+}
+fn oldhint(p: &[P], forward: bool) -> (P, P) {
+    if forward {
+        (p[0], *p.last().unwrap())
+    } else {
+        (*p.last().unwrap(), p[0])
+    }
+}
+struct Pendant<'a> {
+    id: usize,
+    leaf: usize,
+    ids: &'a [usize],
+    near: &'a [usize],
+    leafedge: usize,
+}
+fn pendant_attempt(
+    m: Pendant<'_>,
+    edges: &[LayoutEdge],
+    board: &mut BoardLayout,
+    budget: &mut usize,
+    cancel: &impl Fn() -> bool,
+) -> bool {
+    let Pendant {
+        id,
+        leaf,
+        ids,
+        near,
+        leafedge,
+    } = m;
+    let base = board.cards[id];
+    let oldleaf = board.cards[leaf];
+    let old: Vec<_> = ids
+        .iter()
+        .chain(std::iter::once(&leafedge))
+        .map(|&i| (i, board.routes[i].points.clone()))
+        .collect();
+    let mut stat = vec![];
+    let mut used = vec![vec![]; board.cards.len()];
+    for (i, r) in board.routes.iter().enumerate() {
+        if ids.contains(&i) || i == leafedge {
+            continue;
+        }
+        stat.extend(segments(&r.points));
+        used[edges[i].source].push(r.points[0]);
+        used[edges[i].target].push(*r.points.last().unwrap());
+    }
+    let orig = oldscore(&old, &stat);
+    let origgap = ids
+        .iter()
+        .chain(std::iter::once(&leafedge))
+        .map(|&i| minlen(board.cards[edges[i].source], board.cards[edges[i].target]))
+        .sum::<u32>();
+    if origgap <= CARD_GAP as u32 * (ids.len() + 1) as u32 {
+        return false;
+    }
+    // Временно убираем лист вместе с его единственной стрелкой из поиска препятствий.
+    // Состояние карты восстанавливается до принятия кандидата; отмена не публикует его.
+    let dummy = R::new(-10000, -10000, 1, 1);
+    board.cards[leaf] = dummy;
+    let mut pos = adjacent(base, base)
+        .into_iter()
+        .map(|r| (r.x, r.y))
+        .collect::<Vec<_>>();
+    for &nid in near {
+        let r = board.cards[nid];
+        for gap in [CARD_GAP, 48, 80, 120, 160] {
+            for w in -4..=4 {
+                let x = r.x + (r.width - base.width) / 2 + w * (r.width + base.width - 32) / 8;
+                let y = r.y + (r.height - base.height) / 2 + w * (r.height + base.height - 32) / 8;
+                pos.extend([
+                    (x, r.y - gap - base.height),
+                    (x, r.bottom() + gap),
+                    (r.x - gap - base.width, y),
+                    (r.right() + gap, y),
+                ]);
+            }
+        }
+    }
+    for dx in -18..=18 {
+        for dy in -12..=12 {
+            pos.push((base.x + dx * 16, base.y + dy * 12));
+        }
+    }
+    pockets(&mut pos, id, near, board, &stat);
+    pos.sort_unstable();
+    pos.dedup();
+    pos.sort_by_cached_key(|&(x, y)| {
+        let r = R::new(x, y, base.width, base.height);
+        let ls = near.iter().map(|&nb| minlen(r, board.cards[nb]));
+        (ls.clone().sum::<u32>(), ls.max().unwrap_or(0), x, y)
+    });
+    let base_global = super::quality::measure(board.routes.iter());
+    type PendantCandidate = ((u32, u32, Score), R, R, Vec<(usize, Vec<P>)>);
+    let mut best: Option<PendantCandidate> = None;
+    let mut work = 0;
+    for (x, y) in pos {
+        if *budget == 0 || (work % 16 == 0 && cancel()) {
+            break;
+        }
+        let c = R::new(x, y, base.width, base.height);
+        let lb = CARD_GAP as u32
+            + near
+                .iter()
+                .map(|&nb| minlen(c, board.cards[nb]))
+                .sum::<u32>();
+        if lb >= orig.length || lb > origgap {
+            break;
+        }
+        if !vacant(c, &board.cards, id, stat.iter().copied(), board.bounds) {
+            continue;
+        }
+        if work >= MAX_PENDANT_POSITIONS {
+            break;
+        }
+        work += 1;
+        board.cards[id] = c;
+        let mut chosen = vec![];
+        let mut added = vec![];
+        let mut ports = vec![];
+        let mut other_ports = vec![];
+        let mut sc = Score::default();
+        for (&i, &nb) in ids.iter().zip(near) {
+            let mut used_target = used[nb].clone();
+            used_target.extend(
+                other_ports
+                    .iter()
+                    .filter_map(|&(j, p)| (j == nb).then_some(p)),
+            );
+            let search = Search {
+                cards: &board.cards,
+                a: id,
+                b: nb,
+                stat: &stat,
+                new: &added,
+                useda: &ports,
+                usedb: &used_target,
+            };
+            if let Some((q, mut p)) = search.find_hint(
+                budget,
+                Some(oldhint(&board.routes[i].points, edges[i].source == id)),
+            ) {
+                sc.add(q);
+                added.extend(segments(&p));
+                ports.push(p[0]);
+                other_ports.push((nb, *p.last().unwrap()));
+                if edges[i].source != id {
+                    p.reverse()
+                };
+                chosen.push((i, p));
+            } else {
+                break;
+            }
+        }
+        if chosen.len() != ids.len()
+            || sc.cross > orig.cross
+            || sc.length + CARD_GAP as u32 >= orig.length
+        {
+            continue;
+        }
+        for lr in adjacent(c, oldleaf) {
+            if !vacant(
+                lr,
+                &board.cards,
+                leaf,
+                stat.iter().chain(added.iter()).copied(),
+                board.bounds,
+            ) {
+                continue;
+            }
+            board.cards[leaf] = lr;
+            let search = Search {
+                cards: &board.cards,
+                a: id,
+                b: leaf,
+                stat: &stat,
+                new: &added,
+                useda: &ports,
+                usedb: &[],
+            };
+            if let Some((q, mut p)) = search.find(budget) {
+                let mut s = sc;
+                s.add(q);
+                let gap = ids
+                    .iter()
+                    .chain(std::iter::once(&leafedge))
+                    .map(|&i| minlen(board.cards[edges[i].source], board.cards[edges[i].target]))
+                    .sum::<u32>();
+                // Среди допустимых улучшений отдаём приоритет близости реально связанных карточек.
+                let k = (s.cross, gap, s);
+                if s.cross <= orig.cross
+                    && s.length < orig.length
+                    && gap < origgap
+                    && best.as_ref().is_none_or(|(q, ..)| k < *q)
+                {
+                    if edges[leafedge].source != id {
+                        p.reverse()
+                    }
+                    let mut complete = chosen.clone();
+                    complete.push((leafedge, p));
+                    // Проверяем все метрики до выбора кандидата, чтобы не выбросить второй допустимый вариант.
+                    for (i, p) in &complete {
+                        board.routes[*i].points = p.clone();
+                    }
+                    if super::quality::measure(board.routes.iter()).improves_ref(&base_global)
+                        && board.validate(board.cards.len(), edges)
+                    {
+                        best = Some((k, c, lr, complete));
+                    }
+                    for (i, p) in &old {
+                        board.routes[*i].points = p.clone();
+                    }
+                }
+                board.cards[leaf] = dummy;
+                if q.cross == 0 && q.length == CARD_GAP as u32 {
+                    break;
+                }
+            } else {
+                board.cards[leaf] = dummy;
+            }
+        }
+    }
+    board.cards[id] = base;
+    board.cards[leaf] = oldleaf;
+    if let Some((_, c, lr, paths)) = best {
+        board.cards[id] = c;
+        board.cards[leaf] = lr;
+        for (i, p) in paths {
+            board.routes[i].points = p
+        }
+        true
+    } else {
+        false
+    }
+}
+pub(super) fn pendants(
+    board: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    cancel: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    if cancel() {
+        return Err(LayoutError::Cancelled);
+    }
+    let n = board.cards.len();
+    if !(24..=72).contains(&n)
+        || edges.len() > 128
+        || board
+            .routes
+            .iter()
+            .map(|r| r.points.len().saturating_sub(1))
+            .sum::<usize>()
+            > 320
+        || super::quality::measure(board.routes.iter()).crossings() < 8
+    {
+        return Ok(());
+    }
+    let mut inc = vec![vec![]; n];
+    let mut nb = vec![vec![]; n];
+    for (i, e) in edges.iter().enumerate() {
+        inc[e.source].push(i);
+        inc[e.target].push(i);
+        nb[e.source].push(e.target);
+        nb[e.target].push(e.source);
+    }
+    let mut budget = MAX_PENDANT_PATH_CHECKS;
+    let mut order: Vec<_> = (0..n)
+        .filter(|&i| {
+            (2..=6).contains(&inc[i].len())
+                && !nb[i].contains(&i)
+                && nb[i].iter().any(|&j| inc[j].len() == 1)
+        })
+        .collect();
+    order.sort_by_key(|&i| {
+        Reverse(
+            inc[i]
+                .iter()
+                .map(|&j| {
+                    segments(&board.routes[j].points)
+                        .map(|s| s.b - s.a)
+                        .sum::<i32>()
+                })
+                .sum::<i32>(),
+        )
+    });
+    for i in order {
+        if cancel() {
+            return Err(LayoutError::Cancelled);
+        }
+        if budget == 0 {
+            break;
+        }
+        if let Some(k) = nb[i].iter().position(|&j| inc[j].len() == 1) {
+            let l = nb[i][k];
+            let e = inc[i][k];
+            let (ids, near): (Vec<_>, Vec<_>) = inc[i]
+                .iter()
+                .copied()
+                .zip(nb[i].iter().copied())
+                .filter(|&(e2, _)| e2 != e)
+                .unzip();
+            pendant_attempt(
+                Pendant {
+                    id: i,
+                    leaf: l,
+                    ids: &ids,
+                    near: &near,
+                    leafedge: e,
+                },
+                edges,
+                board,
+                &mut budget,
+                cancel,
+            );
+        }
+    }
+    if cancel() {
+        Err(LayoutError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod pendant_tests {
+    use super::*;
+    #[test]
+    fn pendant_does_not_anchor_its_only_neighbour() {
+        let edges = [
+            LayoutEdge {
+                source: 0,
+                target: 1,
+            },
+            LayoutEdge {
+                source: 0,
+                target: 2,
+            },
+            LayoutEdge {
+                source: 0,
+                target: 3,
+            },
+            LayoutEdge {
+                source: 5,
+                target: 6,
+            },
+        ];
+        let mut board = BoardLayout {
+            cards: vec![
+                R::new(344, 390, 208, 60),
+                R::new(168, 306, 208, 60),
+                R::new(864, 434, 208, 60),
+                R::new(312, 978, 208, 60),
+                R::new(360, 508, 208, 60),
+                R::new(24, 1200, 208, 60),
+                R::new(862, 1200, 208, 60),
+            ],
+            routes: vec![
+                super::super::Route {
+                    edge: 0,
+                    points: vec![P::new(354, 390), P::new(354, 366)],
+                },
+                super::super::Route {
+                    edge: 1,
+                    points: vec![P::new(552, 442), P::new(864, 442)],
+                },
+                super::super::Route {
+                    edge: 2,
+                    points: vec![P::new(354, 450), P::new(354, 978)],
+                },
+                super::super::Route {
+                    edge: 3,
+                    points: vec![P::new(232, 1230), P::new(862, 1230)],
+                },
+            ],
+            bounds: R::new(0, 0, 1200, 1300),
+        };
+        assert!(board.validate(7, &edges));
+        let initial = super::super::quality::measure(board.routes.iter());
+        let orig = board.cards[2..].to_vec();
+        let mut budget = MAX_PENDANT_PATH_CHECKS;
+        assert!(pendant_attempt(
+            Pendant {
+                id: 0,
+                leaf: 1,
+                ids: &[1, 2],
+                near: &[2, 3],
+                leafedge: 0
+            },
+            &edges,
+            &mut board,
+            &mut budget,
+            &|| false
+        ));
+        assert_eq!(board.cards[2..], orig);
+        assert!(board.validate(7, &edges));
+        assert!(super::super::quality::measure(board.routes.iter()).improves(initial));
+        let len = segments(&board.routes[1].points)
+            .map(|s| s.b - s.a)
+            .sum::<i32>();
+        assert!(len < 312);
+        assert!(minlen(board.cards[0], board.cards[2]) < 312);
+        assert_eq!(minlen(board.cards[0], board.cards[1]), CARD_GAP as u32);
     }
 }

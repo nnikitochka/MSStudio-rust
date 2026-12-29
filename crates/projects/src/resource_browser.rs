@@ -225,23 +225,60 @@ fn musical_jingle(id: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaterTransition {
+    Enter,
+    Exit,
+}
+
+fn water_transition_event(id: &str) -> Option<WaterTransition> {
+    match id {
+        "minecraft:ambient.underwater.enter" => Some(WaterTransition::Enter),
+        "minecraft:ambient.underwater.exit" => Some(WaterTransition::Exit),
+        _ => None,
+    }
+}
+
+fn water_transition_leaf(name: &str) -> Option<WaterTransition> {
+    match name {
+        "minecraft/sounds/ambient/underwater/enter1.ogg"
+        | "minecraft/sounds/ambient/underwater/enter2.ogg"
+        | "minecraft/sounds/ambient/underwater/enter3.ogg" => Some(WaterTransition::Enter),
+        "minecraft/sounds/ambient/underwater/exit1.ogg"
+        | "minecraft/sounds/ambient/underwater/exit2.ogg"
+        | "minecraft/sounds/ambient/underwater/exit3.ogg" => Some(WaterTransition::Exit),
+        _ => None,
+    }
+}
+
+fn effect_recording(event: &str, name: &str, depth: usize) -> bool {
+    match (water_transition_event(event), water_transition_leaf(name)) {
+        // Это короткие переходы входа/выхода из воды, а не произвольное
+        // окружение. Разрешена только прямая запись своего события.
+        (Some(event), Some(leaf)) => depth == 0 && event == leaf,
+        (None, None) => effect_leaf(name),
+        _ => false,
+    }
+}
+
 fn effect_event(id: &str) -> bool {
     let Some(path) = id.strip_prefix("minecraft:") else {
         return false;
     };
     !forbidden(id)
         && !musical_jingle(id)
-        && [
-            "block.",
-            "entity.",
-            "item.",
-            "ui.",
-            "weather.",
-            "enchant.",
-            "particle.",
-        ]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+        && (water_transition_event(id).is_some()
+            || [
+                "block.",
+                "entity.",
+                "item.",
+                "ui.",
+                "weather.",
+                "enchant.",
+                "particle.",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix)))
 }
 
 fn effect_leaf(name: &str) -> bool {
@@ -253,29 +290,30 @@ fn effect_leaf(name: &str) -> bool {
     };
     !forbidden(path)
         && !musical_jingle(path)
-        && [
-            "block/",
-            "entity/",
-            "mob/",
-            "item/",
-            "random/",
-            "ui/",
-            "step/",
-            "dig/",
-            "damage/",
-            "weather/",
-            "fire/",
-            "liquid/",
-            "portal/",
-            "minecart/",
-            "ambient/weather/",
-            "fireworks/",
-            "tile/piston/",
-            "enchant/thorns/",
-            "enchant/soulspeed/",
-        ]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+        && (water_transition_leaf(name).is_some()
+            || [
+                "block/",
+                "entity/",
+                "mob/",
+                "item/",
+                "random/",
+                "ui/",
+                "step/",
+                "dig/",
+                "damage/",
+                "weather/",
+                "fire/",
+                "liquid/",
+                "portal/",
+                "minecart/",
+                "ambient/weather/",
+                "fireworks/",
+                "tile/piston/",
+                "enchant/thorns/",
+                "enchant/soulspeed/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix)))
 }
 
 fn asset_name(id: &str) -> Option<String> {
@@ -353,9 +391,10 @@ impl Resolver<'_> {
                 .get(&path)
                 .filter(|asset| valid_asset(asset))
                 .cloned();
-            let allowed = permitted && !excluded && effect_leaf(&path) && asset.is_some();
+            let recording = effect_recording(id, &path, depth);
+            let allowed = permitted && !excluded && recording && asset.is_some();
             let denied_only_as_imitation =
-                imitation_only && !excluded && effect_event(id) && effect_leaf(&path);
+                imitation_only && !excluded && effect_event(id) && recording;
             if !allowed
                 && !denied_only_as_imitation
                 && let Some(asset) = &asset
@@ -469,6 +508,98 @@ mod tests {
             hash: marker.to_string().repeat(40),
             size: 128,
         }
+    }
+
+    #[test]
+    fn direct_underwater_transitions_do_not_enable_other_ambient_sources() {
+        let objects = BTreeMap::from([
+            (
+                "minecraft/sounds/ambient/underwater/enter1.ogg".into(),
+                object('1'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/enter2.ogg".into(),
+                object('2'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/enter3.ogg".into(),
+                object('3'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/exit1.ogg".into(),
+                object('4'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/exit2.ogg".into(),
+                object('5'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/exit3.ogg".into(),
+                object('6'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/loop.ogg".into(),
+                object('7'),
+            ),
+        ]);
+        let parsed = catalog(
+            "26.2",
+            r#"{
+                "ambient.underwater.enter":{"sounds":["ambient/underwater/enter1","ambient/underwater/enter2","ambient/underwater/enter3"]},
+                "ambient.underwater.exit":{"sounds":["ambient/underwater/exit1","ambient/underwater/exit2","ambient/underwater/exit3"]},
+                "ambient.underwater.loop":{"sounds":["ambient/underwater/loop"]}
+            }"#,
+            &objects,
+            false,
+        ).unwrap();
+        for group in ["enter", "exit"] {
+            for index in 0..3 {
+                assert!(
+                    parsed
+                        .preview(&format!("minecraft:ambient.underwater.{group}"), index)
+                        .is_some()
+                );
+            }
+        }
+        assert!(
+            parsed
+                .preview("minecraft:ambient.underwater.loop", 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn underwater_transition_rejects_mismatched_streamed_or_aliased_recordings() {
+        let objects = BTreeMap::from([
+            (
+                "minecraft/sounds/ambient/underwater/enter1.ogg".into(),
+                object('1'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/exit1.ogg".into(),
+                object('2'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/exit2.ogg".into(),
+                object('3'),
+            ),
+            (
+                "minecraft/sounds/ambient/underwater/exit3.ogg".into(),
+                object('4'),
+            ),
+            ("minecraft/sounds/music/ambience.ogg".into(), object('4')),
+        ]);
+        let parsed = catalog(
+            "26.2",
+            r#"{
+                "ambient.underwater.enter":{"sounds":["ambient/underwater/enter1","ambient/underwater/exit1"]},
+                "ambient.underwater.exit":{"sounds":[{"name":"ambient/underwater/exit2","stream":true},"ambient/underwater/exit3"]},
+                "entity.example.alias":{"sounds":[{"name":"ambient.underwater.enter","type":"event"}]}
+            }"#,
+            &objects,
+            false,
+        ).unwrap();
+        assert!(parsed.events().iter().all(|event| !event.available()));
     }
 
     #[test]
