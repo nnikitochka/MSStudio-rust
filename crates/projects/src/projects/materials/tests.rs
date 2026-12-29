@@ -564,6 +564,13 @@ fn declared_dynamic_api_only_uses_exact_local_bytes_and_missing_class_is_unavail
     );
 }
 
+fn file_sha256(path: &Path) -> String {
+    Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn paperclip(root: &Path, properties: &[u8]) {
     write_jar(
         &root.join("server.jar"),
@@ -585,7 +592,7 @@ fn legacy_paperclip_reads_only_pinned_local_runtime_and_rechecks_cached_result()
     let relative = "cache/patched_1.16.5.jar";
     let jar = root.join(relative);
     api_jar(&jar, None, &["BOOK", "WOOD"]);
-    let digest = format!("{:X}", Sha256::digest(fs::read(&jar).unwrap()));
+    let digest = file_sha256(&jar).to_ascii_uppercase();
     let properties = format!("# fixture\r\nversion=1.16.5\r\npatchedHash={digest}\r\n");
     paperclip(&root, properties.as_bytes());
     let load = |root: &Path| resolve_with_policy(root, None, true, CatalogKind::Materials);
@@ -604,7 +611,7 @@ fn legacy_paperclip_reads_only_pinned_local_runtime_and_rechecks_cached_result()
     // Та же версия, но уже другие байты по тому же пути.
     api_jar(&jar, None, &["STONE"]);
     assert_eq!(load(&root), Err(MaterialError::InvalidSource));
-    let next = format!("{:x}", Sha256::digest(fs::read(&jar).unwrap()));
+    let next = file_sha256(&jar);
     let properties = format!("version=1.16.5\npatchedHash={next}\n");
     paperclip(&root, properties.as_bytes());
     assert_eq!(load(&root).unwrap().names, ["STONE"]);
@@ -624,7 +631,7 @@ fn legacy_paperclip_rejects_ambiguous_properties_paths_and_excessive_sizes() {
     let root = area.dir("invalid");
     let jar = root.join("cache/patched_1.2.jar");
     api_jar(&jar, None, &["TEST"]);
-    let digest = format!("{:x}", Sha256::digest(fs::read(&jar).unwrap()));
+    let digest = file_sha256(&jar);
     let load = || resolve_with_policy(&root, None, true, CatalogKind::Materials);
     for body in [
         format!("version=../1.2\npatchedHash={digest}"),
