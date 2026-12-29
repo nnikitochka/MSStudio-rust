@@ -252,7 +252,7 @@ pub(super) fn read(
     // Подтверждаем заново на том же fd, с которого читаем класс/список.
     let checked =
         server_core::jar::inspect(&file, &mut remaining, core.jar.clone()).map_err(invalid)?;
-    if checked.as_ref() != Some(core) {
+    if checked.map(|core| core.for_root(root)).as_ref() != Some(core) {
         return Err(MaterialError::InvalidSource);
     }
     let data = if core.kind == ServerCoreKind::Paperclip {

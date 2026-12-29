@@ -76,17 +76,13 @@ pub enum CoreDetection {
 
 impl CoreDetection {
     /// Кэш JAR описывает только архив; внешние настройки проверяем заново при публикации.
-    pub(super) fn for_root(mut self, root: &Path) -> Self {
-        if let Self::Detected { core } = &mut self
-            && core.evidence == CoreEvidence::LegacyPaperclipPatch
-            && !matches!(super::paperclip::has_default_settings(root), Ok(true))
-        {
-            core.minecraft_version = None;
-            core.protocol_version = None;
-            core.minecraft_java_version = None;
-            core.evidence = CoreEvidence::Launcher;
+    pub(super) fn for_root(self, root: &Path) -> Self {
+        match self {
+            Self::Detected { core } => Self::Detected {
+                core: core.for_root(root),
+            },
+            other => other,
         }
-        self
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -98,6 +94,18 @@ impl CoreDetection {
 }
 
 impl ServerCore {
+    pub(super) fn for_root(mut self, root: &Path) -> Self {
+        if self.evidence == CoreEvidence::LegacyPaperclipPatch
+            && !matches!(super::paperclip::has_default_settings(root), Ok(true))
+        {
+            self.minecraft_version = None;
+            self.protocol_version = None;
+            self.minecraft_java_version = None;
+            self.evidence = CoreEvidence::Launcher;
+        }
+        self
+    }
+
     pub(super) fn valid(&self) -> bool {
         safe_open::valid_relative_path(&self.jar)
             && self.jar.components().count() == 1
