@@ -47,6 +47,18 @@ pub use session::{
 use tree_selection::SelectionSet;
 pub use tree_selection::TreeSelectionMode;
 
+/// Какая версия включённого документа участвовала в разрешении ссылки.
+/// Для открытого буфера достаточно дешёвого токена; диск сверяет IO-worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HoconDependencyVersion {
+    Disk([u8; 32]),
+    Open {
+        id: FileId,
+        generation: u64,
+        revision: crate::domain::editor_engine::Revision,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FolderId {
     Live(u32),
@@ -589,7 +601,9 @@ impl PreviewText {
         &self,
         source: &std::ops::Range<usize>,
     ) -> Option<std::ops::Range<usize>> {
-        self.analysis()?.reference_declaration(source)
+        self.analysis()?
+            .reference_declaration(source)
+            .map(|(_, range)| range)
     }
 
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {

@@ -170,6 +170,7 @@ pub enum ProjectOperation {
     },
     ReadConfiguration(Box<super::ConfigurationRead>),
     ReadFile {
+        reference: Option<Box<super::ReferenceRead>>,
         binding: RootBinding,
         project: ProjectId,
         id: FileId,
@@ -294,6 +295,7 @@ pub enum ProjectCompletion {
     },
     ConfigurationRead(super::ConfigurationReadResult),
     ReadFile {
+        reference: Option<Box<super::ReferenceRead>>,
         project: ProjectId,
         id: FileId,
         result: Result<LoadedFile, ImagePreviewError>,
@@ -998,6 +1000,7 @@ impl Presentation {
             return Effect::None;
         };
         let effect = self.projects.request(ProjectOperation::ReadFile {
+            reference: None,
             binding,
             project,
             id,
@@ -1346,6 +1349,21 @@ impl Presentation {
             other => other,
         };
         let pending_read = self.projects.pending_read.take();
+        // Даже при прежнем FileId не открываем вкладку по устаревшей карте:
+        // декларация, корень или открытый буфер могли измениться за время чтения.
+        if let ProjectCompletion::ReadFile {
+            id,
+            reference: Some(reference),
+            result,
+            ..
+        } = &completion
+            && (!self.reference_read_is_current(*id, reference)
+                || (result.is_ok() && !reference.verified()))
+        {
+            self.workspace.cancel_deferred_load(*id);
+            self.invalidate_hocon_reference(reference.origin());
+            return Effect::Changed;
+        }
         let opening = matches!(
             completion,
             ProjectCompletion::Opened(_) | ProjectCompletion::Failed
@@ -1554,6 +1572,7 @@ impl Presentation {
                 self.notify_project_failure(NotificationSource::Projects, error);
             }
             ProjectCompletion::ReadFile {
+                reference,
                 project,
                 id,
                 result: Ok(preview),
@@ -1580,7 +1599,9 @@ impl Presentation {
                             handle: tab.handle.clone(),
                         });
                     }
-                    if let Some((file, line, column)) = pending_caret
+                    if let Some(reference) = reference {
+                        self.jump_to_reference(id, reference.declaration());
+                    } else if let Some((file, line, column)) = pending_caret
                         && file == id
                         && self.workspace.has_preview(id)
                     {
@@ -1791,6 +1812,7 @@ impl Presentation {
                 self.notify_project_failure(NotificationSource::Projects, error);
             }
             ProjectCompletion::ReadFile {
+                reference,
                 project,
                 id,
                 result: Err(error),
@@ -1804,6 +1826,9 @@ impl Presentation {
                         .fail_deferred_load(id, crate::workspace::DeferredError::Read(error));
                     session.notice = Some(image_error_key(&error));
                     self.notify_file_preview_failure(error);
+                    if let Some(reference) = reference {
+                        self.invalidate_hocon_reference(reference.origin());
+                    }
                 }
             }
             ProjectCompletion::Failed => {

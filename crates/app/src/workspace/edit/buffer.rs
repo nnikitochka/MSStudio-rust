@@ -184,6 +184,7 @@ pub struct EditorFeedback {
     pub clipboard: Option<String>,
     pub primary: Option<String>,
     pub link: Option<String>,
+    pub(crate) external_reference: Option<Range<usize>>,
     pub changed: bool,
     pub text_changed: bool,
     pub find_resume: Option<usize>,
@@ -1369,9 +1370,14 @@ impl Workspace {
                         else {
                             continue;
                         };
-                        let Some(target) = snapshot.analysis.reference_declaration(&range) else {
+                        let Some((path, target)) = snapshot.analysis.reference_declaration(&range)
+                        else {
                             continue;
                         };
+                        if path.is_some() {
+                            feedback.external_reference = Some(range);
+                            continue;
+                        }
                         let outcome = editor.find_jump(target, false);
                         if outcome.is_ok() {
                             feedback.reveal_caret = true;

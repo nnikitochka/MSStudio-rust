@@ -21,6 +21,8 @@ pub use configuration::{
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;
+mod hocon_navigation;
+pub use hocon_navigation::ReferenceRead;
 mod editor_popup;
 pub use editor_popup::{EditorFoldGroup, EditorMenuEntry, EditorMenuIntent, EditorPopupOwner};
 #[cfg(test)]
