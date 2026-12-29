@@ -714,6 +714,8 @@ keys! {
     ResourcesPlaybackFailed => "resources.error.playback",
     ResourcesPlaying => "resources.playing",
     ResourcesVariantUnavailable => "resources.variant.unavailable",
+    ResourcesEventMissing => "resources.event.missing",
+    ResourcesEventNoRecording => "resources.event.no_recording",
     ResourcesVariantLoading => "resources.variant.loading",
     ResourcesVersion => "resources.version",
     ResourcesVariants => "resources.variants",

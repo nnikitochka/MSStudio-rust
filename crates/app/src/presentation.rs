@@ -101,7 +101,7 @@ pub use projects::{
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::{ProjectListEntry, RootDialog};
 pub use resource_browser::{
-    ResourceAction, ResourceCacheRequest, ResourceCatalogRequest, ResourceHandle,
+    ResourceAction, ResourceCacheRequest, ResourceCatalogRequest, ResourceHandle, ResourceListRow,
     ResourcePlayRequest, ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest,
     ResourceProgressModel, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
     resource_error_key,

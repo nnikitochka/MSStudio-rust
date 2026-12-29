@@ -1,8 +1,11 @@
 //! Презентация версионного браузера: один текущий каталог, явный выбор
 //! конкретного эффекта и адресные запросы на ленивое чтение/воспроизведение.
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use super::{Effect, FocusTarget, NotificationSource, PanelId, Presentation};
@@ -11,14 +14,17 @@ use crate::{
     localization::Key,
 };
 use msstudio_projects::resource_browser::{
-    MAX_FAVORITES, SoundCatalog, SoundError, SoundPreview, valid_favorite_ids,
+    MAX_FAVORITES, SoundCatalog, SoundError, SoundEvent, SoundPreview, valid_favorite_ids,
 };
 
 pub use crate::domain::session::ResourceTab;
 mod cache_status;
+mod groups;
 mod preload;
 use cache_status::CacheStatus;
 pub use cache_status::ResourceCacheRequest;
+use groups::ResourceGroups;
+pub use groups::ResourceListRow;
 use msstudio_projects::resource_browser::{SoundCacheSnapshot, SoundPreloadProgress};
 use preload::PreloadState;
 pub use preload::{ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest};
@@ -51,7 +57,8 @@ pub enum ResourceAction {
     Tab(ResourceTab),
     Refresh,
     CancelCatalogOperation(u64),
-    Select(ResourceHandle),
+    FocusEvent(ResourceHandle),
+    ToggleGroup(ResourceHandle),
     ToggleFavorite(ResourceHandle),
     CopyId(ResourceHandle),
     Play(ResourceHandle, u16),
@@ -64,12 +71,12 @@ pub enum ResourceAction {
     ResumePreloadOperation(u64),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResourceRow {
     pub handle: ResourceHandle,
     pub id: Arc<str>,
     pub favorite: bool,
-    pub available: bool,
+    pub unavailable: Option<Key>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,9 +94,8 @@ pub struct ResourcesModel {
     pub query: Arc<str>,
     pub rows: Arc<[ResourceRow]>,
     pub selected: Option<ResourceHandle>,
-    pub selected_row: Option<usize>,
-    pub variants: Arc<[ResourceVariantRow]>,
-    pub playing: Option<(ResourceHandle, u16)>,
+    groups: ResourceGroups,
+    pub playing: Option<(Arc<str>, u16)>,
     pub play_loading: bool,
     pub volume: u8,
     pub loading: bool,
@@ -97,6 +103,24 @@ pub struct ResourcesModel {
     pub notice: Option<Key>,
     pub preload: Option<ResourcePreloadModel>,
     pub cache_checking: bool,
+}
+
+impl ResourcesModel {
+    pub fn list_len(&self) -> usize {
+        self.groups.list_len(self.rows.len())
+    }
+
+    pub fn list_row(&self, index: usize) -> Option<ResourceListRow<'_>> {
+        self.groups.list_row(&self.rows, index)
+    }
+
+    pub fn header_index(&self, index: usize) -> usize {
+        self.groups.header_index(index)
+    }
+
+    pub fn group_expanded(&self, index: usize) -> bool {
+        self.groups.contains(index)
+    }
 }
 
 /// Лёгкая проекция действующих операций для общей строки состояния IDE.
@@ -167,8 +191,8 @@ pub(super) struct ResourcesState {
     query: Arc<str>,
     rows: Arc<[ResourceRow]>,
     selected: Option<Arc<str>>,
-    selected_row: Option<usize>,
-    variants: Arc<[ResourceVariantRow]>,
+    expanded: HashSet<Arc<str>>,
+    groups: ResourceGroups,
     playing: Option<Playing>,
     request_catalog: Option<ResourceCatalogRequest>,
     catalog_cancel: Option<Arc<AtomicBool>>,
@@ -196,8 +220,8 @@ impl Default for ResourcesState {
             query: Arc::from(""),
             rows: Arc::from([]),
             selected: None,
-            selected_row: None,
-            variants: Arc::from([]),
+            expanded: HashSet::new(),
+            groups: ResourceGroups::default(),
             playing: None,
             request_catalog: None,
             catalog_cancel: None,
@@ -283,6 +307,7 @@ impl ResourcesState {
             self.stop();
             self.preload.hide();
             self.selected = None;
+            self.expanded.clear();
             self.reproject();
         }
     }
@@ -293,6 +318,7 @@ impl ResourcesState {
         self.cache_status.invalidate();
         self.scope = scope;
         self.selected = None;
+        self.expanded.clear();
         if let Some(scope) = &self.scope {
             // Каталог принадлежит версии, а не панели или конкретной сборке.
             // Готовая или уже запущенная загрузка той же версии используется снова.
@@ -356,7 +382,7 @@ impl ResourcesState {
         } else {
             self.preload.begin(&scope, &catalog);
         }
-        self.refresh_variants();
+        self.refresh_groups();
         true
     }
 
@@ -373,7 +399,7 @@ impl ResourcesState {
         }
         self.preload.pause(ResourcePreloadPhase::Paused);
         self.cache_status.invalidate();
-        self.refresh_variants();
+        self.refresh_groups();
         true
     }
 
@@ -403,7 +429,7 @@ impl ResourcesState {
         let query = self.query.to_ascii_lowercase();
         let revision = self.row_revision;
         let mut rows = Vec::new();
-        let mut push = |id: Arc<str>, favorite: bool, available: bool| {
+        let mut push = |id: Arc<str>, favorite: bool, event: Option<&SoundEvent>| {
             if id.contains(query.as_str()) {
                 rows.push(ResourceRow {
                     handle: ResourceHandle {
@@ -412,7 +438,14 @@ impl ResourcesState {
                     },
                     id,
                     favorite,
-                    available,
+                    unavailable: match event {
+                        None => Some(Key::ResourcesEventMissing),
+                        Some(event) if event.variants.is_empty() => {
+                            Some(Key::ResourcesEventNoRecording)
+                        }
+                        Some(event) if !event.available() => Some(Key::ResourcesVariantUnavailable),
+                        Some(_) => None,
+                    },
                 });
             }
         };
@@ -424,7 +457,7 @@ impl ResourcesState {
                             .favorites
                             .binary_search_by(|id| id.as_str().cmp(event.id.as_ref()))
                             .is_ok();
-                        push(Arc::clone(&event.id), favorite, event.available());
+                        push(Arc::clone(&event.id), favorite, Some(event));
                     }
                 }
             }
@@ -434,57 +467,43 @@ impl ResourcesState {
                     push(
                         event.map_or_else(|| Arc::from(id.as_str()), |event| Arc::clone(&event.id)),
                         true,
-                        event.is_some_and(|event| event.available()),
+                        event,
                     );
                 }
             }
         }
         self.rows = rows.into();
-        self.selected_row = self
-            .selected
-            .as_ref()
-            .and_then(|selected| self.rows.iter().position(|row| row.id == *selected));
-        if self.selected_row.is_none() {
-            self.selected = None;
-            self.stop();
-            self.resume_after_playback();
-        }
-        self.refresh_variants();
+        self.refresh_groups();
     }
 
-    fn refresh_variants(&mut self) {
-        self.variants = self
-            .selected
-            .as_ref()
-            .and_then(|id| {
-                let catalog = self.current_catalog()?;
-                let event = catalog.event(id)?;
-                Some(
-                    event
-                        .variants
-                        .iter()
-                        .enumerate()
-                        .map(|(index, variant)| {
-                            let available = variant.available();
-                            let cached_or_unknown =
-                                self.cache_status.snapshot().is_none_or(|snapshot| {
-                                    catalog
-                                        .preview(id, index as u16)
-                                        .is_some_and(|preview| snapshot.contains(&preview))
-                                });
-                            ResourceVariantRow {
-                                index: index as u16,
-                                id: Arc::clone(&variant.id),
-                                available,
-                                playable: available
-                                    && (cached_or_unknown || self.preload.permits_missing_play()),
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .into(),
-                )
-            })
-            .unwrap_or_else(|| Arc::from([]));
+    fn refresh_groups(&mut self) {
+        let catalog = self.current_catalog();
+        let snapshot = self.cache_status.snapshot();
+        let permits_missing = self.preload.permits_missing_play();
+        self.groups = ResourceGroups::project(&self.rows, &self.expanded, |row| {
+            let Some(event) = catalog.and_then(|catalog| catalog.event(&row.id)) else {
+                return Vec::new();
+            };
+            event
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(index, variant)| {
+                    let available = variant.available();
+                    let cached_or_unknown = snapshot.is_none_or(|snapshot| {
+                        catalog
+                            .and_then(|catalog| catalog.preview(&row.id, index as u16))
+                            .is_some_and(|preview| snapshot.contains(&preview))
+                    });
+                    ResourceVariantRow {
+                        index: index as u16,
+                        id: Arc::clone(&variant.id),
+                        available,
+                        playable: available && (cached_or_unknown || permits_missing),
+                    }
+                })
+                .collect()
+        });
     }
 
     fn row(&self, handle: ResourceHandle) -> Option<&ResourceRow> {
@@ -494,33 +513,48 @@ impl ResourcesState {
     }
 
     fn selected_handle(&self) -> Option<ResourceHandle> {
-        self.rows.get(self.selected_row?).map(|row| row.handle)
+        let selected = self.selected.as_deref()?;
+        // И каталог, и избранное уже сортированы по ID; фильтр сохраняет порядок.
+        let index = self
+            .rows
+            .binary_search_by(|row| row.id.as_ref().cmp(selected))
+            .ok()?;
+        Some(self.rows[index].handle)
     }
 
-    fn select(&mut self, handle: ResourceHandle) -> bool {
+    fn focus_event(&mut self, handle: ResourceHandle) -> bool {
+        let Some(row) = self.row(handle) else {
+            return false;
+        };
+        self.selected = Some(Arc::clone(&row.id));
+        true
+    }
+
+    fn toggle_group(&mut self, handle: ResourceHandle) -> bool {
         let Some(row) = self.row(handle) else {
             return false;
         };
         let id = Arc::clone(&row.id);
-        if self.selected.as_ref() == Some(&id) {
-            return false;
+        self.selected = Some(Arc::clone(&id));
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
         }
-        self.stop();
-        self.selected = Some(id);
-        self.selected_row = Some(handle.index as usize);
-        self.refresh_variants();
-        self.resume_after_playback();
+        self.refresh_groups();
         true
     }
 
     fn play(&mut self, handle: ResourceHandle, variant: u16) -> bool {
-        if !self.browser_visible || self.selected_handle() != Some(handle) || self.loading {
+        if !self.browser_visible || self.loading {
             return false;
         }
-        let Some(scope) = self.scope.clone() else {
+        let Some(row) = self
+            .row(handle)
+            .filter(|row| self.expanded.contains(&row.id))
+        else {
             return false;
         };
-        let Some(event) = self.selected.clone() else {
+        let event = Arc::clone(&row.id);
+        let Some(scope) = self.scope.clone() else {
             return false;
         };
         let Some(preview) = self
@@ -627,12 +661,10 @@ impl Presentation {
             return None;
         }
         let state = &self.resources;
-        let playing = state.playing.as_ref().and_then(|playing| {
-            (state.selected.as_ref() == Some(&playing.event))
-                .then(|| state.selected_handle())
-                .flatten()
-                .map(|handle| (handle, playing.variant))
-        });
+        let playing = state
+            .playing
+            .as_ref()
+            .map(|playing| (Arc::clone(&playing.event), playing.variant));
         Some(ResourcesModel {
             active: self.focus == FocusTarget::Panel(PanelId::Resources),
             tab: state.tab,
@@ -640,8 +672,7 @@ impl Presentation {
             query: Arc::clone(&state.query),
             rows: Arc::clone(&state.rows),
             selected: state.selected_handle(),
-            selected_row: state.selected_row,
-            variants: Arc::clone(&state.variants),
+            groups: state.groups.clone(),
             playing,
             play_loading: state
                 .playing
@@ -745,11 +776,15 @@ impl Presentation {
                     return Effect::None;
                 }
             }
-            ResourceAction::Select(handle) => {
-                if state.row(handle).is_none() {
+            ResourceAction::FocusEvent(handle) => {
+                if !state.focus_event(handle) {
                     return Effect::None;
                 }
-                state.select(handle);
+            }
+            ResourceAction::ToggleGroup(handle) => {
+                if !state.toggle_group(handle) {
+                    return Effect::None;
+                }
             }
             ResourceAction::ToggleFavorite(handle) => {
                 let Some(row) = state.row(handle) else {
@@ -907,7 +942,7 @@ impl Presentation {
             Ok(snapshot) => {
                 self.resources.preload.cache_snapshot(snapshot.progress());
                 self.resources.cache_status.complete(Some(snapshot));
-                self.resources.refresh_variants();
+                self.resources.refresh_groups();
             }
             Err(error) => {
                 self.resources.cache_status.complete(None);
@@ -960,6 +995,7 @@ impl Presentation {
                 }
             }
         }
+        self.resources.refresh_groups();
     }
 
     /// Сигнал только после доказанного локального промаха. Попадание в кэш
@@ -1021,7 +1057,7 @@ impl Presentation {
             self.resources.notice = Some(error);
             if error == Key::ResourcesPreloadNeedDownload {
                 self.resources.cache_status.invalidate();
-                self.resources.refresh_variants();
+                self.resources.refresh_groups();
             } else {
                 self.notify_error(NotificationSource::Projects, error);
             }
@@ -1034,7 +1070,7 @@ impl Presentation {
         state.stop();
         state.preload.reset_scope(state.scope.is_some());
         state.cache_status.invalidate();
-        state.refresh_variants();
+        state.refresh_groups();
     }
 
     pub fn resource_volume(&self) -> u8 {
@@ -1275,7 +1311,7 @@ mod tests {
         let open = presentation.take_resource_catalog_request().unwrap();
         presentation.complete_resource_catalog(&open, Ok(Some(fixture_catalog("26.2"))));
         let handle = presentation.resources.rows[0].handle;
-        assert!(presentation.resources.select(handle));
+        assert!(presentation.resources.toggle_group(handle));
         assert!(presentation.resources.play(handle, 0));
         let before_button = presentation.take_resource_play_request().unwrap();
         assert!(!before_button.allow_fetch);
@@ -1328,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_build_or_event_cancels_the_previous_worker_and_result() {
+    fn switching_build_or_playing_another_event_cancels_the_previous_worker_and_result() {
         let (_area, a, mut b) = scopes();
         b.version = Arc::from("1.21.4");
         let mut presentation = Presentation::new(crate::localization::Localization::russian());
@@ -1345,15 +1381,23 @@ mod tests {
         assert_eq!(presentation.resources.rows.len(), 2);
         let a = presentation.resources.rows[0].handle;
         let b = presentation.resources.rows[1].handle;
-        assert!(presentation.resources.select(a));
+        assert!(presentation.resources.toggle_group(a));
         assert!(presentation.resources.play(a, 0));
         let old = presentation.take_resource_play_request().unwrap();
         assert!(presentation.resource_play_current(&old));
-        assert!(presentation.resources.select(b));
-        assert!(old.cancel.load(Ordering::Acquire));
+        assert!(presentation.resources.toggle_group(b));
+        assert!(!old.cancel.load(Ordering::Acquire));
+        assert!(presentation.resources.groups.contains(0));
+        assert!(presentation.resources.groups.contains(1));
+        assert!(presentation.resources.toggle_group(a));
+        assert!(!old.cancel.load(Ordering::Acquire));
+        assert!(!presentation.resources.play(a, 0));
+        assert!(!presentation.resources.groups.contains(0));
+        assert!(presentation.resources.groups.contains(1));
         presentation.resource_started(&old);
-        assert!(presentation.resources.playing.is_none());
+        assert!(!presentation.resources.playing.as_ref().unwrap().loading);
         assert!(presentation.resources.play(b, 0));
+        assert!(old.cancel.load(Ordering::Acquire));
         let current = presentation.take_resource_play_request().unwrap();
         assert!(presentation.resource_play_current(&current));
         presentation.resource_finished(&old, Some(Key::ResourcesPlaybackFailed));
@@ -1364,6 +1408,71 @@ mod tests {
         assert!(current.cancel.load(Ordering::Acquire));
         assert!(!presentation.resource_play_current(&current));
         assert!(presentation.resources.catalog.is_none());
+    }
+
+    #[test]
+    fn expanded_events_keep_independent_rows_and_focus_across_filters() {
+        let (_area, scope, _) = scopes();
+        let mut state = ResourcesState::default();
+        state.change_scope(Some(scope), true);
+        state.catalog = Some(fixture_catalog("26.2"));
+        state.reproject();
+        let first = state.rows[0].handle;
+        let second = state.rows[1].handle;
+
+        assert!(state.toggle_group(second));
+        assert!(state.toggle_group(first));
+        assert_eq!(state.groups.list_len(state.rows.len()), 4);
+        assert_eq!(state.groups.header_index(1), 2);
+        for (index, handle) in [(0, first), (2, second)] {
+            assert!(matches!(
+                state.groups.list_row(&state.rows, index),
+                Some(ResourceListRow::Header(row)) if row.handle == handle
+            ));
+            assert!(matches!(
+                state.groups.list_row(&state.rows, index + 1),
+                Some(ResourceListRow::Variant(row, Some(variant)))
+                    if row.handle == handle && variant.index == 0
+            ));
+        }
+        assert!(state.groups.list_row(&state.rows, 4).is_none());
+        assert!(state.focus_event(second));
+        assert!(state.groups.contains(0) && state.groups.contains(1));
+        assert_eq!(state.selected_handle(), Some(second));
+
+        state.query = Arc::from("eat");
+        state.reproject();
+        assert_eq!(state.groups.list_len(state.rows.len()), 2);
+        assert!(state.groups.contains(0));
+        assert!(!state.toggle_group(first)); // stale handle from before filtering
+        state.query = Arc::from("");
+        state.reproject();
+        assert_eq!(state.groups.list_len(state.rows.len()), 4);
+        let first = state.rows[0].handle;
+        assert!(state.toggle_group(first));
+        assert_eq!(state.groups.list_len(state.rows.len()), 3);
+        assert_eq!(state.groups.header_index(1), 1);
+        assert!(!state.groups.contains(0) && state.groups.contains(1));
+    }
+
+    #[test]
+    fn missing_favorite_expands_to_one_reason_row_without_playback() {
+        let mut state = ResourcesState::default();
+        state.set_browser_visible(true);
+        state.tab = ResourceTab::Favorites;
+        state.favorites = vec!["minecraft:entity.generic.eat".into()];
+        state.reproject();
+        let handle = state.rows[0].handle;
+        assert!(state.toggle_group(handle));
+        assert_eq!(state.groups.list_len(state.rows.len()), 2);
+        assert!(matches!(
+            state.groups.list_row(&state.rows, 1),
+            Some(ResourceListRow::Variant(row, None))
+                if row.unavailable == Some(Key::ResourcesEventMissing)
+        ));
+        assert!(!state.play(handle, 0));
+        assert!(state.toggle_group(handle));
+        assert_eq!(state.groups.list_len(state.rows.len()), 1);
     }
 
     #[test]
@@ -1405,6 +1514,9 @@ mod tests {
         assert_eq!(state.rows.len(), 1);
         assert_eq!(state.rows[0].id.as_ref(), id);
         assert!(state.rows[0].favorite);
-        assert!(!state.rows[0].available);
+        assert!(matches!(
+            state.rows[0].unavailable,
+            Some(Key::ResourcesEventMissing)
+        ));
     }
 }
