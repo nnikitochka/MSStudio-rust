@@ -1,5 +1,9 @@
 //! Камера и отрисовка уже проложенных маршрутов; никакой геометрии графа в кадре.
 
+mod bridges;
+pub(super) use bridges::BridgePlan;
+use bridges::{bridge_interval, dash_at_crossing, dash_pitch, draw_bridged_vertical};
+
 use super::super::widgets::color;
 use super::details;
 use crate::{
@@ -433,11 +437,7 @@ fn draw_line(
         painter.add(Shape::line(vec![c, d], stroke));
         return;
     }
-    let pitch = if zoom >= 0.4 {
-        (7. * zoom).max(3.)
-    } else {
-        (7. * zoom).max(view.size().max_elem() / 64.).max(3.)
-    };
+    let pitch = dash_pitch(zoom, view);
     let dash = pitch * 0.40;
     let mut at = (visible_start / pitch).floor() * pitch;
     while at < visible_end {
@@ -480,8 +480,11 @@ struct EdgeHit {
     distance: f32,
     projection: Pos2,
     route: usize,
+    route_pos: usize,
+    segment: usize,
 }
 
+#[cfg(test)]
 fn edge_at(
     camera: &Camera,
     view: Rect,
@@ -489,10 +492,21 @@ fn edge_at(
     pointer: Pos2,
     reciprocal: impl Fn(usize) -> bool,
 ) -> Option<usize> {
+    edge_at_with_plan(camera, view, layout, pointer, reciprocal, None)
+}
+
+fn edge_at_with_plan(
+    camera: &Camera,
+    view: Rect,
+    layout: &BoardLayout,
+    pointer: Pos2,
+    reciprocal: impl Fn(usize) -> bool,
+    bridge: Option<(Scene<'_>, &BridgePlan, f32)>,
+) -> Option<usize> {
     let (mut horizontal, mut vertical): (Option<EdgeHit>, Option<EdgeHit>) = (None, None);
     let limit = (camera.zoom * 3.).clamp(2., 6.);
     let mut head_hit = None;
-    for route in &layout.routes {
+    for (route_pos, route) in layout.routes.iter().enumerate() {
         let both = reciprocal(route.edge);
         for id in 0..route.points.len().saturating_sub(1) {
             let geometry = route_segment(camera, view, route, id, both);
@@ -525,6 +539,8 @@ fn edge_at(
                     distance,
                     projection,
                     route: route.edge,
+                    route_pos,
+                    segment: id,
                 });
             }
         }
@@ -532,23 +548,75 @@ fn edge_at(
     if head_hit.is_some() {
         return head_hit;
     }
+    // Если в точке пересечения верхняя линия попала в пустую фазу
+    // пунктира, видимая вертикаль получает приоритет и при равной дистанции.
+    let upper_dash_gap = match (vertical, horizontal, bridge) {
+        (Some(under), Some(upper), Some((scene, plan @ BridgePlan::Exact(_), pixels))) => {
+            let route = &layout.routes[upper.route_pos];
+            let relation = scene.relation(route.edge).1;
+            relation.strength == Strength::Soft
+                && plan
+                    .events(under.route_pos, under.segment)
+                    .iter()
+                    .any(|event| {
+                        if (event.horizontal_route, event.horizontal_segment)
+                            != (upper.route_pos, upper.segment)
+                        {
+                            return false;
+                        }
+                        let point = camera.point(view, event.point);
+                        if point.distance(pointer) > limit {
+                            return false;
+                        }
+                        let geometry = route_segment(
+                            camera,
+                            view,
+                            route,
+                            upper.segment,
+                            reciprocal(route.edge),
+                        );
+                        !dash_at_crossing(geometry, point, camera.zoom, view, pixels)
+                            && !dash_at_crossing(
+                                geometry,
+                                upper.projection,
+                                camera.zoom,
+                                view,
+                                pixels,
+                            )
+                    })
+        }
+        _ => false,
+    };
     if let Some(under) = vertical
-        && horizontal.is_none_or(|upper| under.distance < upper.distance)
+        && (upper_dash_gap || horizontal.is_none_or(|upper| under.distance < upper.distance))
     {
         // Проверяем ту же маску, которой рисуется просвет. Ближайшая
         // вертикаль в просвете невидима и не должна перехватывать подсказку.
         // Второй проход линейный и выполняется лишь при наведении.
-        let masked = layout.routes.iter().any(|route| {
-            route.points.windows(2).any(|pair| {
-                bridge_mask(
-                    camera.point(view, pair[0]),
-                    camera.point(view, pair[1]),
-                    camera.zoom,
-                    view,
-                )
-                .is_some_and(|mask| mask.contains(under.projection))
+        let masked = if let Some((scene, plan @ BridgePlan::Exact(_), pixels)) = bridge {
+            let route = &layout.routes[under.route_pos];
+            let geometry =
+                route_segment(camera, view, route, under.segment, reciprocal(route.edge));
+            plan.events(under.route_pos, under.segment)
+                .iter()
+                .any(|event| {
+                    bridge_interval(event, scene, camera, view, pixels, geometry).is_some_and(
+                        |(lo, hi)| lo <= under.projection.y && under.projection.y <= hi,
+                    )
+                })
+        } else {
+            layout.routes.iter().any(|route| {
+                route.points.windows(2).any(|pair| {
+                    bridge_mask(
+                        camera.point(view, pair[0]),
+                        camera.point(view, pair[1]),
+                        camera.zoom,
+                        view,
+                    )
+                    .is_some_and(|mask| mask.contains(under.projection))
+                })
             })
-        });
+        };
         if !masked {
             return Some(under.route);
         }
@@ -556,7 +624,17 @@ fn edge_at(
     horizontal.map(|upper| upper.route)
 }
 
+#[cfg(test)]
 fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<Hover> {
+    hit_with_plan(camera, view, scene, pointer, None)
+}
+fn hit_with_plan(
+    camera: &Camera,
+    view: Rect,
+    scene: Scene<'_>,
+    pointer: Pos2,
+    bridge: Option<(&BridgePlan, f32)>,
+) -> Option<Hover> {
     if !view.contains(pointer) {
         return None;
     }
@@ -565,9 +643,14 @@ fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<H
             return Some(Hover::Node(scene.node(index)));
         }
     }
-    edge_at(camera, view, scene.layout, pointer, |edge| {
-        scene.relation(edge).1.reciprocal.is_some()
-    })
+    edge_at_with_plan(
+        camera,
+        view,
+        scene.layout,
+        pointer,
+        |edge| scene.relation(edge).1.reciprocal.is_some(),
+        bridge.map(|(plan, pixels)| (scene, plan, pixels)),
+    )
     .map(|edge| Hover::Edge(scene.relation(edge).0))
 }
 
@@ -621,13 +704,14 @@ fn draw_routes(
     selected_edge: Option<usize>,
     hover: Option<Hover>,
     marks: &details::Marks,
+    bridge_plan: &BridgePlan,
 ) {
     // Вертикали → фоновые просветы → горизонтали. Наконечники рисуются
     // отдельно поверх окончательной обводки карточек.
     // Детерминированные отдельные дорожки не совпадают коллинеарно;
     // даже непланарный граф не выглядит как соединение посторонних дуг.
     for horizontal in [false, true] {
-        if horizontal {
+        if horizontal && !matches!(bridge_plan, BridgePlan::Exact(_)) {
             for route in &scene.layout.routes {
                 for pair in route.points.windows(2) {
                     if pair[0].y != pair[1].y {
@@ -641,7 +725,7 @@ fn draw_routes(
                 }
             }
         }
-        for route in &scene.layout.routes {
+        for (route_pos, route) in scene.layout.routes.iter().enumerate() {
             let (index, relation) = scene.relation(route.edge);
             let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
             let width = if selected_edge == Some(index) {
@@ -681,15 +765,33 @@ fn draw_routes(
                 if (pair[0].y == pair[1].y) != horizontal {
                     continue;
                 }
-                draw_line(
-                    painter,
-                    route_segment(camera, view, route, id, relation.reciprocal.is_some()),
-                    view,
-                    segment,
-                    width,
-                    relation.strength == Strength::Soft,
-                    camera.zoom,
-                );
+                let geometry =
+                    route_segment(camera, view, route, id, relation.reciprocal.is_some());
+                if !horizontal && matches!(bridge_plan, BridgePlan::Exact(_)) {
+                    draw_bridged_vertical(
+                        painter,
+                        scene,
+                        camera,
+                        view,
+                        bridge_plan,
+                        route_pos,
+                        id,
+                        geometry,
+                        segment,
+                        width,
+                        relation.strength == Strength::Soft,
+                    );
+                } else {
+                    draw_line(
+                        painter,
+                        geometry,
+                        view,
+                        segment,
+                        width,
+                        relation.strength == Strength::Soft,
+                        camera.zoom,
+                    );
+                }
             }
         }
     }
@@ -897,11 +999,13 @@ pub(super) fn show(
     trace: Option<&DependencyTrace>,
     marks: &details::Marks,
     interactive: bool,
+    bridge_plan: &mut BridgePlan,
 ) -> Option<Pick> {
     if !view.is_positive() {
         return None;
     }
     camera.prepare_scene(view, scene.layout, || scene.anchor(selected));
+    bridge_plan.prepare(scene.layout);
     let response: Response = ui.interact(
         view,
         ui.make_persistent_id("dependency-board-canvas"),
@@ -950,9 +1054,15 @@ pub(super) fn show(
     let hover = if !ui.is_enabled() || response.dragged() {
         None
     } else {
-        response
-            .hover_pos()
-            .and_then(|pointer| hit(camera, view, scene, pointer))
+        response.hover_pos().and_then(|pointer| {
+            hit_with_plan(
+                camera,
+                view,
+                scene,
+                pointer,
+                Some((bridge_plan, painter.pixels_per_point())),
+            )
+        })
     };
     if !response.dragged()
         && response.hovered()
@@ -972,6 +1082,7 @@ pub(super) fn show(
         selected_edge,
         hover,
         marks,
+        bridge_plan,
     );
     draw_cards(
         &painter,
@@ -1490,6 +1601,7 @@ mod tests {
                     None,
                     &marks,
                     true,
+                    &mut BridgePlan::default(),
                 );
             },
         );
@@ -1634,6 +1746,7 @@ mod tests {
                         None,
                         &details::Marks::default(),
                         true,
+                        &mut BridgePlan::default(),
                     );
                 });
                 let mut sizes = Vec::new();
@@ -1741,6 +1854,87 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, Shape::Text(_)))
         );
+    }
+
+    #[test]
+    fn adaptive_bridge_splits_only_intersecting_verticals_and_keeps_adjacent_spans() {
+        use msstudio_projects::plugin_graph::RelationKind;
+        let relation = |strength| GraphRelation {
+            source: 0,
+            target: 1,
+            strength,
+            kind: RelationKind::Dependency,
+            declarations: vec![],
+            cyclic: false,
+            cycle_phases: vec![],
+            optional_order_cycle_phases: vec![],
+            hard_presence_cycle: false,
+            reciprocal: None,
+        };
+        let graph = DependencyGraph {
+            nodes: vec![],
+            relations: vec![relation(Strength::Hard); 4],
+            displayed: vec![0, 1, 2, 3],
+            self_provided: Default::default(),
+            complete: true,
+            runtime_known: true,
+            paper_loader: false,
+            legacy_paper: false,
+        };
+        let route = |edge, a: (i32, i32), b: (i32, i32)| Route {
+            edge,
+            points: vec![WorldPoint { x: a.0, y: a.1 }, WorldPoint { x: b.0, y: b.1 }],
+        };
+        let layout = BoardLayout {
+            cards: vec![],
+            routes: vec![
+                route(0, (50, 0), (50, 100)),
+                route(1, (0, 50), (100, 50)),
+                route(2, (0, 58), (100, 58)),
+                route(3, (102, 0), (102, 100)),
+            ],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 110,
+                height: 100,
+            },
+        };
+        let plan = BridgePlan::build(&layout);
+        let events = plan.events(0, 0);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].neighbour_half, 4.);
+        assert!(plan.events(3, 0).is_empty());
+        let scene = Scene {
+            graph: &graph,
+            layout: &layout,
+            nodes: None,
+            relations: &[0, 1, 2, 3],
+        };
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(200., 200.));
+        let camera = Camera {
+            center: pos2(55., 50.),
+            zoom: 0.41,
+            fit: false,
+            initial: false,
+        };
+        let vertical = route_segment(&camera, view, &layout.routes[0], 0, false);
+        let first = bridge_interval(&events[0], scene, &camera, view, 1., vertical).unwrap();
+        let second = bridge_interval(&events[1], scene, &camera, view, 1., vertical).unwrap();
+        let old_half = 2. * camera.zoom;
+        assert!((first.1 - first.0) * 0.5 > old_half);
+        assert!(first.1 < second.0);
+    }
+
+    #[test]
+    fn adaptive_bridge_respects_soft_dash_gaps_in_both_directions() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(200., 200.));
+        let geometry = SegmentGeometry::new(pos2(0., 20.), pos2(100., 20.), 1., false, false);
+        assert!(dash_at_crossing(geometry, pos2(50., 20.), 1., view, 1.));
+        assert!(!dash_at_crossing(geometry, pos2(54., 20.), 1., view, 1.));
+        let geometry = SegmentGeometry::new(pos2(100., 20.), pos2(0., 20.), 1., false, false);
+        assert!(dash_at_crossing(geometry, pos2(50., 20.), 1., view, 1.));
+        assert!(!dash_at_crossing(geometry, pos2(46., 20.), 1., view, 1.));
     }
 
     #[test]

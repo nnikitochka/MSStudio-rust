@@ -12,7 +12,7 @@ use crate::{
     presentation::{Action, PluginBoardAction, PluginBoardModel},
     theme::{Palette, metrics},
 };
-use canvas::{Camera, Pick, Scene};
+use canvas::{BridgePlan, Camera, Pick, Scene};
 use eframe::egui::{
     Align, Button, ComboBox, Label, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit,
     TextWrapMode, Ui, Vec2, vec2,
@@ -32,6 +32,7 @@ pub(super) struct View {
     scope: Option<ViewScope>,
     overview_camera: Option<Camera>,
     camera: Camera,
+    bridge_plan: BridgePlan,
     filter: String,
     matches: Vec<usize>,
     selected: Option<usize>,
@@ -51,6 +52,7 @@ impl View {
         // Невидимому инспектору не нужен массив связей выбранного узла.
         self.selected = None;
         self.incident.clear();
+        self.bridge_plan = BridgePlan::default();
     }
 
     fn set_graph(&mut self, model: &PluginBoardModel) {
@@ -63,6 +65,7 @@ impl View {
             .map_or(ViewScope::Overview, ViewScope::Chain);
         let changed = self.signature != Some(board.signature);
         if changed {
+            self.bridge_plan = BridgePlan::default();
             self.signature = Some(board.signature);
             self.scope = Some(scope);
             self.overview_camera = None;
@@ -71,6 +74,7 @@ impl View {
             self.details_open = false;
             self.filter_graph(&board.graph, &board.overview.nodes);
         } else if self.scope != Some(scope) {
+            self.bridge_plan = BridgePlan::default();
             if self.scope == Some(ViewScope::Overview) {
                 self.overview_camera = Some(self.camera);
             }
@@ -749,7 +753,11 @@ impl Studio {
         }
         if let Some(canvas_rect) = body.canvas {
             if let Some(scene) = scene {
-                let camera = &mut view.camera;
+                let View {
+                    camera,
+                    bridge_plan,
+                    ..
+                } = &mut *view;
                 let visible_trace = model
                     .focused
                     .as_ref()
@@ -770,6 +778,7 @@ impl Studio {
                     visible_trace.filter(|_| model.selected_edge.is_none()),
                     marks,
                     !model.updating && model.failure.is_none(),
+                    bridge_plan,
                 ) {
                     board_actions.push(match picked {
                         Pick::Node(node) => PluginBoardAction::Select(Some(node)),
