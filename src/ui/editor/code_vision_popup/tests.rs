@@ -94,7 +94,7 @@ fn usage_lenses_reserve_space_only_above_referenced_keys() {
         let (fixture, _io) = indexed_fixture(source, 0);
         let doc = fixture.state.model().editor.document.unwrap();
         ctx.run_headless_ui(Default::default(), |ui| {
-            let map = super::super::code_vision::geometry(ui, ui.id(), &doc, true);
+            let map = super::super::code_vision::geometry(ui, ui.scope_id(), &doc, true);
             if positive {
                 let map = map.expect("ссылка добавляет строку над used");
                 let map = map.lock().unwrap();
