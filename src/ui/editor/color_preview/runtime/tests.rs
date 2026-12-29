@@ -913,6 +913,9 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
                 Localization::russian(),
             )
         };
+        let baseline: Vec<_> = (1..=4)
+            .map(|line| layout(&active, line).list_edges().unwrap())
+            .collect();
         let verify = |doc: &crate::presentation::EditorDocument, skipped: &[usize]| {
             let first = (1..=4).find(|line| !skipped.contains(line)).unwrap();
             let expected = layout(doc, first).list_edges().unwrap();
@@ -925,6 +928,11 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
                     continue;
                 }
                 let actual = visual.list_edges().unwrap();
+                assert_eq!(
+                    actual,
+                    baseline[line - 1],
+                    "соседний ряд изменил координаты"
+                );
                 assert!(
                     (actual.0 - expected.0).abs() <= tolerance,
                     "{line}: {actual:?} {expected:?}"
@@ -957,9 +965,8 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
                 }
                 assert!(!galley.text().contains("&a") && !galley.text().contains("&f"));
             }
-            expected
         };
-        let before = verify(&active, &[]);
+        verify(&active, &[]);
         let source_at = |doc: &crate::presentation::EditorDocument, line| {
             doc.document.line_range(line).start + doc.document.line(line).find('"').unwrap() + 1
         };
@@ -968,23 +975,25 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
             test_fixture::select(&mut workspace, &mut active, Selection::caret(byte));
             super::super::begin(&ctx, &active, true);
             assert!(super::super::revealed_list_rows(&ctx, &active).contains(&Some(line)));
-            assert_eq!(verify(&active, &[line]), before, "{line}");
+            verify(&active, &[line]);
             super::super::begin(&ctx, &active, false);
-            assert_eq!(verify(&active, &[]), before, "blur {line}");
+            verify(&active, &[]);
         }
         let anchor = source_at(&active, 1);
         let head = source_at(&active, 3);
         test_fixture::select(&mut workspace, &mut active, Selection { anchor, head });
         super::super::begin(&ctx, &active, true);
-        assert_eq!(verify(&active, &[1, 3]), before);
+        verify(&active, &[1, 3]);
         super::super::begin(&ctx, &active, false);
-        assert_eq!(verify(&active, &[]), before);
+        verify(&active, &[]);
         assert_eq!(&*active.document.text, source);
 
         // Принятая правка ещё не получила новый цветовой пакет:
         // остальные строки остаются в старом подтверждённом габарите.
         use crate::presentation::{EditorBatch, EditorInput};
         let at = active.document.text.find("Long message").unwrap();
+        test_fixture::select(&mut workspace, &mut active, Selection::caret(at));
+        super::super::begin(&ctx, &active, true);
         let change = workspace.apply_editor_batch(
             EditorBatch {
                 id: active.id,
@@ -1001,7 +1010,7 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
         assert!(change.changed);
         test_fixture::sync(&workspace, &mut active);
         super::super::begin(&ctx, &active, true);
-        assert_eq!(verify(&active, &[1]), before);
+        verify(&active, &[1]);
     })
     .drop_without_applying_deltas();
 }

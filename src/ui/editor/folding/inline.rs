@@ -282,6 +282,7 @@ pub(super) fn measure_list(
                     continue;
                 };
                 if member.member.list_start == key.member.list_start
+                    && member.revision == key.revision
                     && let Some(edges) = compose_row(
                         painter,
                         active,

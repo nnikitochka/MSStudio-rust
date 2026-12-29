@@ -301,6 +301,10 @@ impl Cache {
             .filter_map(|(&line, entry)| entry.row.list.is_some().then_some(line))
     }
 
+    pub(super) fn focused(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.focused)
+    }
+
     pub(super) fn pending_list(&self, line: usize) -> bool {
         self.active
             .as_ref()

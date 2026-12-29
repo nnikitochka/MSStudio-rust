@@ -449,12 +449,29 @@ pub(super) fn list_lines(ctx: &Context, active: &EditorDocument) -> Vec<usize> {
 // Разрыв общего фона определяется той же реальной кареткой и
 // теми же исходными границами, что раскрытие цветового значения.
 pub(super) fn revealed_list_rows(ctx: &Context, active: &EditorDocument) -> [Option<usize>; 2] {
+    let c = config(ctx);
+    if !c.enabled
+        || !supported(active)
+        || !ctx.data(|data| {
+            data.get_temp::<SharedCache>(Id::unique(CACHE))
+                .is_some_and(|cache| {
+                    let cache = cache.lock().unwrap();
+                    cache.accepts(c.generation, owner(active), &active.document) && cache.focused()
+                })
+        })
+    {
+        return [None; 2];
+    }
     let Some(model) = active.editor_buffer.as_ref() else {
         return [None; 2];
     };
     let at = |byte| {
         let line = active.document.line_index(byte);
-        let (row, focused) = row(ctx, active, line)?;
+        let Some((row, focused)) = row(ctx, active, line) else {
+            // Изменённая под кареткой строка уже рисуется как исходник.
+            // Не продолжать соседний фон через неё до нового пакета.
+            return Some(line);
+        };
         row.list?;
         let [value] = row.values() else {
             return None;

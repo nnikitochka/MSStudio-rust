@@ -153,13 +153,17 @@ pub(in crate::ui::editor) fn measured(
         measured.groups.clear();
     }
     let previous = measured.groups.get(&list).copied();
+    if visual_pending {
+        // Устаревший элемент может только пользоваться уже вычисленным
+        // габаритом своей ревизии. Он не переизмеряет новую структуру и
+        // не перекрывает уже опубликованную текущую геометрию группы.
+        return previous
+            .filter(|value| stamp.same_layout(value.stamp))
+            .and_then(|value| value.result);
+    }
     if let Some(previous) = previous
-        && (previous.stamp == stamp
-            || (visual_pending && stamp.same_layout(previous.stamp) && previous.result.is_some()))
+        && previous.stamp == stamp
     {
-        // Старые строки можно показать в уже рассчитанном габарите,
-        // пока меняющийся элемент ждёт согласованного нового результата.
-        // Это не подтверждает семантику новой редакции.
         return previous.result;
     }
     let prior_floor = previous
@@ -455,6 +459,63 @@ mod reveal_tests {
             edges: (20., 180.),
             has_preview: true,
         }
+    }
+
+    #[test]
+    fn pending_old_measurements_do_not_replace_a_new_group_extent() {
+        let ctx = Context::default();
+        let old = EditorBuffer::new_read_only("old".into())
+            .unwrap()
+            .revision();
+        let new = EditorBuffer::new_read_only("new".into())
+            .unwrap()
+            .revision();
+        assert_ne!(old, new);
+        let stamp = Stamp {
+            owner: Id::unique("pending-list-geometry"),
+            revision: old,
+            preview_epoch: (1, 1),
+            dpi: 1_f32.to_bits(),
+            font: 1_f32.to_bits(),
+            folds: 0,
+        };
+        let old_extent = Measure::new(1, (20., 180.), true);
+        let new_extent = Measure::new(1, (20., 220.), true);
+        let old_result = measured(&ctx, stamp, 7, false, || Some((old_extent, true))).unwrap();
+        assert_eq!(old_result.right, 180.);
+        let pending = Stamp {
+            preview_epoch: (1, 2),
+            ..stamp
+        };
+        let retained = measured(&ctx, pending, 7, true, || {
+            panic!("не пересчитывать старую геометрию")
+        })
+        .unwrap();
+        assert_eq!(retained.right, 180.);
+        let current = Stamp {
+            revision: new,
+            ..pending
+        };
+        assert_eq!(
+            measured(&ctx, current, 7, false, || Some((new_extent, true)))
+                .unwrap()
+                .right,
+            220.
+        );
+        assert!(
+            measured(&ctx, pending, 7, true, || panic!(
+                "не замещать результат нового снимка"
+            ))
+            .is_none()
+        );
+        assert_eq!(
+            measured(&ctx, current, 7, false, || panic!(
+                "сохранить текущий результат"
+            ))
+            .unwrap()
+            .right,
+            220.
+        );
     }
 
     #[test]
