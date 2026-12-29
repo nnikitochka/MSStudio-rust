@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 use msstudio_projects::plugin_graph::{
     DependencyGraph, DependencyTrace, GraphRelation, NodeStatus, Strength,
-    layout::{BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, WorldPoint, WorldRect},
+    layout::{BRIDGE_HALF_HEIGHT, BRIDGE_TRIM, BoardLayout, Route, WorldPoint, WorldRect},
 };
 
 const MIN_ZOOM: f32 = 0.0001;
@@ -293,19 +293,123 @@ fn trace_ink(palette: &Palette, t: f32) -> Color32 {
     color(palette.success).lerp_to_gamma(color(palette.dependency_trace_leaf), t)
 }
 
+#[derive(Clone, Copy)]
+struct ArrowHead {
+    tip: Pos2,
+    base: Pos2,
+    normal: Vec2,
+}
+
+impl ArrowHead {
+    fn paint(self, painter: &Painter, ink: Color32, view: Rect) {
+        let points = [self.tip, self.base + self.normal, self.base - self.normal];
+        if Rect::from_points(&points).intersects(view) {
+            painter.add(Shape::convex_polygon(points.to_vec(), ink, Stroke::NONE));
+        }
+    }
+
+    fn contains(self, point: Pos2) -> bool {
+        let delta = point - self.tip;
+        let axis = self.base - self.tip;
+        let axis_square = axis.length_sq();
+        let normal_square = self.normal.length_sq();
+        if axis_square == 0. || normal_square == 0. {
+            return false;
+        }
+        let longitudinal = delta.dot(axis) / axis_square;
+        let transverse = delta.dot(self.normal) / normal_square;
+        (0. ..=1.).contains(&longitudinal) && transverse.abs() <= longitudinal
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SegmentGeometry {
+    // Исходный отрезок сохраняет фазу штрихов и положение градиента.
+    start: Pos2,
+    end: Pos2,
+    shaft_start: Pos2,
+    shaft_end: Pos2,
+    start_head: Option<ArrowHead>,
+    end_head: Option<ArrowHead>,
+}
+
+impl SegmentGeometry {
+    fn new(a: Pos2, b: Pos2, zoom: f32, start_head: bool, end_head: bool) -> Self {
+        let mut segment = Self {
+            start: a,
+            end: b,
+            shaft_start: a,
+            shaft_end: b,
+            start_head: None,
+            end_head: None,
+        };
+        let heads = u8::from(start_head) + u8::from(end_head);
+        if heads == 0 {
+            return segment;
+        }
+        let distance = a.distance(b);
+        if distance <= f32::EPSILON {
+            return segment;
+        }
+        let direction = (b - a) / distance;
+        // На коротком двунаправленном отрезке оба наконечника делят место,
+        // оставляя ненулевую ножку и сохраняя пропорции треугольников.
+        let reserve = zoom.min(distance / 8.);
+        let head_length = (TIP_LENGTH * zoom).min((distance - reserve) / f32::from(heads));
+        let normal = vec2(-direction.y, direction.x) * (TIP_HALF * head_length / TIP_LENGTH);
+        if start_head {
+            segment.shaft_start = a + direction * head_length;
+            segment.start_head = Some(ArrowHead {
+                tip: a,
+                base: segment.shaft_start,
+                normal: -normal,
+            });
+        }
+        if end_head {
+            segment.shaft_end = b - direction * head_length;
+            segment.end_head = Some(ArrowHead {
+                tip: b,
+                base: segment.shaft_end,
+                normal,
+            });
+        }
+        segment
+    }
+}
+
+fn route_segment(
+    camera: &Camera,
+    view: Rect,
+    route: &Route,
+    segment: usize,
+    reciprocal: bool,
+) -> SegmentGeometry {
+    SegmentGeometry::new(
+        camera.point(view, route.points[segment]),
+        camera.point(view, route.points[segment + 1]),
+        camera.zoom,
+        segment == 0 && reciprocal,
+        segment + 2 == route.points.len(),
+    )
+}
+
 fn draw_line(
     painter: &Painter,
-    a: Pos2,
-    b: Pos2,
+    geometry: SegmentGeometry,
     view: Rect,
     ink: Ink,
     width: f32,
     soft: bool,
     zoom: f32,
 ) {
-    let Some((c, d)) = clip_line(a, b, view) else {
+    let a = geometry.start;
+    let b = geometry.end;
+    let Some((c, d)) = clip_line(geometry.shaft_start, geometry.shaft_end, view) else {
         return;
     };
+    if c == d {
+        return;
+    }
     if !soft && ink.start == ink.end {
         painter.line_segment([c, d], Stroke::new(width, ink.start));
         return;
@@ -351,29 +455,14 @@ fn draw_line(
     }
 }
 
-fn arrow(painter: &Painter, tip: Pos2, previous: Pos2, ink: Color32, zoom: f32, view: Rect) {
-    if !view.expand(TIP_LENGTH * zoom).contains(tip) {
-        return;
-    }
-    let unit = (tip - previous).normalized();
-    if unit == Vec2::ZERO {
-        return;
-    }
-    let base = tip - unit * TIP_LENGTH * zoom;
-    let normal = vec2(-unit.y, unit.x) * TIP_HALF * zoom;
-    painter.add(Shape::convex_polygon(
-        vec![tip, base + normal, base - normal],
-        ink,
-        Stroke::NONE,
-    ));
-}
-
 fn bridge_mask(a: Pos2, b: Pos2, zoom: f32, view: Rect) -> Option<Rect> {
     if a.y != b.y {
         return None;
     }
     let trim = BRIDGE_TRIM as f32 * zoom;
     let half = BRIDGE_HALF_HEIGHT as f32 * zoom;
+    // Просвет продолжается и под треугольником, чтобы поперечная стрелка
+    // не проступала сквозь наконечник. Запас у порта и поворота прежний.
     let left = a.x.min(b.x) + trim;
     let right = a.x.max(b.x) - trim;
     if left >= right {
@@ -390,13 +479,31 @@ struct EdgeHit {
     route: usize,
 }
 
-fn edge_at(camera: &Camera, view: Rect, layout: &BoardLayout, pointer: Pos2) -> Option<usize> {
+fn edge_at(
+    camera: &Camera,
+    view: Rect,
+    layout: &BoardLayout,
+    pointer: Pos2,
+    reciprocal: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let (mut horizontal, mut vertical): (Option<EdgeHit>, Option<EdgeHit>) = (None, None);
     let limit = (camera.zoom * 3.).clamp(2., 6.);
+    let mut head_hit = None;
     for route in &layout.routes {
-        for pair in route.points.windows(2) {
-            let a = camera.point(view, pair[0]);
-            let b = camera.point(view, pair[1]);
+        let both = reciprocal(route.edge);
+        for id in 0..route.points.len().saturating_sub(1) {
+            let geometry = route_segment(camera, view, route, id, both);
+            if [geometry.start_head, geometry.end_head]
+                .into_iter()
+                .flatten()
+                .any(|head| head.contains(pointer))
+            {
+                // Наконечники рисуются после линий; последнее видимое ребро
+                // также получает приоритет над остальными при наведении.
+                head_hit = Some(route.edge);
+            }
+            let a = geometry.shaft_start;
+            let b = geometry.shaft_end;
             if !Rect::from_two_pos(a, b).expand(limit).contains(pointer) {
                 continue;
             }
@@ -418,6 +525,9 @@ fn edge_at(camera: &Camera, view: Rect, layout: &BoardLayout, pointer: Pos2) -> 
                 });
             }
         }
+    }
+    if head_hit.is_some() {
+        return head_hit;
     }
     if let Some(under) = vertical
         && horizontal.is_none_or(|upper| under.distance < upper.distance)
@@ -452,7 +562,10 @@ fn hit(camera: &Camera, view: Rect, scene: Scene<'_>, pointer: Pos2) -> Option<H
             return Some(Hover::Node(scene.node(index)));
         }
     }
-    edge_at(camera, view, scene.layout, pointer).map(|edge| Hover::Edge(scene.relation(edge).0))
+    edge_at(camera, view, scene.layout, pointer, |edge| {
+        scene.relation(edge).1.reciprocal.is_some()
+    })
+    .map(|edge| Hover::Edge(scene.relation(edge).0))
 }
 
 fn edge_ink(
@@ -506,7 +619,8 @@ fn draw_routes(
     hover: Option<Hover>,
     marks: &details::Marks,
 ) {
-    // Вертикали → фоновые просветы → горизонтали → наконечники.
+    // Вертикали → фоновые просветы → горизонтали. Наконечники рисуются
+    // отдельно поверх окончательной обводки карточек.
     // Детерминированные отдельные дорожки не совпадают коллинеарно;
     // даже непланарный граф не выглядит как соединение посторонних дуг.
     for horizontal in [false, true] {
@@ -553,7 +667,7 @@ fn draw_routes(
                 1.
             };
             let mut offset = 0.;
-            for pair in route.points.windows(2) {
+            for (id, pair) in route.points.windows(2).enumerate() {
                 let segment = if ramp {
                     let before = offset;
                     offset += span(pair[0], pair[1]);
@@ -566,8 +680,7 @@ fn draw_routes(
                 }
                 draw_line(
                     painter,
-                    camera.point(view, pair[0]),
-                    camera.point(view, pair[1]),
+                    route_segment(camera, view, route, id, relation.reciprocal.is_some()),
                     view,
                     segment,
                     width,
@@ -577,6 +690,19 @@ fn draw_routes(
             }
         }
     }
+}
+
+fn draw_heads(
+    painter: &Painter,
+    scene: Scene<'_>,
+    camera: &Camera,
+    view: Rect,
+    palette: &Palette,
+    trace: Option<&DependencyTrace>,
+    selected_edge: Option<usize>,
+    hover: Option<Hover>,
+    marks: &details::Marks,
+) {
     for route in &scene.layout.routes {
         let (index, relation) = scene.relation(route.edge);
         let hovered = matches!(hover,Some(Hover::Edge(id)) if id == index);
@@ -589,27 +715,25 @@ fn draw_routes(
             selected_edge,
             hovered,
         );
-        if let [.., previous, tip] = route.points.as_slice() {
-            arrow(
-                painter,
-                camera.point(view, *tip),
-                camera.point(view, *previous),
-                ink.end,
-                camera.zoom,
-                view,
-            );
+        let both = relation.reciprocal.is_some();
+        let Some(last) = route.points.len().checked_sub(2) else {
+            continue;
+        };
+        let geometry = route_segment(camera, view, route, last, both);
+        if let Some(head) = geometry.end_head {
+            head.paint(painter, ink.end, view);
         }
-        if relation.reciprocal.is_some()
-            && let [tip, previous, ..] = route.points.as_slice()
-        {
-            arrow(
-                painter,
-                camera.point(view, *tip),
-                camera.point(view, *previous),
-                ink.start,
-                camera.zoom,
-                view,
-            );
+        if both {
+            // Для прямой двусторонней стрелки используем ту же геометрию,
+            // чтобы обе головы не пересеклись и ножка не укоротилась дважды.
+            let first = if last == 0 {
+                geometry
+            } else {
+                route_segment(camera, view, route, 0, true)
+            };
+            if let Some(head) = first.start_head {
+                head.paint(painter, ink.start, view);
+            }
         }
     }
 }
@@ -821,6 +945,19 @@ pub(super) fn show(
         hover,
         &marks.required_targets,
         t,
+    );
+    // Обводка карточки лежит внутри её границ. Рисуем треугольник поверх
+    // сглаженного края, иначе этот край перекрывает самый кончик стрелки.
+    draw_heads(
+        &painter,
+        scene,
+        camera,
+        view,
+        palette,
+        trace,
+        selected_edge,
+        hover,
+        marks,
     );
     painter.rect_stroke(
         view,
@@ -1043,7 +1180,10 @@ mod tests {
                 },
                 |ui| {
                     for (tip, direction) in ports {
-                        arrow(ui.painter(), tip, tip - direction * 24., ink, zoom, view);
+                        SegmentGeometry::new(tip - direction * 24. * zoom, tip, zoom, false, true)
+                            .end_head
+                            .unwrap()
+                            .paint(ui.painter(), ink, view);
                     }
                 },
             );
@@ -1067,6 +1207,148 @@ mod tests {
                 assert!(side.dot(direction).abs() < 0.001);
                 assert!((side.length() - 2. * TIP_HALF * zoom).abs() < 0.001);
             }
+        }
+    }
+
+    #[test]
+    fn short_and_reciprocal_heads_leave_non_overlapping_shafts() {
+        let start = pos2(100., 100.);
+        for zoom in [0.1, 0.42, 0.85, 1., 2., 3.] {
+            for length in [2., 8., 12., 24., 100.] {
+                for direction in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
+                    let end = start + direction * length * zoom;
+                    for both in [false, true] {
+                        let g = SegmentGeometry::new(start, end, zoom, both, true);
+                        let head = g.end_head.unwrap();
+                        assert_eq!(head.tip, end);
+                        assert_eq!(head.base, g.shaft_end);
+                        assert!((head.tip - head.base).dot(direction) > 0.);
+                        assert!((head.tip - head.base).length() <= TIP_LENGTH * zoom + 0.001);
+                        assert!((g.shaft_end - g.shaft_start).dot(direction) > 0.);
+                        if let Some(head) = g.start_head {
+                            assert!(both);
+                            assert_eq!(head.tip, start);
+                            assert_eq!(head.base, g.shaft_start);
+                            assert!((head.base - head.tip).dot(direction) > 0.);
+                        } else {
+                            assert!(!both);
+                            assert_eq!(g.shaft_start, start);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            SegmentGeometry::new(start, start, 1., true, true)
+                .end_head
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hard_soft_and_gradient_shafts_are_painted_only_between_head_bases() {
+        use crate::ui::test_support::HeadlessContextExt;
+        use eframe::egui::{Context, RawInput};
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+        let color = Color32::from_rgb(99, 211, 171);
+        let ramp = Ink {
+            start: color,
+            end: Color32::from_rgb(250, 190, 60),
+        };
+        let start = pos2(100., 150.);
+        for direction in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
+            for both in [false, true] {
+                let g = SegmentGeometry::new(start, start + direction * 52., 1., both, true);
+                for (soft, ink) in [
+                    (false, Ink::flat(color)),
+                    (true, Ink::flat(color)),
+                    (false, ramp),
+                    (true, ramp),
+                ] {
+                    let ctx = Context::default();
+                    let output = ctx.run_headless_ui(
+                        RawInput {
+                            screen_rect: Some(view),
+                            ..Default::default()
+                        },
+                        |ui| draw_line(ui.painter(), g, view, ink, STROKE, soft, 1.),
+                    );
+                    let paths: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::LineSegment { points, .. } => Some(points.to_vec()),
+                            Shape::Path(path) if path.points.len() == 2 => {
+                                Some(path.points.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!paths.is_empty());
+                    let from = (g.shaft_start - g.start).dot(direction);
+                    let to = (g.shaft_end - g.start).dot(direction);
+                    for path in &paths {
+                        let distances: Vec<_> =
+                            path.iter().map(|p| (*p - g.start).dot(direction)).collect();
+                        assert!(
+                            distances
+                                .iter()
+                                .all(|d| *d >= from - 0.001 && *d <= to + 0.001)
+                        );
+                        if soft {
+                            // Фаза пунктира отсчитывается от исходного порта, а не от обрезанного.
+                            let lo = distances[0];
+                            let hi = distances[1];
+                            let pitch = 7.;
+                            let phase = (lo / pitch).floor() * pitch;
+                            assert!(hi <= phase + pitch * 0.40 + 0.001);
+                        }
+                    }
+                    if !soft {
+                        assert_eq!(paths.len(), 1);
+                        assert_eq!(paths[0], vec![g.shaft_start, g.shaft_end]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_triangle_wings_are_hittable_but_have_no_phantom_shaft() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+        let mut camera = Camera {
+            zoom: 3.,
+            ..Default::default()
+        };
+        camera.fit = false;
+        camera.initial = false;
+        camera.center = pos2(50., 50.);
+        let route = Route {
+            edge: 0,
+            points: vec![WorldPoint { x: 25, y: 50 }, WorldPoint { x: 75, y: 50 }],
+        };
+        let layout = BoardLayout {
+            cards: vec![],
+            routes: vec![route],
+            bounds: WorldRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+        };
+        let g = route_segment(&camera, view, &layout.routes[0], 0, true);
+        for head in [g.start_head.unwrap(), g.end_head.unwrap()] {
+            let wing = head.tip.lerp(head.base, 0.95) + head.normal * 0.85;
+            assert!(
+                (wing.y - head.tip.y).abs() > 6.,
+                "за прежним пределом попадания"
+            );
+            assert!(head.contains(wing));
+            assert_eq!(edge_at(&camera, view, &layout, wing, |_| true), Some(0));
+            let exterior = head.tip + (head.tip - head.base) * 0.3 + head.normal * 1.5;
+            assert!(!head.contains(exterior));
+            assert_eq!(edge_at(&camera, view, &layout, exterior, |_| true), None);
         }
     }
 
@@ -1114,7 +1396,7 @@ mod tests {
                     // У пересечения видна горизонталь, за просветом — вертикаль.
                     for y in [-0.75 * half, 0., 0.75 * half] {
                         assert_eq!(
-                            edge_at(&camera, view, &layout, middle + vec2(0., y)),
+                            edge_at(&camera, view, &layout, middle + vec2(0., y), |_| false),
                             Some(1)
                         );
                     }
@@ -1124,12 +1406,19 @@ mod tests {
                                 &camera,
                                 view,
                                 &layout,
-                                middle + vec2(0., sign * (half + 2.))
+                                middle + vec2(0., sign * (half + 2.)),
+                                |_| false,
                             ),
                             Some(0)
                         );
                         assert_eq!(
-                            edge_at(&camera, view, &layout, middle + vec2(sign * 12. * zoom, 0.)),
+                            edge_at(
+                                &camera,
+                                view,
+                                &layout,
+                                middle + vec2(sign * 12. * zoom, 0.),
+                                |_| false
+                            ),
                             Some(1)
                         );
                     }
