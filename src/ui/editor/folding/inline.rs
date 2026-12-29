@@ -50,7 +50,7 @@ impl Composer<'_> {
             width - advance,
             eframe::egui::TextFormat {
                 font_id: font,
-                color: Color32::TRANSPARENT,
+                color: egui::Color32::TRANSPARENT,
                 line_height: Some(typography.line_height()),
                 ..Default::default()
             },
