@@ -461,7 +461,9 @@ impl Studio {
             // поверх активной строки, но под поиском, выделением и текстом.
             let active_line_layer = painter.add(eframe::egui::Shape::Noop);
             let list_layer = painter.add(eframe::egui::Shape::Noop);
-            let mut list_backdrops = color_preview::list_backdrop::Backdrops::default();
+            let revealed = color_preview::revealed_list_rows(content.ctx(), active)
+                .map(|line| line.map(|physical| folding::visual(active, physical)));
+            let mut list_backdrops = color_preview::list_backdrop::Backdrops::new(revealed);
             let drawn = rows.clone();
             let list_clip = painter.clip_rect();
             let mut list_extent = |key| {

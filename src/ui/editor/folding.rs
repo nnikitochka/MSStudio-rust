@@ -610,13 +610,7 @@ pub(super) fn measure_list(
     key: super::color_preview::ListKey,
     palette: &EditorPalette,
 ) -> Option<super::color_preview::list_backdrop::Measure> {
-    inline::measure_list(
-        painter,
-        active,
-        key,
-        palette,
-        numeric_preview::Reveal::for_editor(active),
-    )
+    inline::measure_list(painter, active, key, palette)
 }
 
 pub(super) fn layout(

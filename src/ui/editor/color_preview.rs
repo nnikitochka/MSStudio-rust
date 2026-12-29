@@ -446,11 +446,23 @@ pub(super) fn list_lines(ctx: &Context, active: &EditorDocument) -> Vec<usize> {
     })
 }
 
-pub(super) fn list_focused(ctx: &Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<SharedCache>(Id::unique(CACHE))
-            .is_some_and(|cache| cache.lock().unwrap().focused())
-    })
+// Разрыв общего фона определяется той же реальной кареткой и
+// теми же исходными границами, что раскрытие цветового значения.
+pub(super) fn revealed_list_rows(ctx: &Context, active: &EditorDocument) -> [Option<usize>; 2] {
+    let Some(model) = active.editor_buffer.as_ref() else {
+        return [None; 2];
+    };
+    let at = |byte| {
+        let line = active.document.line_index(byte);
+        let (row, focused) = row(ctx, active, line)?;
+        row.list?;
+        let [value] = row.values() else {
+            return None;
+        };
+        let start = active.document.line_range(line).start;
+        value.revealed(active, start, focused).then_some(line)
+    };
+    [at(model.primary.head), at(model.primary.anchor)]
 }
 
 pub(super) fn list_epoch(ctx: &Context) -> (u64, u64) {
@@ -521,6 +533,19 @@ pub(super) fn preview_padding(typography: Typography) -> f32 {
 }
 
 impl Value {
+    pub(super) fn revealed(
+        &self,
+        active: &EditorDocument,
+        line_start: usize,
+        focused: bool,
+    ) -> bool {
+        focused
+            && active.editor_buffer.as_ref().is_some_and(|model| {
+                let outer = line_start + self.range.start..=line_start + self.range.end;
+                outer.contains(&model.primary.head) || outer.contains(&model.primary.anchor)
+            })
+    }
+
     pub(super) fn append(
         &self,
         painter: &Painter,

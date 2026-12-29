@@ -108,7 +108,6 @@ pub(in crate::ui::editor) struct Stamp {
     pub dpi: u32,
     pub font: u32,
     pub folds: usize,
-    pub reveal: Option<(usize, usize)>,
 }
 
 impl Stamp {
@@ -226,9 +225,27 @@ struct Run {
 pub(in crate::ui::editor) struct Backdrops {
     run: Option<Run>,
     shapes: Vec<Shape>,
+    revealed: [Option<usize>; 2],
 }
 
 impl Backdrops {
+    pub(in crate::ui::editor) fn new(revealed: [Option<usize>; 2]) -> Self {
+        Self {
+            revealed,
+            ..Self::default()
+        }
+    }
+
+    fn extends_before(&self, first: usize) -> bool {
+        first
+            .checked_sub(1)
+            .is_none_or(|previous| !self.revealed.contains(&Some(previous)))
+    }
+
+    fn extends_after(&self, last: usize) -> bool {
+        !self.revealed.contains(&last.checked_add(1))
+    }
+
     pub(in crate::ui::editor) fn push(
         &mut self,
         next: Mark,
@@ -279,12 +296,18 @@ impl Backdrops {
         let bottom = run.last.row.bottom() - INSET;
         // Кромка за границей viewport не превращается в видимый угол
         // посреди списка. Координаты мыши по-прежнему принадлежат строкам.
-        let top = if measured.first < drawn.start && run.first.display == drawn.start {
+        let top = if measured.first < drawn.start
+            && run.first.display == drawn.start
+            && self.extends_before(run.first.display)
+        {
             top.min(clip.top() - CAP_HEIGHT)
         } else {
             top
         };
-        let bottom = if measured.last >= drawn.end && run.last.display + 1 == drawn.end {
+        let bottom = if measured.last >= drawn.end
+            && run.last.display + 1 == drawn.end
+            && self.extends_after(run.last.display)
+        {
             bottom.max(clip.bottom() + CAP_HEIGHT)
         } else {
             bottom
@@ -385,5 +408,74 @@ mod tests {
         assert_eq!(rect.rect.right(), 250.);
         assert!(rect.rect.top() < clip.top());
         assert!(rect.rect.bottom() > clip.bottom());
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+    use eframe::egui::pos2;
+    use msstudio::editor_engine::EditorBuffer;
+    use msstudio_app::workspace::color_preview_value::ListMember;
+
+    fn member(revision: Revision, display: usize) -> Mark {
+        let y = display as f32 * 20.;
+        Mark {
+            display,
+            list: super::super::ListKey {
+                revision,
+                member: ListMember {
+                    list_start: 7,
+                    list_end: 200,
+                    first_item_start: 0,
+                    item_start: display as u32 * 10,
+                    next_item_start: Some((display as u32 + 1) * 10),
+                },
+                literal: [2, 4],
+                interior: [3, 3],
+            },
+            row: Rect::from_min_max(pos2(0., y), pos2(300., y + 20.)),
+            edges: (20., 180.),
+            has_preview: true,
+        }
+    }
+
+    #[test]
+    fn revealed_row_splits_only_vertical_backdrop_and_blocks_clip_extension() {
+        let revision = EditorBuffer::new_read_only(String::new())
+            .unwrap()
+            .revision();
+        let clip = Rect::from_min_max(pos2(0., 0.), pos2(300., 100.));
+        let full = Measure::new(0, (20., 180.), true).merge(Measure::new(4, (20., 180.), true));
+        let mut extent = |_| Some(full);
+        let mut layer = Backdrops::new([Some(2), None]);
+        let drawn = 0..5;
+        for display in [0, 1, 3, 4] {
+            layer.push(member(revision, display), &drawn, clip, &mut extent);
+        }
+        let Shape::Vec(shapes) = layer.finish(&drawn, clip, &mut extent) else {
+            panic!("ожидались две секции");
+        };
+        let [Shape::Rect(a), Shape::Rect(b)] = shapes.as_slice() else {
+            panic!("редактирование отделяет верхнюю и нижнюю секции");
+        };
+        assert_eq!((a.rect.left(), a.rect.right()), (20., 180.));
+        assert_eq!((b.rect.left(), b.rect.right()), (20., 180.));
+        assert!(a.rect.bottom() <= 40. && b.rect.top() >= 60.);
+        assert_eq!(a.corner_radius, CornerRadius::same(RADIUS));
+        assert_eq!(b.corner_radius, CornerRadius::same(RADIUS));
+
+        let mut clipped = Backdrops::new([Some(2), None]);
+        let drawn = 3..5;
+        for display in [3, 4] {
+            clipped.push(member(revision, display), &drawn, clip, &mut extent);
+        }
+        let Shape::Vec(shapes) = clipped.finish(&drawn, clip, &mut extent) else {
+            panic!("ожидалась секция после раскрытого ряда");
+        };
+        let [Shape::Rect(remaining)] = shapes.as_slice() else {
+            panic!("не расширять подложку за раскрытый ряд");
+        };
+        assert_eq!(remaining.rect.top(), 62.);
     }
 }

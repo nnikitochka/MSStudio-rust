@@ -179,30 +179,15 @@ fn list_stamp(
     active: &EditorDocument,
 ) -> Option<super::super::color_preview::list_backdrop::Stamp> {
     use super::super::color_preview::{self, list_backdrop::Stamp};
-    let caret = active.editor_buffer.as_ref()?;
+    let revision = active.editor_buffer.as_ref()?.revision;
     let typography = Typography::from_context(painter.ctx());
-    let member_at = |byte: usize| {
-        let line = active.document.line_index(byte);
-        let (key, _) = color_preview::list_row(painter.ctx(), active, line)?;
-        let range = key.range(&active.document, line);
-        (range.start <= byte && byte <= range.end).then_some(line)
-    };
-    let reveal = if color_preview::list_focused(painter.ctx()) {
-        let head = member_at(caret.primary.head);
-        let anchor = member_at(caret.primary.anchor);
-        (head.is_some() || anchor.is_some())
-            .then_some((head.unwrap_or(usize::MAX), anchor.unwrap_or(usize::MAX)))
-    } else {
-        None
-    };
     Some(Stamp {
         owner: color_preview::owner(active),
-        revision: caret.revision,
+        revision,
         preview_epoch: color_preview::list_epoch(painter.ctx()),
         dpi: painter.ctx().pixels_per_point().to_bits(),
         font: typography.factor().to_bits(),
         folds: super::projection(active).map_or(0, |p| std::sync::Arc::as_ptr(p) as usize),
-        reveal,
     })
 }
 
@@ -211,7 +196,6 @@ pub(super) fn measure_list(
     active: &EditorDocument,
     key: super::super::color_preview::ListKey,
     palette: &EditorPalette,
-    reveal: numeric_preview::Reveal,
 ) -> Option<super::super::color_preview::list_backdrop::Measure> {
     use super::super::color_preview::{
         self,
@@ -219,6 +203,7 @@ pub(super) fn measure_list(
     };
     let typography = Typography::from_context(painter.ctx());
     let stamp = list_stamp(painter, active)?;
+    let reveal = numeric_preview::Reveal::default();
     measured(painter.ctx(), stamp, key.member.list_start, || {
         let fallback = || {
             // Габарит большой группы переносится компактной сводкой
@@ -260,7 +245,16 @@ pub(super) fn measure_list(
                 Some((key, has_preview, physical))
             },
             |physical, _| {
-                compose_row(painter, active, physical, palette, reveal, None)?.list_edges()
+                compose_row(
+                    painter,
+                    active,
+                    physical,
+                    palette,
+                    reveal,
+                    ComposeMode::ProjectedMeasure,
+                    None,
+                )?
+                .list_edges()
             },
         );
         if let Some(exact) = exact {
@@ -277,8 +271,16 @@ pub(super) fn measure_list(
                 continue;
             };
             if member.member.list_start == key.member.list_start
-                && let Some(edges) = compose_row(painter, active, physical, palette, reveal, None)
-                    .and_then(|line| line.list_edges())
+                && let Some(edges) = compose_row(
+                    painter,
+                    active,
+                    physical,
+                    palette,
+                    reveal,
+                    ComposeMode::ProjectedMeasure,
+                    None,
+                )
+                .and_then(|line| line.list_edges())
             {
                 common = common.aligned(Measure::new(physical, edges, has_preview));
             }
@@ -310,7 +312,7 @@ pub(super) fn aligned_extent(
     {
         return known.width;
     }
-    let reveal = numeric_preview::Reveal::for_editor(active);
+    let reveal = numeric_preview::Reveal::default();
     let mut width = painter
         .ctx()
         .data(|data| data.get_temp::<Cached>(id))
@@ -320,7 +322,14 @@ pub(super) fn aligned_extent(
         if super::physical(active, super::visual(active, physical)) != physical {
             continue;
         }
-        if let Some(visual) = row(painter, active, physical, palette, reveal) {
+        if let Some(visual) = row_in_mode(
+            painter,
+            active,
+            physical,
+            palette,
+            reveal,
+            ComposeMode::ProjectedMeasure,
+        ) {
             width = width.max(visual.width(cell_width));
         }
     }
@@ -330,6 +339,12 @@ pub(super) fn aligned_extent(
     width
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComposeMode {
+    Displayed,
+    ProjectedMeasure,
+}
+
 pub(super) fn row(
     painter: &Painter,
     active: &EditorDocument,
@@ -337,7 +352,25 @@ pub(super) fn row(
     palette: &EditorPalette,
     reveal: numeric_preview::Reveal,
 ) -> Option<VisualLine> {
-    let intrinsic = compose_row(painter, active, physical, palette, reveal, None)?;
+    row_in_mode(
+        painter,
+        active,
+        physical,
+        palette,
+        reveal,
+        ComposeMode::Displayed,
+    )
+}
+
+fn row_in_mode(
+    painter: &Painter,
+    active: &EditorDocument,
+    physical: usize,
+    palette: &EditorPalette,
+    reveal: numeric_preview::Reveal,
+    mode: ComposeMode,
+) -> Option<VisualLine> {
+    let intrinsic = compose_row(painter, active, physical, palette, reveal, mode, None)?;
     let Some((key, _)) = super::super::color_preview::list_row(painter.ctx(), active, physical)
     else {
         return Some(intrinsic);
@@ -345,7 +378,7 @@ pub(super) fn row(
     let Some((left, right)) = intrinsic.list_edges() else {
         return Some(intrinsic);
     };
-    let Some(measure) = measure_list(painter, active, key, palette, reveal) else {
+    let Some(measure) = measure_list(painter, active, key, palette) else {
         return Some(intrinsic);
     };
     let before = (measure.left - left).max(0.);
@@ -361,6 +394,7 @@ pub(super) fn row(
         physical,
         palette,
         reveal,
+        mode,
         Some((before, after)),
     )
 }
@@ -371,17 +405,16 @@ fn compose_row(
     physical: usize,
     palette: &EditorPalette,
     reveal: numeric_preview::Reveal,
+    mode: ComposeMode,
     gaps: Option<(f32, f32)>,
 ) -> Option<VisualLine> {
-    let primary = active.editor_buffer.as_ref()?.primary;
+    active.editor_buffer.as_ref()?;
     let cached = super::super::color_preview::row(painter.ctx(), active, physical);
     let doc = &active.document;
     let range = doc.line_range(physical);
-    let contains = |r: &Range<usize>, byte: usize| r.start <= byte && byte <= r.end;
     let line_start = range.start;
-    let is_revealed = |value: &super::super::color_preview::Value, focused: bool| {
-        let r = line_start + value.range.start..line_start + value.range.end;
-        focused && (contains(&r, primary.head) || contains(&r, primary.anchor))
+    let is_revealed = |value: &super::super::color_preview::Value, focused| {
+        mode == ComposeMode::Displayed && value.revealed(active, line_start, focused)
     };
     let list_member = cached.as_ref().and_then(|(row, focused)| {
         let key = row.list?;
@@ -393,7 +426,9 @@ fn compose_row(
         if interior != (line_start + value.interior.start..line_start + value.interior.end) {
             return None;
         }
-        Some((outer, interior, value, is_revealed(value, *focused)))
+        // Раскрытый элемент выходит из проекции полностью. Его исходные
+        // кавычки и текст больше не получают виртуальных промежутков.
+        (!is_revealed(value, *focused)).then_some((outer, interior, value))
     });
     let mut values = cached
         .as_ref()
@@ -431,7 +466,7 @@ fn compose_row(
         glyphs: &mut glyphs,
     };
     let mut colour_projected = false;
-    if let Some((outer, interior, value, raw)) = list_member {
+    if let Some((outer, interior, value)) = list_member {
         let (before, after) = gaps.unwrap_or_default();
         composer.source(
             &original,
@@ -449,25 +484,21 @@ fn compose_row(
             grouped,
         );
         let first = *composer.glyphs;
-        if raw {
-            composer.source(&original, range.start, interior.clone(), reveal, grouped);
-        } else {
-            let start = composer.job.text.len();
-            let bitmap = value.append(painter, composer.job, typography);
-            composer.push(
-                start,
-                interior.clone(),
-                PartKind::Preview {
-                    bitmap,
-                    boundaries: value.boundaries.clone(),
-                },
-                (
-                    doc.line_column(interior.start).1,
-                    doc.line_column(interior.end).1,
-                ),
-            );
-            colour_projected = true;
-        }
+        let start = composer.job.text.len();
+        let bitmap = value.append(painter, composer.job, typography);
+        composer.push(
+            start,
+            interior.clone(),
+            PartKind::Preview {
+                bitmap,
+                boundaries: value.boundaries.clone(),
+            },
+            (
+                doc.line_column(interior.start).1,
+                doc.line_column(interior.end).1,
+            ),
+        );
+        colour_projected = true;
         composer.gap(painter, typography, interior.end, after);
         composer.map.list_glyphs = Some(first..*composer.glyphs);
         composer.source(

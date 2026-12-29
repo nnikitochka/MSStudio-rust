@@ -849,7 +849,7 @@ fn active_list_projects_all_plain_empty_and_style_only_members_but_not_other_lis
 }
 
 #[test]
-fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned() {
+fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
     use crate::ui::{
         Studio,
         editor::{folding, test_fixture},
@@ -860,7 +860,7 @@ fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned()
     let ctx = Context::default();
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
     let source =
-        "lore = [\n  \"&aLong message\",\n    \"short\", # comment\n  \"&f\",\n  \"\"\n]\n";
+        "lore = [\n  \"&a&b&c&dLong message\",\n    \"short\", # comment\n  \"&f\",\n  \"\"\n]\n";
     let (mut workspace, mut active) = test_fixture::editor(source, "list.conf", true);
     set_config(
         &ctx,
@@ -913,12 +913,17 @@ fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned()
                 Localization::russian(),
             )
         };
-        let verify = |doc: &crate::presentation::EditorDocument| {
-            let first = layout(doc, 1);
-            let expected = first.list_edges().unwrap();
+        let verify = |doc: &crate::presentation::EditorDocument, skipped: &[usize]| {
+            let first = (1..=4).find(|line| !skipped.contains(line)).unwrap();
+            let expected = layout(doc, first).list_edges().unwrap();
             let tolerance = 1. / ui.pixels_per_point() + 0.1;
             for line in 1..=4 {
                 let visual = layout(doc, line);
+                if skipped.contains(&line) {
+                    assert!(visual.list_edges().is_none(), "{line} still has a backdrop");
+                    assert_eq!(visual.galley.text(), doc.document.line(line), "{line}");
+                    continue;
+                }
                 let actual = visual.list_edges().unwrap();
                 assert!(
                     (actual.0 - expected.0).abs() <= tolerance,
@@ -954,13 +959,26 @@ fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned()
             }
             expected
         };
-        let before = verify(&active);
-        let empty =
-            active.document.line_range(4).start + active.document.line(4).find('"').unwrap() + 1;
-        test_fixture::select(&mut workspace, &mut active, Selection::caret(empty));
+        let before = verify(&active, &[]);
+        let source_at = |doc: &crate::presentation::EditorDocument, line| {
+            doc.document.line_range(line).start + doc.document.line(line).find('"').unwrap() + 1
+        };
+        for line in 1..=4 {
+            let byte = source_at(&active, line);
+            test_fixture::select(&mut workspace, &mut active, Selection::caret(byte));
+            super::super::begin(&ctx, &active, true);
+            assert!(super::super::revealed_list_rows(&ctx, &active).contains(&Some(line)));
+            assert_eq!(verify(&active, &[line]), before, "{line}");
+            super::super::begin(&ctx, &active, false);
+            assert_eq!(verify(&active, &[]), before, "blur {line}");
+        }
+        let anchor = source_at(&active, 1);
+        let head = source_at(&active, 3);
+        test_fixture::select(&mut workspace, &mut active, Selection { anchor, head });
         super::super::begin(&ctx, &active, true);
-        let after = verify(&active);
-        assert!((before.1 - after.1).abs() <= 1. / ui.pixels_per_point() + 0.1);
+        assert_eq!(verify(&active, &[1, 3]), before);
+        super::super::begin(&ctx, &active, false);
+        assert_eq!(verify(&active, &[]), before);
         assert_eq!(&*active.document.text, source);
     })
     .drop_without_applying_deltas();
