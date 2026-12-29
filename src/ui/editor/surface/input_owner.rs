@@ -64,6 +64,7 @@ pub(in crate::ui) fn loses_input_owner(
         Action::NextFile | Action::PreviousFile => has_other_tabs,
         Action::OpenFile(other) => other != file,
         Action::CloseFile(closed)
+        | Action::OpenHoconUsage { file: closed, .. }
         | Action::SetCaret(closed, ..)
         | Action::NavigateStickyScope(closed, ..)
         | Action::ToggleFold(closed, ..)
@@ -152,6 +153,8 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::ToggleFolder(_)
         | Action::Window(WindowAction::Close | WindowAction::Minimize) => true,
         Action::Unavailable
+        | Action::HideHoconUsageLenses
+        | Action::HideAllCodeVision
         | Action::CancelStorageOperation(_)
         | Action::Notification(_)
         | Action::SearchLogs
