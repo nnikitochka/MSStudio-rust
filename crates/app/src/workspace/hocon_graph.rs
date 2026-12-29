@@ -425,3 +425,71 @@ impl Workspace {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::editor_engine::{Command, Replacement, Selection, TextLimit};
+
+    #[test]
+    fn hocon_usage_projection_preserves_a_key_between_exact_delta_ranges() {
+        let source = "# a\nlabel = 1\nref = ${label}\n# b\n";
+        let start = source.find("label").unwrap();
+        let other = source.rfind('b').unwrap();
+        let path = Path::new("source.conf");
+        let mut metadata = PreviewMetadata {
+            hocon_usage_lenses: Some(Arc::new(HoconUsageLenses {
+                stamp: 1,
+                path: Arc::from(path),
+                complete: true,
+                declarations_complete: true,
+                declarations: vec![HoconUsageDeclaration {
+                    complete: true,
+                    range: start..start + 5,
+                    line: 1,
+                    usages: vec![HoconUsageSite::fixture(path, 2, 0, "ref = ${label}", 8..13)],
+                }],
+            })),
+            ..Default::default()
+        };
+        let mut buffer = EditorBuffer::new(source.into(), TextLimit::default()).unwrap();
+        let old = buffer.revision();
+        buffer
+            .apply(
+                old,
+                &[
+                    Replacement {
+                        range: 2..3,
+                        text: "long",
+                    },
+                    Replacement {
+                        range: other..other + 1,
+                        text: "x",
+                    },
+                ],
+                &[Selection::caret(0)],
+                0,
+            )
+            .unwrap();
+
+        let check = |metadata: &PreviewMetadata, start| {
+            assert!(metadata.hocon_usage_lenses.is_none());
+            let items = metadata.pending_hocon_usage_labels.as_ref().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].range, start..start + 5);
+            assert_eq!((items[0].line, items[0].count), (1, 1));
+        };
+        metadata.project_hocon_usage_labels(&buffer, old);
+        check(&metadata, start + 3);
+
+        let edited = buffer.revision();
+        buffer.dispatch(edited, Command::Undo).unwrap();
+        metadata.project_hocon_usage_labels(&buffer, edited);
+        check(&metadata, start);
+
+        let undone = buffer.revision();
+        buffer.dispatch(undone, Command::Redo).unwrap();
+        metadata.project_hocon_usage_labels(&buffer, undone);
+        check(&metadata, start + 3);
+    }
+}

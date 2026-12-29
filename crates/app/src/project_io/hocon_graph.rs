@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn code_vision_keeps_a_key_between_indentation_deltas_and_undo_redo() {
+    fn code_vision_revalidates_anchors_after_a_whole_block_replacement() {
         use crate::workspace::editor_commands::Operation;
         let source = format!("# list\n{USAGE_SOURCE}end = 1\n");
         let mut f = EditingFixture::for_file("screen.conf", &source);
@@ -476,11 +476,22 @@ mod tests {
         let changed = graphed_document(&f);
         let after = changed.text.find("label").unwrap();
         assert!(after > before);
-        pending(&f, after..after + 5, 1, 1);
+        // Indent пока посылает одну замену всего блока. Перенос
+        // непроверенного якоря через неё намеренно запрещён.
+        assert!(changed.pending_hocon_usage_labels().is_none());
+        assert!(changed.hocon_usage_lenses().is_none());
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+
         edit(&mut f, vec![EditorInput::Undo]);
-        pending(&f, before..before + 5, 1, 1);
+        assert!(graphed_document(&f).pending_hocon_usage_labels().is_none());
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+
         edit(&mut f, vec![EditorInput::Redo]);
-        pending(&f, after..after + 5, 1, 1);
+        assert!(graphed_document(&f).pending_hocon_usage_labels().is_none());
         analyze(&mut f);
         resolve(&mut f);
         usages(&f, "label", 1);
@@ -520,6 +531,8 @@ mod tests {
         complete(&mut f.state, &f.repo, move_to_other);
         let other = f.state.model().editor.document.unwrap().id;
         assert_ne!(other, f.file);
+        // Кадр другой вкладки вызывает тот же sync, что и poll_hocon_graph.
+        f.state.sync_hocon_graph();
         action(&mut f.state, &f.repo, Action::OpenFile(f.file));
         resolve(&mut f);
         let start = source.find("label").unwrap();
