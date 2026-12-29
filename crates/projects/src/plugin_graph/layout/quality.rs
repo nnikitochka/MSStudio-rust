@@ -187,3 +187,23 @@ mod tests {
         );
     }
 }
+impl Quality {
+    pub(super) fn no_worse(&self, old: &Self) -> bool {
+        self.crossings <= old.crossings
+            && self.length <= old.length
+            && self.tail <= old.tail
+            && self.longest <= old.longest
+    }
+}
+
+impl Quality {
+    pub(super) fn length(&self) -> u64 {
+        self.length
+    }
+    pub(super) fn tail(&self) -> u32 {
+        self.tail
+    }
+    pub(super) fn longest(&self) -> u32 {
+        self.longest
+    }
+}

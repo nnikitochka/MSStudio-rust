@@ -923,3 +923,6 @@ mod refine_tests {
         assert_eq!(near_parallel(&line, &others), (1, 20));
     }
 }
+
+mod safety;
+pub(super) use safety::optimize as safety_optimize;
