@@ -855,7 +855,7 @@ fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned()
         editor::{folding, test_fixture},
         test_support::HeadlessContextExt,
     };
-    use eframe::egui::{RawInput, Rect, pos2, text::CharIndex, vec2};
+    use eframe::egui::{RawInput, Rect, pos2, vec2};
     use msstudio::editor_engine::Selection;
     let ctx = Context::default();
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
@@ -936,11 +936,9 @@ fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned()
                 let galley = &visual.galley;
                 let row = &galley.rows[0];
                 let x = |byte| {
-                    let glyph = map.source_glyph_index(byte, galley.text()).unwrap();
-                    (
-                        row.x_offset(CharIndex(glyph)),
-                        row.x_offset(CharIndex(glyph + 1)),
-                    )
+                    let index = map.source_glyph_index(byte, galley.text()).unwrap();
+                    let glyph = &row.glyphs[index];
+                    (row.pos.x + glyph.pos.x, row.pos.x + glyph.max_x())
                 };
                 let (left, right) = map.list_edges(galley).unwrap();
                 assert!(x(open).1 <= left + tolerance && x(close).0 >= right - tolerance);
