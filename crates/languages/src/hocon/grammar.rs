@@ -9,7 +9,7 @@ use super::{
     HoconDiagnostic, HoconDiagnosticKind, HoconDiagnosticReason as R, HoconHighlightKind as H,
     lexer::{Kind, Token},
     path,
-    references::{Builder, Field, Shape},
+    references::{Builder, Field, Resource, Shape},
 };
 
 const MAX_DEPTH: usize = 128;
@@ -39,8 +39,18 @@ pub(super) fn check(
     deadline: Instant,
     material_at: Option<usize>,
 ) -> Result<Parsed> {
-    let references = (material_at.is_none()
-        && tokens.iter().any(|token| token.kind == Kind::Substitution))
+    check_mode(source, tokens, deadline, material_at, false)
+}
+
+pub(super) fn check_mode(
+    source: &str,
+    tokens: &mut [Token],
+    deadline: Instant,
+    material_at: Option<usize>,
+    imported: bool,
+) -> Result<Parsed> {
+    let references = (imported
+        || material_at.is_none() && tokens.iter().any(|token| token.kind == Kind::Substitution))
     .then(Builder::default);
     let mut parser = Parser {
         source,
@@ -198,9 +208,9 @@ impl Parser<'_> {
             let start = self.range().start;
             let mut evidence = ValueEvidence::default();
             if self.include_keyword() {
-                self.include()?;
+                let (required, resource) = self.include()?;
                 if let Some((references, scope)) = self.references.as_mut().zip(self.scope) {
-                    references.include(scope, start);
+                    references.include(scope, start, required, resource);
                 }
             } else {
                 let key = self.path(H::Key)?;
@@ -571,25 +581,29 @@ impl Parser<'_> {
             })
     }
 
-    fn include(&mut self) -> Result {
+    fn include(&mut self) -> Result<(bool, Resource)> {
         self.mark(H::Include);
         self.advance()?;
         self.newlines();
         if self.word_is("required") {
             self.open_include_call()?;
-            self.include_resource()?;
-            self.close_include_call()
+            let resource = self.include_resource()?;
+            self.close_include_call()?;
+            Ok((true, resource))
         } else {
-            self.include_resource()
+            Ok((false, self.include_resource()?))
         }
     }
 
-    fn include_resource(&mut self) -> Result {
+    fn include_resource(&mut self) -> Result<Resource> {
         if self.kind() == Some(Kind::Quoted) {
-            return self.advance();
+            let resource = Resource::Sibling(self.range());
+            self.advance()?;
+            return Ok(resource);
         }
         let url = self.word_is("url");
-        if !url && !self.word_is("file") && !self.word_is("classpath") {
+        let file = self.word_is("file");
+        if !url && !file && !self.word_is("classpath") {
             return Err(self.error(R::ExpectedIncludeResource));
         }
         self.open_include_call()?;
@@ -601,8 +615,14 @@ impl Parser<'_> {
         if url && impossible_url(&self.source[argument.range()]) {
             return Err(syntax(argument.range(), R::InvalidIncludeUrl));
         }
+        let resource = if file {
+            Resource::File(argument.range())
+        } else {
+            Resource::External
+        };
         self.advance()?;
-        self.close_include_call()
+        self.close_include_call()?;
+        Ok(resource)
     }
 
     fn open_include_call(&mut self) -> Result {

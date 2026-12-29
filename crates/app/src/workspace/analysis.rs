@@ -368,14 +368,18 @@ impl SyntaxAnalysis {
         }
     }
 
-    pub(super) fn reference_declaration(&self, source: &Range<usize>) -> Option<Range<usize>> {
+    pub(crate) fn reference_declaration(
+        &self,
+        source: &Range<usize>,
+    ) -> Option<(Option<&Path>, Range<usize>)> {
         let Self::Hocon(analysis) = self else {
             return None;
         };
         let targets = analysis.reference_targets();
         let index = targets.partition_point(|target| target.source().start < source.start);
         let target = targets.get(index)?;
-        (target.source() == *source).then(|| target.declaration())
+        (target.source() == *source)
+            .then(|| (analysis.reference_document(target), target.declaration()))
     }
 
     pub fn bytes(&self) -> usize {

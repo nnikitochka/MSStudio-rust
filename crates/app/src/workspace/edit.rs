@@ -48,7 +48,7 @@ pub enum TextEncoding {
 }
 
 impl TextEncoding {
-    fn detect(raw: &str) -> Self {
+    pub(crate) fn detect(raw: &str) -> Self {
         let bom = raw.starts_with('\u{feff}');
         let mut crlf = false;
         let mut lf = false;
@@ -70,15 +70,23 @@ impl TextEncoding {
         }
     }
 
-    fn decode(self, raw: Arc<str>) -> Arc<str> {
+    pub(crate) fn decode_view(self, raw: &str) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
         match self {
-            Self::Lf { bom: false } | Self::Mixed => raw,
-            Self::Lf { bom: true } => Arc::from(raw.strip_prefix('\u{feff}').unwrap_or(&raw)),
-            Self::Crlf { bom: _ } => Arc::from(
+            Self::Lf { bom: false } | Self::Mixed => Cow::Borrowed(raw),
+            Self::Lf { bom: true } => Cow::Borrowed(raw.strip_prefix('\u{feff}').unwrap_or(raw)),
+            Self::Crlf { .. } => Cow::Owned(
                 raw.strip_prefix('\u{feff}')
-                    .unwrap_or(&raw)
+                    .unwrap_or(raw)
                     .replace("\r\n", "\n"),
             ),
+        }
+    }
+
+    pub(crate) fn decode(self, raw: Arc<str>) -> Arc<str> {
+        match self {
+            Self::Lf { bom: false } | Self::Mixed => raw,
+            _ => self.decode_view(&raw).into(),
         }
     }
 
@@ -934,5 +942,30 @@ impl Workspace {
             }
         }
         (failure, can_leave)
+    }
+}
+
+impl Workspace {
+    pub(super) fn editor_metadata(&self, id: FileId) -> Option<&super::PreviewMetadata> {
+        self.edits
+            .states
+            .get(&id)
+            .and_then(|state| state.editor_buffer.as_ref())
+            .map(|editor| &editor.metadata)
+            .or_else(|| self.previews.get(&id).map(|preview| &preview.metadata))
+    }
+
+    pub(super) fn replace_hocon_metadata(&mut self, id: FileId, metadata: super::PreviewMetadata) {
+        if let Some(editor) = self
+            .edits
+            .states
+            .get_mut(&id)
+            .and_then(|state| state.editor_buffer.as_mut())
+        {
+            editor.metadata = metadata;
+            // Меняются только ссылки и семантическая диагностика. Структура/складки того же текста прежние.
+        } else if let Some(preview) = self.previews.get_mut(&id) {
+            preview.metadata = metadata;
+        }
     }
 }

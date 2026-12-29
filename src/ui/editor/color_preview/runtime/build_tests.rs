@@ -168,6 +168,8 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
     state.build_watch_event(WatchEvent {
         scope: scope.clone(),
         available: true,
+        hocon_only: false,
+        hocon: Default::default(),
         artifacts: true,
     });
     let request = state.take_build_request().unwrap();
@@ -337,6 +339,8 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
     state.build_watch_event(WatchEvent {
         scope: scope.clone(),
         available: true,
+        hocon_only: false,
+        hocon: Default::default(),
         artifacts: true,
     });
     let request = state.take_build_request().unwrap();

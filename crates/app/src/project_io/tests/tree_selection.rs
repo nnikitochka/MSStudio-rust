@@ -673,6 +673,8 @@ fn build_panels_follow_native_events_and_keep_drafts_focus_and_scope() {
     state.build_watch_event(WatchEvent {
         scope: in_flight.scope.clone(),
         available: true,
+        hocon_only: false,
+        hocon: Default::default(),
         artifacts: false,
     });
     assert!(!state.complete_build(in_flight, snapshot));

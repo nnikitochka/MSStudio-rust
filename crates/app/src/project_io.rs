@@ -51,6 +51,8 @@ mod batch;
 mod deletion;
 mod documents;
 mod file_copy;
+mod hocon_graph;
+mod hocon_index;
 mod java_catalog;
 mod movement;
 mod naming;
@@ -87,6 +89,8 @@ pub struct ProjectIo {
     build_watch: DirectorySubscription,
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
     plugin_board_pending: Option<plugin_board::Job>,
+    hocon_pending: Option<Box<hocon_graph::Pending>>,
+    hocon_index: Option<Box<hocon_index::Pending>>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
     recovery: Result<RecoveryRepository, ProjectError>,
     trash: Result<TrashRepository, ProjectError>,
@@ -135,6 +139,8 @@ impl DirectorySubscription {
                         return scope.map(|(_, scope)| WatchEvent {
                             scope,
                             available: false,
+                            hocon_only: false,
+                            hocon: crate::domain::projects::HoconChanges::Rescan,
                             artifacts: directory == WatchDirectory::Build,
                         });
                     }
@@ -166,6 +172,8 @@ impl ProjectIo {
             build_watch: DirectorySubscription::default(),
             build_pending: None,
             plugin_board_pending: None,
+            hocon_pending: None,
+            hocon_index: None,
             opening_external: None,
             recovery: RecoveryRepository::default_local(),
             trash: TrashRepository::default_local(),

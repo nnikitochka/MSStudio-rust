@@ -2,7 +2,7 @@
 #[cfg(test)]
 use super::test_support;
 use super::{
-    Action, Context, Instant, Key, KeyboardKey, Modifiers, PanelId, Studio, Ui, UiBuilder,
+    Action, Context, Effect, Instant, Key, KeyboardKey, Modifiers, PanelId, Studio, Ui, UiBuilder,
     WorkbenchLayout, WorkbenchModel, configuration, dialog_geometry, editor, file_drop, island,
     naming, project, settings, terminal, widgets,
 };
@@ -629,7 +629,13 @@ impl Studio {
             )
         });
         let completion_guard = self.completion_before_edit(&input);
-        let feedback = self.presentation.apply_editor_batch(input, Instant::now());
+        let (feedback, navigation) = self
+            .presentation
+            .apply_editor_batch_with_navigation(input, Instant::now());
+        let navigated = !matches!(navigation, Effect::None);
+        if navigated {
+            self.apply_effect(context, navigation);
+        }
         if let Some(guard) = completion_guard {
             if feedback.error.is_none() {
                 self.completion_after_edit(guard);
@@ -668,7 +674,7 @@ impl Studio {
                 revision,
             );
         }
-        feedback.changed || feedback.error.is_some()
+        navigated || feedback.changed || feedback.error.is_some()
     }
 
     fn draw_frozen_workbench(&self, ui: &mut Ui, layout: &WorkbenchLayout, model: &WorkbenchModel) {

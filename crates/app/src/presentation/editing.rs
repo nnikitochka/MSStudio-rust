@@ -61,6 +61,9 @@ impl Presentation {
         }
         let id = input.id;
         let feedback = self.workspace.apply_editor_batch(input, now);
+        if feedback.text_changed {
+            self.hocon_buffer_changed(id);
+        }
         if feedback.reveal_caret {
             self.reveal_caret = Some(id);
         }
@@ -252,6 +255,9 @@ impl Presentation {
             }],
         };
         let feedback = self.workspace.apply_editor_batch(input, now);
+        if feedback.text_changed {
+            self.hocon_buffer_changed(id);
+        }
         if feedback.text_changed {
             self.set_focus(FocusTarget::Editor);
         }

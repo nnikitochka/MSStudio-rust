@@ -17,14 +17,13 @@ use windows_sys::Win32::{
     Storage::FileSystem::{DELETE, FILE_SHARE_READ},
 };
 
-use super::{CACHE_DIR, CACHE_FILE, MAX_CACHE_BYTES};
+use super::{CACHE_DIR, CacheSlot, FileStamp};
 use crate::project_files::safe_open::windows::{
     FileOptions, PinnedDir, file_identity, remove_file, rename_file,
 };
 
 use crate::project_files::safe_open::windows_permissions::private_permissions;
 
-const LOCK: &str = "artifacts.lock";
 struct Descriptor(*mut c_void);
 impl Drop for Descriptor {
     fn drop(&mut self) {
@@ -86,43 +85,60 @@ fn checked_file(file: File) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_at(directory: &PinnedDir) -> io::Result<Option<Vec<u8>>> {
+fn read_at(directory: &PinnedDir, slot: CacheSlot<'_>) -> io::Result<Option<Vec<u8>>> {
     // Deny sharing for writers and renames while comparing the old data.
     let file = match directory.open_file(
-        OsStr::new(CACHE_FILE),
+        OsStr::new(slot.name),
         FileOptions::new().read(true).share_mode(FILE_SHARE_READ),
     ) {
         Ok(file) => checked_file(file)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if file.metadata()?.len() > MAX_CACHE_BYTES as u64 {
+    if file.metadata()?.len() > slot.limit as u64 {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CACHE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_CACHE_BYTES {
+    file.take(slot.limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > slot.limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok(Some(bytes))
 }
 
-pub(super) fn read(root: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(in crate::projects) fn read_slot(
+    root: &Path,
+    slot: CacheSlot<'_>,
+) -> io::Result<Option<Vec<u8>>> {
     let root = PinnedDir::open(root)?;
+    if let Some(expected) = slot.expected_root
+        && crate::project_files::file_identity::FileIdentity::from_file(root.handle())? != expected
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let Some(directory) = open_cache(&root, false)? else {
         return Ok(None);
     };
-    read_at(&directory)
+    read_at(&directory, slot)
 }
 
-pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() > MAX_CACHE_BYTES {
+pub(in crate::projects) fn write_slot(
+    root: &Path,
+    slot: CacheSlot<'_>,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+) -> io::Result<Option<FileStamp>> {
+    if bytes.len() > slot.limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     let root = PinnedDir::open(root)?;
+    if let Some(expected) = slot.expected_root
+        && crate::project_files::file_identity::FileIdentity::from_file(root.handle())? != expected
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let directory = open_cache(&root, true)?.ok_or(io::ErrorKind::NotFound)?;
-    let lock_name = OsStr::new(LOCK);
+    let lock_name = OsStr::new(slot.lock);
     let mut lock_options = FileOptions::new();
     lock_options.read(true).write(true).share_mode(0);
     let lock = checked_file(match directory.open_file(lock_name, &mut lock_options) {
@@ -142,15 +158,15 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
     // competing opens, including concurrent lock-file replacement.
     lock.try_lock()
         .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-    if read_at(&directory)?.as_deref() != expected {
-        return Ok(());
+    if read_at(&directory, slot)?.as_deref() != expected {
+        return Ok(None);
     }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let file = (0..32)
         .find_map(|_| {
             let name = format!(
-                ".artifacts-{}-{}.tmp",
+                ".cache-{}-{}.tmp",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
             );
@@ -177,27 +193,29 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
         }
         (&file).write_all(bytes)?;
         file.sync_all()?;
-        if read_at(&directory)?.as_deref() != expected {
+        if read_at(&directory, slot)?.as_deref() != expected {
             return Ok(false);
         }
         // PinnedDir holds all ancestors against substitution. Only replace
         // a checked regular cache file, never an unexpectedly created entry.
-        rename_file(
-            &file,
-            &directory,
-            OsStr::new(CACHE_FILE),
-            expected.is_some(),
-        )?;
+        rename_file(&file, &directory, OsStr::new(slot.name), expected.is_some())?;
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
         let _ = remove_file(&file);
     }
-    result.map(|_| ())
+    match result? {
+        true => slot
+            .expected_root
+            .map(|_| FileStamp::for_file(&file))
+            .transpose(),
+        false => Ok(None),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{read_cache as read, write_cache as write};
     use super::*;
     use crate::projects::tests::TestArea;
 

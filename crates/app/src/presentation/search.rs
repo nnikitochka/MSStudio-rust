@@ -546,6 +546,7 @@ mod tests {
             panic!("first preview must read actual file")
         };
         state.complete_project(ProjectCompletion::ReadFile {
+            reference: None,
             project: id,
             id: file,
             result: project
@@ -602,6 +603,7 @@ mod tests {
         };
         assert_eq!(file, game_id);
         state.complete_project(ProjectCompletion::ReadFile {
+            reference: None,
             project: id,
             id: file,
             result: project

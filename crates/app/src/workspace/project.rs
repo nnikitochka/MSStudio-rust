@@ -11,6 +11,13 @@ use crate::domain::{
 
 use super::*;
 
+#[derive(Default)]
+struct TreeIndex {
+    files: HashMap<ProjectFileId, FileId>,
+    folders: HashMap<ProjectFileId, FolderId>,
+    hocon: Vec<FileId>,
+}
+
 impl Workspace {
     /// Освобождает чистые снимки изменённых файлов,
     /// сохраняя сами вкладки и несохранённые данные пользователя.
@@ -796,6 +803,7 @@ impl Workspace {
             id: root.id(),
             name: root.name().into(),
             nodes: Vec::new(),
+            hocon: Default::default(),
             configuration_files: [None; crate::configuration::ConfigurationFile::ALL.len()],
             health: RootHealth::Pending,
             binding: root.binding(),
@@ -836,25 +844,28 @@ impl Workspace {
         let (tree, health) = scan_health(tree);
         let mut partial = health != RootHealth::Ready;
         let directory = vec![Arc::<str>::from(root.name())];
+        let mut index = TreeIndex::default();
         let children = tree.map_or_else(Vec::new, |tree| {
             self.convert_nodes(
                 root.id(),
                 tree.entries(),
                 &directory,
                 &mut partial,
-                &mut HashMap::new(),
-                &mut HashMap::new(),
+                &mut index,
             )
         });
         if partial {
             self.partial_roots += 1;
         }
         collect_files(&children, &mut self.file_order);
+        let mut hocon = super::hocon_inventory::Inventory::default();
+        self.hocon_index_pending |= hocon.set(index.hocon);
         let configuration_files = configuration_index(&children, &self.files, &self.folders);
         self.server_trees.push(ServerTree {
             id: root.id(),
             name: root.name().into(),
             nodes: children,
+            hocon,
             configuration_files,
             health: if partial && health == RootHealth::Ready {
                 RootHealth::Partial
@@ -1042,7 +1053,7 @@ impl Workspace {
         retain_open: bool,
         partial: &mut bool,
     ) -> Vec<Node> {
-        let mut files_by_source: HashMap<_, _> = self
+        let files_by_source: HashMap<_, _> = self
             .files
             .iter()
             .filter_map(|(&id, meta)| {
@@ -1050,21 +1061,22 @@ impl Workspace {
                 (source.root_id() == root_id).then(|| (source.clone(), id))
             })
             .collect();
-        let mut folders_by_source: HashMap<_, _> = self
+        let folders_by_source: HashMap<_, _> = self
             .folders
             .iter()
             .filter(|(_, source)| source.root_id() == root_id)
             .map(|(&id, source)| (source.clone(), id))
             .collect();
-        let nodes = self.convert_nodes(
-            root_id,
-            entries,
-            &[root_name],
-            partial,
-            &mut files_by_source,
-            &mut folders_by_source,
-        );
-        let unavailable: HashSet<_> = files_by_source.into_values().collect();
+        let mut index = TreeIndex {
+            files: files_by_source,
+            folders: folders_by_source,
+            hocon: Vec::new(),
+        };
+        let nodes = self.convert_nodes(root_id, entries, &[root_name], partial, &mut index);
+        if let Some(tree) = self.server_trees.iter_mut().find(|tree| tree.id == root_id) {
+            self.hocon_index_pending |= tree.hocon.set(index.hocon);
+        }
+        let unavailable: HashSet<_> = index.files.into_values().collect();
         for &id in &unavailable {
             if self.tab_has_pending_data(id)
                 || ((*partial || retain_open) && self.open_files.contains(&id))
@@ -1087,7 +1099,7 @@ impl Workspace {
             .retain(|id| !unavailable.contains(id) || retain_open && self.open_files.contains(id));
         // Папки не нужны отсутствующим вкладкам. Не накапливаем метаданные
         // прежних снимков даже при повторяющемся неполном сканировании.
-        for id in folders_by_source.into_values() {
+        for id in index.folders.into_values() {
             self.folders.remove(&id);
             self.expanded.remove(&id);
         }
@@ -1179,8 +1191,7 @@ impl Workspace {
         nodes: &[ProjectNode],
         directory: &[Arc<str>],
         partial: &mut bool,
-        files_by_source: &mut HashMap<ProjectFileId, FileId>,
-        folders_by_source: &mut HashMap<ProjectFileId, FolderId>,
+        index: &mut TreeIndex,
     ) -> Vec<Node> {
         let mut result = Vec::new();
         // Непосредственные файлы одного каталога разделяют массив пути.
@@ -1197,20 +1208,14 @@ impl Workspace {
                 match node.kind() {
                     NodeKind::Directory { children } => {
                         let source = ProjectFileId::new(root_id, node.relative_path().into());
-                        let id = folders_by_source
+                        let id = index
+                            .folders
                             .remove(&source)
                             .unwrap_or_else(|| FolderId::Live(self.allocate_id()));
                         self.folders.insert(id, source);
                         let mut path = directory.to_vec();
                         path.push(name.clone());
-                        let children = self.convert_nodes(
-                            root_id,
-                            children,
-                            &path,
-                            partial,
-                            files_by_source,
-                            folders_by_source,
-                        );
+                        let children = self.convert_nodes(root_id, children, &path, partial, index);
                         Node::Folder {
                             id,
                             name,
@@ -1220,9 +1225,13 @@ impl Workspace {
                     }
                     NodeKind::File(disk_kind) => {
                         let source = ProjectFileId::new(root_id, node.relative_path().into());
-                        let id = files_by_source
+                        let id = index
+                            .files
                             .remove(&source)
                             .unwrap_or_else(|| FileId::Live(self.allocate_id()));
+                        if *disk_kind == DiskKind::Hocon {
+                            index.hocon.push(id);
+                        }
                         self.retained_files.remove(&id);
                         let (kind, language) = if self.nbts.contains_key(&id) {
                             (FileKind::Nbt, "NBT")

@@ -40,7 +40,6 @@ pub(crate) fn is_build_cache_name(name: &OsStr) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CACHE_FILE: &str = "artifacts.json";
 const FORMAT_VERSION: u32 = 3; // v3 сохраняет provides и не принимает неполную старую схему
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -296,18 +295,47 @@ pub(super) fn refresh_cancellable(root: &Path, cancel: &AtomicBool) -> Option<Bu
     Some(cache.artifacts())
 }
 
+/// Общая запись в защищённом каталоге .msstudio. Имена задают только
+/// внутренние владельцы кэша, не пути из содержимого проекта или индекса.
+#[derive(Clone, Copy)]
+pub(super) struct CacheSlot<'a> {
+    pub(super) name: &'a str,
+    pub(super) lock: &'static str,
+    pub(super) limit: usize,
+    pub(super) expected_root: Option<crate::project_files::file_identity::FileIdentity>,
+}
+
+const ARTIFACTS: CacheSlot<'static> = CacheSlot {
+    name: CACHE_FILE,
+    lock: "artifacts.lock",
+    limit: MAX_CACHE_BYTES,
+    expected_root: None,
+};
+
+fn read_cache(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_slot(root, ARTIFACTS)
+}
+
+fn write_cache(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
+    write_slot(root, ARTIFACTS, expected, bytes).map(drop)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use cache_io::{read as read_cache, write as write_cache};
+pub(super) use cache_io::{read_slot, write_slot};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn read_cache(_root: &Path) -> io::Result<Option<Vec<u8>>> {
-    // Здесь уже действует только переносимый read-only обход сборки.
+pub(super) fn read_slot(_root: &Path, _slot: CacheSlot<'_>) -> io::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn write_cache(_root: &Path, _expected: Option<&[u8]>, _bytes: &[u8]) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+pub(super) fn write_slot(
+    _root: &Path,
+    _slot: CacheSlot<'_>,
+    _expected: Option<&[u8]>,
+    _bytes: &[u8],
+) -> io::Result<Option<FileStamp>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[derive(Debug, PartialEq)]

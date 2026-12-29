@@ -1,5 +1,75 @@
 use super::{DirectoryWatcher, WatchDirectory, WatchScope};
 use std::time::Duration;
+#[test]
+fn hocon_content_reports_only_the_changed_file_after_creation() {
+    use super::HoconChanges;
+    let area = crate::projects::tests::TestArea::new();
+    let repo = area.repo();
+    let root = area.dir("build");
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/nearby.yml"), "old").unwrap();
+    let project = repo.create("Hocon").unwrap();
+    let project = repo.add_root(&project.id(), "Build", &root).unwrap();
+    let scope = WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::new(WatchDirectory::Build, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    watcher.sync(Some(scope));
+    let take = || {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        watcher.take().unwrap()
+    };
+    assert!(take().available);
+
+    let relative = std::path::PathBuf::from("nested/values.CoNf");
+    let file = root.join(&relative);
+    std::fs::write(&file, "old=1").unwrap();
+    let event = take();
+    assert!(event.available && !event.hocon_only);
+    assert!(
+        matches!(event.hocon, HoconChanges::Rescan)
+            || event.hocon == HoconChanges::Paths(vec![relative.clone()])
+    );
+
+    // Соседний изменённый YAML не должен ни сбросить индекс, ни запросить дерево.
+    std::fs::write(root.join("nested/nearby.yml"), "new").unwrap();
+    std::fs::write(&file, "new=2").unwrap();
+    let event = take();
+    assert!(
+        event.available && !event.artifacts && event.hocon_only,
+        "{event:?}"
+    );
+    assert_eq!(event.hocon, HoconChanges::Paths(vec![relative.clone()]));
+
+    std::fs::remove_file(file).unwrap();
+    let event = take();
+    assert!(!event.hocon_only);
+    assert!(
+        matches!(event.hocon, HoconChanges::Rescan)
+            || event.hocon == HoconChanges::Paths(vec![relative])
+    );
+}
+
+#[test]
+fn hocon_hint_batch_is_bounded_and_rescan_dominates() {
+    use super::HoconChanges;
+    let mut hints = HoconChanges::None;
+    for _ in 0..3 {
+        hints.add("same.conf".into());
+    }
+    assert_eq!(hints, HoconChanges::Paths(vec!["same.conf".into()]));
+    for i in 0..150 {
+        hints.add(format!("entry_{i}.conf").into());
+    }
+    hints.merge(HoconChanges::Paths(vec!["new.conf".into()]));
+    assert_eq!(hints, HoconChanges::Rescan);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn build_watches_names_across_root_but_ordinary_writes_do_not_publish() {

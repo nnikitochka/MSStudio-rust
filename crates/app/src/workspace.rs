@@ -19,6 +19,10 @@ pub use edit::buffer::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove, FoldView,
 };
 pub mod guides;
+mod hocon_graph;
+mod hocon_inventory;
+pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
+pub(crate) use hocon_inventory::IndexRequest;
 mod image;
 mod large_text;
 mod nbt;
@@ -46,6 +50,18 @@ pub use session::{
 };
 use tree_selection::SelectionSet;
 pub use tree_selection::TreeSelectionMode;
+
+/// Какая версия включённого документа участвовала в разрешении ссылки.
+/// Для открытого буфера достаточно дешёвого токена; диск сверяет IO-worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HoconDependencyVersion {
+    Disk([u8; 32]),
+    Open {
+        id: FileId,
+        generation: u64,
+        revision: crate::domain::editor_engine::Revision,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FolderId {
@@ -156,6 +172,7 @@ struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
     interactive_links: Option<Box<[std::ops::Range<usize>]>>,
+    hocon_graph: Option<Box<hocon_graph::Projection>>,
 }
 
 impl SyntaxSnapshot {
@@ -182,6 +199,7 @@ impl SyntaxSnapshot {
             analysis,
             links,
             interactive_links,
+            hocon_graph: None,
         })
     }
 }
@@ -276,6 +294,10 @@ impl PreviewMetadata {
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
             ) => {
                 snapshot.analysis.bytes()
+                    + snapshot
+                        .hocon_graph
+                        .as_deref()
+                        .map_or(0, hocon_graph::Projection::bytes)
                     + std::mem::size_of_val(snapshot.links.as_ref())
                     + snapshot
                         .interactive_links
@@ -589,7 +611,9 @@ impl PreviewText {
         &self,
         source: &std::ops::Range<usize>,
     ) -> Option<std::ops::Range<usize>> {
-        self.analysis()?.reference_declaration(source)
+        self.analysis()?
+            .reference_declaration(source)
+            .map(|(_, range)| range)
     }
 
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {
@@ -723,6 +747,7 @@ struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
+    hocon: hocon_inventory::Inventory,
     configuration_files: [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()],
     health: RootHealth,
     binding: crate::domain::projects::RootBinding,
@@ -735,6 +760,7 @@ pub struct Workspace {
     epoch: u64,
     folders: HashMap<FolderId, ProjectFileId>,
     server_trees: Vec<ServerTree>,
+    hocon_index_pending: bool,
     active_root: Option<ServerRootId>,
     partial_roots: usize,
     indexed_nodes: usize,

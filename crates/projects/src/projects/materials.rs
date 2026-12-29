@@ -7,6 +7,7 @@ use super::{
 };
 
 mod class;
+mod legacy_paperclip;
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -122,8 +123,7 @@ fn resolve_with_policy(
         CoreDetection::Ambiguous => return Err(MaterialError::Ambiguous),
         _ => return Err(MaterialError::UnrecognizedCore),
     };
-    let family = sources::Family::for_core(core.kind).ok_or(MaterialError::UnsupportedCore)?;
-    let (source, names) = sources::read(root, home, &core, family, require_declared, kind)?;
+    let (source, names) = sources::read(root, home, &core, require_declared, kind)?;
     Ok(MaterialCatalog {
         minecraft_version: core.minecraft_version,
         core: core.kind,

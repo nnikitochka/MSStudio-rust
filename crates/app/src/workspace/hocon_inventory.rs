@@ -1,0 +1,112 @@
+//! Пути для кэша извлекаются из уже построенного дерева. Без HOCON
+//! нет подписки, задания, списка путей или файла кэша ради этого индекса.
+use super::*;
+use crate::domain::projects::{HoconChanges, WatchScope};
+use std::{collections::BTreeSet, path::PathBuf};
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    files: Vec<FileId>,
+    dirty: Option<Changes>,
+}
+
+enum Changes {
+    Inventory,
+    Paths(BTreeSet<PathBuf>),
+}
+
+impl Inventory {
+    pub(super) fn set(&mut self, files: Vec<FileId>) -> bool {
+        if files == self.files {
+            return false;
+        }
+        self.files = files;
+        self.dirty = Some(Changes::Inventory);
+        true
+    }
+
+    fn watch(&mut self, changes: &HoconChanges) -> bool {
+        match changes {
+            HoconChanges::None => return false,
+            HoconChanges::Rescan if self.files.is_empty() => return false,
+            HoconChanges::Rescan => self.dirty = Some(Changes::Inventory),
+            HoconChanges::Paths(paths) if !paths.is_empty() => {
+                if let Changes::Paths(known) = self
+                    .dirty
+                    .get_or_insert_with(|| Changes::Paths(BTreeSet::new()))
+                {
+                    known.extend(paths.iter().cloned());
+                    // Не накапливать очередь при шквале изменений одного каталога.
+                    if known.len() > 512 {
+                        self.dirty = Some(Changes::Inventory);
+                    }
+                }
+            }
+            HoconChanges::Paths(_) => return false,
+        }
+        true
+    }
+}
+
+pub(crate) struct IndexRequest {
+    pub(crate) scope: WatchScope,
+    pub(crate) epoch: u64,
+    pub(crate) paths: Vec<PathBuf>,
+    /// Some: полный переданный инвентарь; true только если дерево доступно целиком.
+    pub(crate) inventory: Option<bool>,
+}
+
+impl Workspace {
+    pub(crate) fn hocon_cache_watch(&mut self, scope: &WatchScope, changes: &HoconChanges) {
+        if self.project_id() == Some(scope.project)
+            && let Some(root) = self
+                .server_trees
+                .iter_mut()
+                .find(|tree| tree.binding == scope.binding)
+        {
+            self.hocon_index_pending |= root.hocon.watch(changes);
+        }
+    }
+
+    pub(crate) fn take_hocon_index(&mut self) -> Option<IndexRequest> {
+        if !self.hocon_index_pending {
+            return None;
+        }
+        let project = self.project_id()?;
+        let epoch = self.epoch();
+        let Some(tree) = self
+            .server_trees
+            .iter_mut()
+            .find(|tree| tree.hocon.dirty.is_some())
+        else {
+            self.hocon_index_pending = false;
+            return None;
+        };
+        let (paths, inventory) = match tree.hocon.dirty.take()? {
+            Changes::Paths(paths) => (paths.into_iter().collect(), None),
+            Changes::Inventory => (
+                tree.hocon
+                    .files
+                    .iter()
+                    .filter_map(|id| {
+                        self.files
+                            .get(id)?
+                            .source
+                            .as_ref()
+                            .map(|s| s.relative_path().to_owned())
+                    })
+                    .collect(),
+                Some(tree.health == RootHealth::Ready),
+            ),
+        };
+        Some(IndexRequest {
+            scope: WatchScope {
+                project,
+                binding: tree.binding.clone(),
+            },
+            epoch,
+            paths,
+            inventory,
+        })
+    }
+}

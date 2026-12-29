@@ -275,11 +275,21 @@ pub(super) fn execute(
             project,
             id,
             source,
-        } => ProjectCompletion::ReadFile {
-            project,
-            id,
-            result: load_file(repository, recovery, project, &source, &binding),
-        },
+            mut reference,
+        } => {
+            let result = load_file(repository, recovery, project, &source, &binding);
+            if let Some(reference) = &mut reference
+                && let Ok(crate::workspace::LoadedFile::Text(loaded)) = &result
+            {
+                reference.verify_loaded(&loaded.preview.text);
+            }
+            ProjectCompletion::ReadFile {
+                project,
+                id,
+                result,
+                reference,
+            }
+        }
         ProjectOperation::ReadFullFile { id, handle, limit } => {
             let result = repository.and_then(|repo| {
                 repo.with_project(&handle.project(), |project| {

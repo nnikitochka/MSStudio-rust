@@ -40,6 +40,37 @@ impl Drop for TestArea {
 }
 
 #[test]
+fn bounded_hocon_reader_preserves_disk_encoding_and_rejects_escape() {
+    let area = TestArea::new();
+    let repo = area.repo();
+    let root = area.dir("bounded");
+    let text = "\u{feff}title=у\r\n";
+    fs::write(root.join("a.conf"), text).unwrap();
+    let project = repo.create("Bounded").unwrap();
+    let project = repo.add_root(&project.id(), "Build", &root).unwrap();
+    let source = |path: &str| ProjectFileId::new(project.roots()[0].id(), path.into());
+    fs::write(root.join("invalid.conf"), [0xff, 0xff]).unwrap();
+    assert_eq!(
+        project.read_text_limited_metered(&source("invalid.conf"), 2),
+        (Err(ProjectError::InvalidText), 2)
+    );
+    assert_eq!(
+        project
+            .read_text_limited(&source("a.conf"), text.len())
+            .unwrap(),
+        text
+    );
+    assert_eq!(
+        project.read_text_limited(&source("a.conf"), text.len() - 1),
+        Err(ProjectError::FileTooLarge)
+    );
+    assert_eq!(
+        project.read_text_limited(&source("../a.conf"), usize::MAX),
+        Err(ProjectError::InvalidFilePath)
+    );
+}
+
+#[test]
 fn persists_named_projects_and_independent_roots_across_reopen() {
     let area = TestArea::new();
     let repo = area.repo();
