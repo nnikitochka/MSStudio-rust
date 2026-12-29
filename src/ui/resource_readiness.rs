@@ -202,7 +202,7 @@ impl Studio {
                                 pos2(row.right() - width / 2., row.center().y),
                                 vec2(width, 25.),
                             );
-                            let b = ui.put(button, super::modal_action::dialog_button(name));
+                            let b = ui.place(button, super::modal_action::dialog_button(name));
                             if b.clicked() {
                                 action =
                                     Some(ResourceAction::ManageReadiness(model.revision, part));
