@@ -40,8 +40,8 @@ pub use materials::{MaterialAction, MaterialDialogModel, MaterialDialogState, Ma
 pub use naming::{NameAction, NameModel, NameRun, NameTask, NameUpdate};
 mod path_display;
 pub use path_display::display_native_path;
-mod path_picker;
-pub use path_picker::TreePathPicker;
+mod tree_path;
+pub use tree_path::TreePathOwner;
 mod run_settings;
 mod undo;
 pub use deletion::{
@@ -52,7 +52,9 @@ pub use movement::{
     TreeMoveSeed,
 };
 pub use run_settings::{
-    ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab, RunSettingsTask,
+    ArgumentTable, HeapKind, JavaCatalogEvent, JavaCatalogRequest, JavaDownloadAction,
+    JavaDownloadModel, JavaDownloadSignal, RunSettingsAction, RunSettingsModel, RunSettingsTab,
+    RunSettingsTask,
 };
 pub use undo::{UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate};
 
@@ -115,6 +117,23 @@ pub enum ProjectOperation {
     LoadMaterials(MaterialTask),
     LoadRunSettings(RunSettingsTask),
     DiscoverRunJava(RunSettingsTask),
+    LoadJavaCatalog {
+        task: RunSettingsTask,
+        kind: crate::domain::java_download::JavaKind,
+        feature: Option<u32>,
+        force: bool,
+        signal: JavaDownloadSignal,
+    },
+    ChooseJavaInstallLocation {
+        task: RunSettingsTask,
+        title: &'static str,
+    },
+    InstallDownloadedJava {
+        task: RunSettingsTask,
+        package: Box<crate::domain::java_download::JavaPackage>,
+        destination: PathBuf,
+        signal: JavaDownloadSignal,
+    },
     AddRunJavaPath {
         task: RunSettingsTask,
         path: PathBuf,
@@ -151,6 +170,7 @@ pub enum ProjectOperation {
     },
     ReadConfiguration(Box<super::ConfigurationRead>),
     ReadFile {
+        reference: Option<Box<super::ReferenceRead>>,
         binding: RootBinding,
         project: ProjectId,
         id: FileId,
@@ -233,10 +253,22 @@ pub enum ProjectCompletion {
     RunSettingsLoaded {
         task: RunSettingsTask,
         result: Result<Option<crate::domain::projects::ServerRunSettings>, ProjectError>,
+        configured_java: Option<crate::domain::projects::JavaCandidate>,
     },
     RunJavaDiscovered {
         task: RunSettingsTask,
         candidates: Vec<crate::domain::projects::JavaCandidate>,
+    },
+    JavaInstallLocationPicked {
+        task: RunSettingsTask,
+        result: Result<Option<PathBuf>, ()>,
+    },
+    JavaInstalled {
+        task: RunSettingsTask,
+        result: Result<
+            crate::domain::projects::JavaCandidate,
+            crate::domain::java_download::JavaDownloadError,
+        >,
     },
     RunJavaPicked {
         task: RunSettingsTask,
@@ -263,6 +295,7 @@ pub enum ProjectCompletion {
     },
     ConfigurationRead(super::ConfigurationReadResult),
     ReadFile {
+        reference: Option<Box<super::ReferenceRead>>,
         project: ProjectId,
         id: FileId,
         result: Result<LoadedFile, ImagePreviewError>,
@@ -378,6 +411,8 @@ pub(super) struct Projects {
     root_dialog: Option<RootDialog>,
     pub(super) materials: Option<materials::MaterialDialog>,
     pub(super) run_settings: Option<run_settings::RunSettingsDialog>,
+    run_settings_serial: u64,
+    java_cache: Option<run_settings::JavaDiscoverySnapshot>,
     project_name: String,
     root_name: String,
     root_path: String,
@@ -427,6 +462,12 @@ impl Projects {
         self.active.as_ref()
     }
 
+    /// Явное добавление Java или установка новой JVM делает снимок поиска устаревшим.
+    /// Видимый список не очищаем: очередное раскрытие обновит его атомарно.
+    pub(super) fn invalidate_java_discovery(&mut self) {
+        self.java_cache = None;
+    }
+
     pub(super) fn invalidate_build_artifacts(
         &mut self,
         scope: &crate::domain::projects::WatchScope,
@@ -447,6 +488,10 @@ impl Projects {
     }
 
     pub(super) fn request(&mut self, operation: ProjectOperation) -> Effect {
+        // Каталог не изменяет файлы проекта и имеет отдельные worker-очереди.
+        if matches!(&operation, ProjectOperation::LoadJavaCatalog { .. }) {
+            return Effect::Project(operation);
+        }
         if self.busy.is_some() {
             return Effect::None;
         }
@@ -456,6 +501,11 @@ impl Projects {
             ProjectOperation::LoadMaterials(_) => Key::MaterialsLoading,
             ProjectOperation::LoadRunSettings(_) => Key::RunSettingsLoading,
             ProjectOperation::DiscoverRunJava(_) => Key::RunSettingsDiscovering,
+            ProjectOperation::LoadJavaCatalog { .. } => {
+                unreachable!("catalog has an independent worker")
+            }
+            ProjectOperation::ChooseJavaInstallLocation { .. } => Key::JavaDownloadChoosingLocation,
+            ProjectOperation::InstallDownloadedJava { .. } => Key::JavaDownloadInstalling,
             ProjectOperation::AddRunJavaPath { .. } => Key::RunSettingsCheckingJava,
             ProjectOperation::BrowseRunJava { .. } => Key::RunSettingsChoosingJava,
             ProjectOperation::SaveRunSettings { .. } => Key::RunSettingsSaving,
@@ -670,6 +720,10 @@ impl Presentation {
     }
 
     pub(super) fn project_is_modal(&self) -> bool {
+        self.project_has_blocking_modal()
+    }
+
+    pub(super) fn project_has_blocking_modal(&self) -> bool {
         self.settings_open()
             || self.projects.visible
             || self.pending_import.is_some()
@@ -679,7 +733,6 @@ impl Presentation {
             || self.batch_active()
             || self.projects.materials.is_some()
             || self.projects.run_settings.is_some()
-            || self.tree_path_picker.is_some()
             || self.naming_active()
             || self.projects.large_confirmation.is_some()
     }
@@ -947,6 +1000,7 @@ impl Presentation {
             return Effect::None;
         };
         let effect = self.projects.request(ProjectOperation::ReadFile {
+            reference: None,
             binding,
             project,
             id,
@@ -962,7 +1016,7 @@ impl Presentation {
     /// Загружаем вытесненную вкладку только в ответ на её активацию.
     /// Pending меняется на Loading до отправки задания; ошибка ждёт повтора.
     pub fn request_active_deferred(&mut self) -> Effect {
-        if self.project_busy() || self.project_is_modal() {
+        if self.project_busy() || self.project_is_modal() || self.virtual_editor_active() {
             return Effect::None;
         }
         let Some(id) = self.workspace.active_file() else {
@@ -982,7 +1036,7 @@ impl Presentation {
     /// Восстановленная или вновь выбранная вкладка изображения получает
     /// пиксели только когда она активна. Никакого фонового предчтения.
     pub fn request_active_image(&mut self) -> Effect {
-        if self.project_busy() || self.project_is_modal() {
+        if self.project_busy() || self.project_is_modal() || self.virtual_editor_active() {
             return Effect::None;
         }
         let Some(id) = self.workspace.active_file() else {
@@ -1190,11 +1244,29 @@ impl Presentation {
             }
             ProjectCompletion::Named(update) => return self.complete_name(update),
             ProjectCompletion::Failed if self.name_worker_failed() => return Effect::Changed,
-            ProjectCompletion::RunSettingsLoaded { task, result } => {
-                return self.complete_run_settings_load(task, result);
+            ProjectCompletion::RunSettingsLoaded {
+                task,
+                result,
+                configured_java,
+            } => {
+                return self.complete_run_settings_load(task, result, configured_java);
             }
             ProjectCompletion::RunJavaDiscovered { task, candidates } => {
                 return self.complete_run_java(task, candidates);
+            }
+            ProjectCompletion::JavaInstallLocationPicked { task, result } => {
+                return self.complete_java_location(task, result);
+            }
+            ProjectCompletion::JavaInstalled { task, result } => {
+                return self.complete_java_install(task, result);
+            }
+            ProjectCompletion::Failed
+                if matches!(
+                    busy,
+                    Key::JavaDownloadChoosingLocation | Key::JavaDownloadInstalling
+                ) =>
+            {
+                return self.java_download_worker_failed();
             }
             ProjectCompletion::RunJavaPicked { task, result } => {
                 return self.complete_run_java_pick(task, result);
@@ -1277,6 +1349,22 @@ impl Presentation {
             other => other,
         };
         let pending_read = self.projects.pending_read.take();
+        self.sync_hocon_graph();
+        // Даже при прежнем FileId не открываем вкладку по устаревшей карте:
+        // декларация, корень или открытый буфер могли измениться за время чтения.
+        if let ProjectCompletion::ReadFile {
+            id,
+            reference: Some(reference),
+            result,
+            ..
+        } = &completion
+            && (!self.reference_read_is_current(*id, reference)
+                || (result.is_ok() && !reference.verified()))
+        {
+            self.workspace.cancel_deferred_load(*id);
+            self.invalidate_hocon_reference(reference.origin());
+            return Effect::Changed;
+        }
         let opening = matches!(
             completion,
             ProjectCompletion::Opened(_) | ProjectCompletion::Failed
@@ -1306,7 +1394,9 @@ impl Presentation {
             ProjectCompletion::RunSettingsLoaded { .. }
             | ProjectCompletion::RunJavaDiscovered { .. }
             | ProjectCompletion::RunJavaPicked { .. }
-            | ProjectCompletion::RunSettingsSaved { .. } => {
+            | ProjectCompletion::RunSettingsSaved { .. }
+            | ProjectCompletion::JavaInstallLocationPicked { .. }
+            | ProjectCompletion::JavaInstalled { .. } => {
                 unreachable!("run settings completion handled above")
             }
             ProjectCompletion::MaterialsLoaded { .. } => {
@@ -1483,6 +1573,7 @@ impl Presentation {
                 self.notify_project_failure(NotificationSource::Projects, error);
             }
             ProjectCompletion::ReadFile {
+                reference,
                 project,
                 id,
                 result: Ok(preview),
@@ -1509,11 +1600,13 @@ impl Presentation {
                             handle: tab.handle.clone(),
                         });
                     }
-                    if let Some((file, line, column)) = pending_caret
+                    if let Some(reference) = reference {
+                        self.jump_to_verified_reference(id, &reference);
+                    } else if let Some((file, line, column)) = pending_caret
                         && file == id
                         && self.workspace.has_preview(id)
                     {
-                        self.jump_to_caret(file, line, column);
+                        self.jump_to_disk_match(file, line, column);
                     }
                 } else {
                     self.workspace
@@ -1720,6 +1813,7 @@ impl Presentation {
                 self.notify_project_failure(NotificationSource::Projects, error);
             }
             ProjectCompletion::ReadFile {
+                reference,
                 project,
                 id,
                 result: Err(error),
@@ -1733,6 +1827,9 @@ impl Presentation {
                         .fail_deferred_load(id, crate::workspace::DeferredError::Read(error));
                     session.notice = Some(image_error_key(&error));
                     self.notify_file_preview_failure(error);
+                    if let Some(reference) = reference {
+                        self.invalidate_hocon_reference(reference.origin());
+                    }
                 }
             }
             ProjectCompletion::Failed => {

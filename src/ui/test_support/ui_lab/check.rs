@@ -133,13 +133,19 @@ fn required_widgets(run: &CaseRun) -> Option<Vec<&'static str>> {
         "logs" => &["logs.search"],
         "materials" => &["materials.body", "materials.close"],
         "project.manager" => &["project.footer.close"],
-        "run.jvm" | "run.program" | "run.java" => &["dialog.primary", "run.footer.cancel"],
+        "run.jvm" | "run.program" | "run.java" => &[
+            "dialog.primary",
+            "run.footer.cancel",
+            "run.header.title",
+            "run.header.build",
+        ],
         "chrome" => &["chrome.project", "chrome.project.logo"],
         "workbench" => &[
             "workbench.toolbar",
             "workbench.editor",
             "workbench.status",
             "chrome.project",
+            "chrome.project.logo",
         ],
         "dialog.move" | "dialog.undo" if run.variant == "uncertain" => &["dialog.close"],
         "dialog.import" => &[
@@ -227,8 +233,7 @@ fn expected_dialog_title(run: &CaseRun) -> Option<Key> {
         ("dialog.large", _) => Key::LargeTextTitle,
         ("dialog.terminal", _) => Key::TerminalConfirmWindowTitle,
         ("dialog.save", _) => Key::EditorFlushTitle,
-        // The title can legitimately scroll out of the outer materials viewport.
-        ("materials", variant) if variant != "scrolled" => Key::MaterialsTitle,
+        ("materials", _) => Key::MaterialsTitle,
         _ => return None,
     })
 }
@@ -245,14 +250,9 @@ fn require_text(out: &mut Vec<Failure>, texts: &[Text], id: &str, key: Key) {
 
 fn scroll_text_parent(run: &CaseRun, key: Key) -> Option<ScrollParent> {
     match (run.case.as_str(), key) {
-        ("run.jvm" | "run.program" | "run.java", Key::RunSettingsTitle) => Some(ScrollParent::Run),
-        (
-            "materials",
-            Key::MaterialsTitle
-            | Key::MaterialsLoading
-            | Key::MaterialsNoSource
-            | Key::MaterialsEmpty,
-        ) => Some(ScrollParent::Materials),
+        ("materials", Key::MaterialsLoading | Key::MaterialsNoSource | Key::MaterialsEmpty) => {
+            Some(ScrollParent::Materials)
+        }
         _ => None,
     }
 }
@@ -614,6 +614,22 @@ pub(super) fn verify_with_history(
             );
         }
     }
+    if let (Some(toolbar), Some(editor), Some(logo)) = (
+        get("workbench.toolbar"),
+        get("workbench.editor"),
+        get("chrome.project.logo"),
+    ) {
+        let top = logo.top() - toolbar.top();
+        let bottom = editor.top() - logo.bottom();
+        if (top - bottom).abs() > 0.01 {
+            failure(
+                &mut out,
+                "balanced-vertical-inset",
+                "workbench.toolbar",
+                format!("сверху {top:.2}, снизу {bottom:.2}"),
+            );
+        }
+    }
     if let (Some(roots), Some(window)) = (get("chrome.roots"), get("chrome.window-controls"))
         && roots.right() > window.left() + 0.01
     {
@@ -624,7 +640,28 @@ pub(super) fn verify_with_history(
             "Root controls overlap window controls",
         );
     }
+    if let (Some(title), Some(build)) = (get("run.header.title"), get("run.header.build"))
+        && (title.right() > build.left() + 0.1 || (title.center().y - build.center().y).abs() > 1.)
+    {
+        failure(
+            &mut out,
+            "layout",
+            "run.header.build",
+            "Build badge must follow the title on the same row",
+        );
+    }
     if run.case == "run.java" {
+        let combo = get("run.java.combo");
+        if let (Some(combo), Some(path)) = (combo, get("run.java.path"))
+            && path.top() < combo.bottom() - 0.1
+        {
+            failure(
+                &mut out,
+                "layout",
+                "run.java.combo",
+                "Java selector overlaps the explicit path input",
+            );
+        }
         let ids = ["run.java.path", "run.java.add", "run.java.browse"];
         let overlap = std::iter::once(rows)
             .chain(history.frames.iter().map(|frame| frame.rows.as_slice()))
@@ -819,7 +856,13 @@ mod tests {
             row("materials.close", [300., 260., 470., 290.]),
             row("materials.list", [15., 80., 470., 240.]),
         ];
-        let texts = [painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.])];
+        let texts = [
+            painted(
+                Localization::russian().text(Key::MaterialsTitle),
+                [20., 10., 180., 28.],
+            ),
+            painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.]),
+        ];
         let absent_or_unmoved = |rows: &[Observation]| {
             verify(&run, rows, &texts)
                 .iter()
@@ -840,7 +883,19 @@ mod tests {
             maximum_y: 300.,
         });
         assert!(verify(&run, &rows, &texts).is_empty());
-        let off_list = [painted("FIXTURE_MATERIAL_000", [15., 20., 160., 45.])];
+        // После прокрутки заголовок каталога обязан остаться видимым.
+        assert!(
+            verify(&run, &rows, &texts[1..])
+                .iter()
+                .any(|failure| failure.rule == "missing-text")
+        );
+        let off_list = [
+            painted(
+                Localization::russian().text(Key::MaterialsTitle),
+                [20., 10., 180., 28.],
+            ),
+            painted("FIXTURE_MATERIAL_000", [15., 20., 160., 45.]),
+        ];
         assert!(
             verify(&run, &rows, &off_list)
                 .iter()
@@ -916,7 +971,13 @@ mod tests {
             offset_y: 0.,
             maximum_y: 300.,
         });
-        let texts = [painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.])];
+        let texts = [
+            painted(
+                Localization::russian().text(Key::MaterialsTitle),
+                [20., 10., 180., 28.],
+            ),
+            painted("FIXTURE_MATERIAL_030", [20., 100., 160., 120.]),
+        ];
         let mut history = History::default();
         history.record(&[body.clone(), list.clone()], &texts);
         let actual = observe::ScrollObservation {

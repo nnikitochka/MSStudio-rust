@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
 pub(crate) mod windows;
+#[cfg(windows)]
+pub(crate) mod windows_permissions;
 
 /// При регистрации один раз разрешаем путь, явно выбранный пользователем.
 /// Ссылки вместо самого корня не допускаются.

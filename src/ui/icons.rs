@@ -88,6 +88,37 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
                 }
             }
         }
+        Icon::DependencyGraph => {
+            // Геометрия пиктограммы иерархии IDEA expui/toolwindows/hierarchy_dark.svg.
+            rect(6.875, 1.875, 13.125, 6.875, 0.6);
+            path(&[(10., 6.875), (10., 9.375), (5.625, 9.375), (5.625, 13.125)]);
+            path(&[(10., 9.375), (14.375, 9.375), (14.375, 13.125)]);
+            rect(1.875, 13.125, 8.125, 18.125, 0.6);
+            rect(11.875, 13.125, 18.125, 18.125, 0.6);
+        }
+        Icon::Related => {
+            // IDEA expui/nodes/related_dark.svg: два открытых звена и перемычка.
+            let curve = |points: [(f32, f32); 4]| {
+                painter.add(eframe::egui::epaint::CubicBezierShape::from_points_stroke(
+                    points.map(point),
+                    false,
+                    eframe::egui::Color32::TRANSPARENT,
+                    stroke,
+                ));
+            };
+            let link = |mirror: bool| {
+                let p = |(x, y): (f32, f32)| {
+                    if mirror { (20. - x, 20. - y) } else { (x, y) }
+                };
+                path(&[(8.4, 4.9), (10.15, 3.15)].map(p));
+                curve([(10.15, 3.15), (11.85, 1.45), (14.5, 1.45), (16.15, 3.1)].map(p));
+                curve([(16.15, 3.1), (17.85, 4.8), (17.85, 7.4), (16.15, 9.1)].map(p));
+                path(&[(16.15, 9.1), (14.45, 10.8)].map(p));
+            };
+            link(false);
+            link(true);
+            path(&[(6.85, 13.15), (13.15, 6.85)]);
+        }
         Icon::File => {
             path(&[
                 (5., 3.2),
@@ -184,6 +215,20 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
         Icon::Search => {
             circle(8.5, 8.5, 4.7);
             path(&[(12., 12.), (16., 16.)]);
+        }
+        Icon::Resources => {
+            rect(3.5, 3.5, 9.0, 9.0, 0.6);
+            rect(11.0, 3.5, 16.5, 9.0, 0.6);
+            rect(3.5, 11.0, 9.0, 16.5, 0.6);
+            rect(11.0, 11.0, 16.5, 16.5, 0.6);
+        }
+        Icon::Favorite => {
+            let vertices: [(f32, f32); 11] = std::array::from_fn(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.;
+                let r = if i % 2 == 0 { 7.5 } else { 3.2 };
+                (10. + r * a.cos(), 10. + r * a.sin())
+            });
+            path(&vertices);
         }
         Icon::Configuration => {
             for (y, x) in [(5., 8.), (10., 12.), (15., 7.)] {

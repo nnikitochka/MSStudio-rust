@@ -11,6 +11,8 @@ pub const MAX_VALUE_BYTES: usize = 4096;
 pub enum ValueKind {
     Json,
     Yaml,
+    /// Физическая строка тела `|`/`>`: внутри нет синтаксиса кавычек или escapes YAML.
+    YamlBlockRow,
     Toml,
     Properties,
     Hocon,
@@ -180,6 +182,7 @@ fn decode_literal(kind: ValueKind, raw: &str) -> Option<String> {
             raw.parse::<toml_edit::Value>().ok()?.as_str()?.to_owned()
         }
         ValueKind::Yaml => decode_yaml(raw)?,
+        ValueKind::YamlBlockRow => raw.to_owned(),
         ValueKind::Properties => decode_properties(raw)?,
         ValueKind::Hocon if raw.starts_with('"') && is_simple_quoted(raw) => {
             serde_json::from_str::<String>(raw).ok()?

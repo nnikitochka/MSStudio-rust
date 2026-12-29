@@ -19,12 +19,18 @@ pub use edit::buffer::{
     BufferView, EditorBatch, EditorFeedback, EditorInput, EditorMove, FoldView,
 };
 pub mod guides;
+mod hocon_graph;
+mod hocon_inventory;
+pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
+pub use hocon_graph::{HoconUsageDeclaration, HoconUsageLabel, HoconUsageLenses, HoconUsageSite};
+pub(crate) use hocon_inventory::IndexRequest;
 mod image;
 mod large_text;
 mod nbt;
 pub(crate) use large_text::LargeTab;
 pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_snbt_notice};
 pub mod navigation;
+pub mod numeric_preview_value;
 mod project;
 mod selection;
 pub use selection::word_char;
@@ -45,6 +51,18 @@ pub use session::{
 };
 use tree_selection::SelectionSet;
 pub use tree_selection::TreeSelectionMode;
+
+/// Какая версия включённого документа участвовала в разрешении ссылки.
+/// Для открытого буфера достаточно дешёвого токена; диск сверяет IO-worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HoconDependencyVersion {
+    Disk([u8; 32]),
+    Open {
+        id: FileId,
+        generation: u64,
+        revision: crate::domain::editor_engine::Revision,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FolderId {
@@ -154,12 +172,36 @@ pub struct FileMetadata {
 struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
+    interactive_links: Option<Box<[std::ops::Range<usize>]>>,
+    hocon_graph: Option<Box<hocon_graph::Projection>>,
 }
 
 impl SyntaxSnapshot {
     fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
         let links = analysis.detect_links(text).into_boxed_slice();
-        Arc::new(Self { analysis, links })
+        let interactive_links = match &analysis {
+            SyntaxAnalysis::Hocon(hocon) if !hocon.reference_targets().is_empty() => {
+                let mut ranges: Vec<_> = links
+                    .iter()
+                    .cloned()
+                    .chain(
+                        hocon
+                            .reference_targets()
+                            .iter()
+                            .map(|target| target.source()),
+                    )
+                    .collect();
+                ranges.sort_unstable_by_key(|range| range.start);
+                Some(ranges.into_boxed_slice())
+            }
+            _ => None,
+        };
+        Arc::new(Self {
+            analysis,
+            links,
+            interactive_links,
+            hocon_graph: None,
+        })
     }
 }
 
@@ -227,6 +269,8 @@ struct PreviewMetadata {
     full_edit_limit: Option<usize>,
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
+    hocon_usage_lenses: Option<Arc<HoconUsageLenses>>,
+    pending_hocon_usage_labels: Option<Arc<Vec<HoconUsageLabel>>>,
     // Геометрия проецируется на текущую ревизию отдельно от семантики.
     indent_guides: Option<Arc<guides::IndentGuides>>,
     first_error: Option<SyntaxErrorPosition>,
@@ -251,10 +295,32 @@ impl PreviewMetadata {
         let syntax = match &self.analysis {
             Some(
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
-            ) => snapshot.analysis.bytes() + std::mem::size_of_val(snapshot.links.as_ref()),
+            ) => {
+                snapshot.analysis.bytes()
+                    + snapshot
+                        .hocon_graph
+                        .as_deref()
+                        .map_or(0, hocon_graph::Projection::bytes)
+                    + std::mem::size_of_val(snapshot.links.as_ref())
+                    + snapshot
+                        .interactive_links
+                        .as_deref()
+                        .map_or(0, std::mem::size_of_val)
+            }
             None => 0,
         };
         syntax
+            + self
+                .hocon_usage_lenses
+                .as_deref()
+                .map_or(0, HoconUsageLenses::bytes)
+            + self
+                .pending_hocon_usage_labels
+                .as_ref()
+                .map_or(0, |labels| {
+                    size_of::<Vec<HoconUsageLabel>>()
+                        + labels.capacity() * size_of::<HoconUsageLabel>()
+                })
             + self
                 .indent_guides
                 .as_ref()
@@ -385,6 +451,7 @@ impl PreviewText {
     }
 
     pub(crate) fn set_syntax_analysis(&mut self, analysis: SyntaxAnalysis) {
+        self.metadata.hocon_usage_lenses = None;
         // Координаты вычисляются на worker, а не при рисовании редактора.
         self.metadata.first_error = analysis
             .diagnostics()
@@ -393,7 +460,7 @@ impl PreviewText {
                 let (line, column) = self.line_column(diagnostic.range.start);
                 SyntaxErrorPosition {
                     kind: diagnostic.kind,
-                    reason: diagnostic.reason,
+                    reason: diagnostic.reason.cloned(),
                     line,
                     column,
                 }
@@ -529,6 +596,7 @@ impl PreviewText {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
         document.metadata.analysis = self.projected_analysis(&document.text);
+        document.metadata.hocon_usage_lenses = None;
         document.metadata.indent_guides = self.projected_guides(&document);
         document.metadata.configuration = self.projected_configuration(&document.text);
         document
@@ -543,8 +611,29 @@ impl PreviewText {
         }
     }
 
+    /// Общая геометрия жеста для URL комментария и локального объявления.
+    /// При проекции прежнего анализа доступна только визуальная подсветка URL.
+    pub fn interactive_links(&self) -> &[std::ops::Range<usize>] {
+        match &self.metadata.analysis {
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => snapshot
+                .interactive_links
+                .as_deref()
+                .unwrap_or(&snapshot.links),
+            _ => self.links(),
+        }
+    }
+
+    pub fn reference_declaration(
+        &self,
+        source: &std::ops::Range<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.analysis()?
+            .reference_declaration(source)
+            .map(|(_, range)| range)
+    }
+
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {
-        self.metadata.first_error
+        self.metadata.first_error.clone()
     }
 
     pub fn line_count(&self) -> usize {
@@ -674,6 +763,7 @@ struct ServerTree {
     id: ServerRootId,
     name: Arc<str>,
     nodes: Vec<Node>,
+    hocon: hocon_inventory::Inventory,
     configuration_files: [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()],
     health: RootHealth,
     binding: crate::domain::projects::RootBinding,
@@ -686,6 +776,7 @@ pub struct Workspace {
     epoch: u64,
     folders: HashMap<FolderId, ProjectFileId>,
     server_trees: Vec<ServerTree>,
+    hocon_index_pending: bool,
     active_root: Option<ServerRootId>,
     partial_roots: usize,
     indexed_nodes: usize,
@@ -920,6 +1011,9 @@ impl Workspace {
     fn set_active(&mut self, file: Option<FileId>) {
         let file = file.filter(|id| !self.background_files.contains(id));
         if self.active_file != file {
+            if let Some(previous) = self.active_file {
+                self.release_pending_hocon_usage_labels(previous);
+            }
             self.end_editor_typing();
             self.release_active_image();
             self.release_active_nbt();
@@ -1023,6 +1117,13 @@ impl Workspace {
         }
         self.release_closed_previews();
         original_len != self.open_files.len()
+    }
+
+    pub(crate) fn navigation_files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.open_files
+            .iter()
+            .copied()
+            .filter(|id| !self.background_files.contains(id))
     }
 
     pub(crate) fn adjacent_file(&mut self, forward: bool) -> bool {
@@ -1421,6 +1522,7 @@ mod tests {
         assert!(pending.bytes() > PreviewText::new(changed.into()).bytes());
         // Имитируем отказ бюджета в сохранении временных диапазонов.
         pending.metadata.analysis = None;
+        pending.metadata.hocon_usage_lenses = None;
         assert!(pending.links().is_empty());
         let exact = PreviewText::for_path(changed.into(), std::path::Path::new("config.yml"));
         assert!(exact.links().is_empty());

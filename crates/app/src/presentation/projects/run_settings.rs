@@ -1,4 +1,6 @@
 //! Черновик диалога запуска; домен и worker не зависят от egui.
+use std::sync::Arc;
+
 use super::error_key;
 use crate::domain::projects::{
     CoreDetection, JavaCandidate, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS,
@@ -10,11 +12,17 @@ use crate::{
     presentation::{Effect, NotificationSource, Presentation, ProjectOperation},
 };
 
+mod download;
+pub use download::{
+    JavaCatalogEvent, JavaCatalogRequest, JavaDownloadAction, JavaDownloadModel, JavaDownloadSignal,
+};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunSettingsTask {
     pub project: ProjectId,
     pub binding: RootBinding,
     pub epoch: u64,
+    pub serial: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +43,7 @@ pub enum HeapKind {
 }
 
 pub enum RunSettingsAction {
+    Download(JavaDownloadAction),
     Tab(RunSettingsTab),
     ToggleHeap(HeapKind, bool),
     Memory(HeapKind, u32),
@@ -45,7 +54,9 @@ pub enum RunSettingsAction {
     Add(ArgumentTable),
     Remove(ArgumentTable),
     Move(ArgumentTable, i8),
-    SelectJava(Option<usize>),
+    SelectJava(JavaRuntime),
+    OpenJavaChoices,
+    CloseJavaChoices,
     Browse(&'static str),
     JavaPath(String),
     AddJavaPath,
@@ -55,6 +66,7 @@ pub enum RunSettingsAction {
 }
 
 pub(crate) struct RunSettingsDialog {
+    download: Option<download::JavaDownloadDialog>,
     task: RunSettingsTask,
     expected: Option<ServerRunSettings>,
     loaded: bool,
@@ -63,13 +75,30 @@ pub(crate) struct RunSettingsDialog {
     default_program: Vec<String>,
     tab: RunSettingsTab,
     selected: [Option<usize>; 2],
-    candidates: Option<Vec<JavaCandidate>>,
+    candidates: Option<Arc<Vec<JavaCandidate>>>,
+    java_refresh_pending: bool,
+    manually_added: Vec<JavaCandidate>,
     java_path: String,
     notice: Option<Key>,
     focus_row: Option<(ArgumentTable, usize)>,
 }
 
+const MAX_MANUAL_CANDIDATES: usize = 16;
+
+pub(super) struct JavaDiscoverySnapshot {
+    project: ProjectId,
+    binding: RootBinding,
+    candidates: Arc<Vec<JavaCandidate>>,
+}
+
+impl JavaDiscoverySnapshot {
+    fn matches(&self, task: &RunSettingsTask) -> bool {
+        self.project == task.project && self.binding == task.binding
+    }
+}
+
 pub struct RunSettingsModel<'a> {
+    pub download: Option<JavaDownloadModel<'a>>,
     pub target: &'a RunSettingsTask,
     pub name: &'a str,
     pub loaded: bool,
@@ -78,6 +107,7 @@ pub struct RunSettingsModel<'a> {
     pub tab: RunSettingsTab,
     pub selected: [Option<usize>; 2],
     pub candidates: Option<&'a [JavaCandidate]>,
+    pub manually_added: &'a [JavaCandidate],
     pub java_path: &'a str,
     pub busy: Option<Key>,
     pub notice: Option<Key>,
@@ -91,6 +121,10 @@ fn index(table: ArgumentTable) -> usize {
     }
 }
 impl RunSettingsDialog {
+    pub(crate) fn download_open(&self) -> bool {
+        self.download.is_some()
+    }
+
     fn rows(&mut self, table: ArgumentTable) -> &mut Vec<String> {
         match table {
             ArgumentTable::Jvm => &mut self.draft.jvm,
@@ -134,11 +168,7 @@ impl Presentation {
         if server.artifacts().is_none() || self.workspace.root_binding(root) != Some(&binding) {
             return Effect::None;
         }
-        let task = RunSettingsTask {
-            project: project.id(),
-            binding,
-            epoch: self.workspace.epoch(),
-        };
+        let project_id = project.id();
         let expected = server.run_settings().cloned();
         let no_gui = !matches!(server.core(), Some(CoreDetection::Detected { core }) if matches!(core.kind, ServerCoreKind::Velocity | ServerCoreKind::BungeeCord | ServerCoreKind::Waterfall));
         let default_program = if no_gui {
@@ -151,10 +181,18 @@ impl Presentation {
             draft.program.clone_from(&default_program);
         }
         let name = server.name().to_owned();
+        self.projects.run_settings_serial = self.projects.run_settings_serial.wrapping_add(1);
+        let task = RunSettingsTask {
+            project: project_id,
+            binding,
+            epoch: self.workspace.epoch(),
+            serial: self.projects.run_settings_serial,
+        };
         self.close_search();
         self.switcher = None;
         self.show_menu = false;
         self.projects.run_settings = Some(RunSettingsDialog {
+            download: None,
             task: task.clone(),
             expected,
             loaded: false,
@@ -164,6 +202,8 @@ impl Presentation {
             tab: RunSettingsTab::Jvm,
             selected: [None, None],
             candidates: None,
+            java_refresh_pending: false,
+            manually_added: Vec::new(),
             java_path: String::new(),
             notice: None,
             focus_row: None,
@@ -175,6 +215,10 @@ impl Presentation {
     pub fn run_settings_model(&self) -> Option<RunSettingsModel<'_>> {
         let dialog = self.projects.run_settings.as_ref()?;
         Some(RunSettingsModel {
+            download: dialog
+                .download
+                .as_ref()
+                .map(download::JavaDownloadDialog::model),
             target: &dialog.task,
             name: &dialog.name,
             loaded: dialog.loaded,
@@ -182,7 +226,8 @@ impl Presentation {
             draft: &dialog.draft,
             tab: dialog.tab,
             selected: dialog.selected,
-            candidates: dialog.candidates.as_deref(),
+            candidates: dialog.candidates.as_deref().map(Vec::as_slice),
+            manually_added: &dialog.manually_added,
             java_path: &dialog.java_path,
             busy: self.projects.busy,
             notice: dialog.notice.or_else(|| {
@@ -196,6 +241,22 @@ impl Presentation {
     }
 
     pub fn dispatch_run_settings(&mut self, action: RunSettingsAction) -> Effect {
+        let action = match action {
+            RunSettingsAction::Download(action) => return self.dispatch_java_download(action),
+            action => action,
+        };
+        if self
+            .projects
+            .run_settings
+            .as_ref()
+            .is_some_and(|dialog| dialog.download.is_some())
+        {
+            return if matches!(action, RunSettingsAction::Cancel) {
+                self.dispatch_java_download(JavaDownloadAction::Cancel)
+            } else {
+                Effect::None
+            };
+        }
         let Some(dialog) = &mut self.projects.run_settings else {
             return Effect::None;
         };
@@ -206,24 +267,71 @@ impl Presentation {
                 self.projects.run_settings = None;
                 return Effect::Changed;
             }
-            return Effect::None;
+            // Если после запуска поиска список закрыли и открыли снова,
+            // прежний проход мог уже пропустить новую установку. Объединяем
+            // все такие раскрытия в один следующий проход, не ставим очередь.
+            if self.projects.busy == Some(Key::RunSettingsDiscovering)
+                && dialog.tab == RunSettingsTab::Java
+                && matches!(action, RunSettingsAction::OpenJavaChoices)
+            {
+                dialog.java_refresh_pending = true;
+                return Effect::None;
+            }
+            // Поиск не останавливает ввод и выбор в раскрытом списке;
+            // остальные операции worker ждут завершения.
+            if self.projects.busy != Some(Key::RunSettingsDiscovering)
+                || matches!(
+                    action,
+                    RunSettingsAction::Browse(_)
+                        | RunSettingsAction::AddJavaPath
+                        | RunSettingsAction::Save
+                )
+            {
+                return Effect::None;
+            }
         }
         if !dialog.loaded && !matches!(action, RunSettingsAction::Cancel) {
             return Effect::None;
         }
-        if !matches!(action, RunSettingsAction::FocusDone) {
+        if !matches!(
+            action,
+            RunSettingsAction::FocusDone
+                | RunSettingsAction::OpenJavaChoices
+                | RunSettingsAction::CloseJavaChoices
+        ) {
             dialog.notice = None;
         }
         match action {
+            RunSettingsAction::Download(_) => unreachable!("download handled above"),
             RunSettingsAction::Cancel => self.projects.run_settings = None,
             RunSettingsAction::Tab(tab) => {
+                let entering_java = tab == RunSettingsTab::Java && dialog.tab != tab;
                 dialog.tab = tab;
-                if tab == RunSettingsTab::Java && dialog.candidates.is_none() {
-                    let task = dialog.task.clone();
-                    return self
-                        .projects
-                        .request(ProjectOperation::DiscoverRunJava(task));
+                if tab != RunSettingsTab::Java {
+                    dialog.java_refresh_pending = false;
                 }
+                if entering_java
+                    && dialog.candidates.is_none()
+                    && let Some(snapshot) = &self.projects.java_cache
+                    && snapshot.matches(&dialog.task)
+                {
+                    dialog.candidates = Some(Arc::clone(&snapshot.candidates));
+                }
+            }
+            RunSettingsAction::OpenJavaChoices if dialog.tab == RunSettingsTab::Java => {
+                dialog.java_refresh_pending = false;
+                if dialog.notice == Some(Key::ProjectIoError) {
+                    dialog.notice = None;
+                }
+                let task = dialog.task.clone();
+                return self
+                    .projects
+                    .request(ProjectOperation::DiscoverRunJava(task));
+            }
+            RunSettingsAction::OpenJavaChoices => return Effect::None,
+            RunSettingsAction::CloseJavaChoices => {
+                dialog.java_refresh_pending = false;
+                return Effect::None;
             }
             RunSettingsAction::ToggleHeap(kind, enabled) => dialog.heap(kind).enabled = enabled,
             RunSettingsAction::Memory(kind, mb) => {
@@ -277,11 +385,15 @@ impl Presentation {
                     }
                 }
             }
-            RunSettingsAction::SelectJava(None) => dialog.draft.java = JavaRuntime::Path,
-            RunSettingsAction::SelectJava(Some(index)) => {
-                if let Some(candidate) = dialog.candidates.as_ref().and_then(|list| list.get(index))
+            RunSettingsAction::SelectJava(selection) => {
+                let found = dialog.candidates.as_deref().map_or(&[][..], Vec::as_slice);
+                if selection == JavaRuntime::Path
+                    || found
+                        .iter()
+                        .chain(&dialog.manually_added)
+                        .any(|candidate| selection.matches_candidate(candidate))
                 {
-                    dialog.draft.java = JavaRuntime::Local(candidate.path.clone());
+                    dialog.draft.java = selection;
                 }
             }
             RunSettingsAction::JavaPath(path) => {
@@ -340,6 +452,7 @@ impl Presentation {
         &mut self,
         task: RunSettingsTask,
         result: Result<Option<ServerRunSettings>, ProjectError>,
+        configured_java: Option<JavaCandidate>,
     ) -> Effect {
         if !self.accepts_run_settings(&task) {
             return Effect::Changed;
@@ -356,6 +469,20 @@ impl Presentation {
             {
                 dialog.expected = settings.clone();
                 dialog.draft = settings.unwrap_or_else(ServerRunSettings::legacy);
+                if let Some(path) = dialog.draft.java.path() {
+                    let candidate = configured_java
+                        .filter(|candidate| dialog.draft.java.matches_candidate(candidate))
+                        .unwrap_or_else(|| JavaCandidate {
+                            path: path.to_path_buf(),
+                            label: self
+                                .localization
+                                .text(Key::RunSettingsJavaSavedUnknown)
+                                .to_owned(),
+                            release: None,
+                            alias: matches!(&dialog.draft.java, JavaRuntime::Alias(_)),
+                        });
+                    dialog.manually_added.push(candidate);
+                }
                 if dialog.draft.program.is_empty() {
                     dialog.draft.program.clone_from(&dialog.default_program);
                 }
@@ -375,7 +502,29 @@ impl Presentation {
         candidates: Vec<JavaCandidate>,
     ) -> Effect {
         if self.accepts_run_settings(&task) {
-            self.projects.run_settings.as_mut().unwrap().candidates = Some(candidates);
+            let dialog = self.projects.run_settings.as_mut().unwrap();
+            if std::mem::take(&mut dialog.java_refresh_pending)
+                && dialog.tab == RunSettingsTab::Java
+            {
+                // Текущее раскрытие произошло после начала завершившегося
+                // прохода. Оставляем видимый снимок и перечитываем один раз.
+                return self
+                    .projects
+                    .request(ProjectOperation::DiscoverRunJava(task));
+            }
+            // При неизменных данных остаётся тот же снимок и те же строки.
+            let candidates = match &dialog.candidates {
+                Some(previous) if previous.as_slice() == candidates.as_slice() => {
+                    Arc::clone(previous)
+                }
+                _ => Arc::new(candidates),
+            };
+            self.projects.java_cache = Some(JavaDiscoverySnapshot {
+                project: task.project,
+                binding: task.binding,
+                candidates: Arc::clone(&candidates),
+            });
+            dialog.candidates = Some(candidates);
         }
         Effect::Changed
     }
@@ -387,15 +536,25 @@ impl Presentation {
         if !self.accepts_run_settings(&task) {
             return Effect::Changed;
         }
+        if matches!(&result, Ok(Some(_))) {
+            self.projects.invalidate_java_discovery();
+        }
         let dialog = self.projects.run_settings.as_mut().unwrap();
         match result {
             Ok(Some(candidate)) => {
-                let candidates = dialog.candidates.get_or_insert_with(Vec::new);
                 dialog.draft.java = JavaRuntime::Local(candidate.path.clone());
                 dialog.java_path.clear();
-                if !candidates.iter().any(|c| c.path == candidate.path) {
-                    candidates.push(candidate);
-                    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+                let manually_added = &mut dialog.manually_added;
+                if let Some(row) = manually_added
+                    .iter_mut()
+                    .find(|row| row.path == candidate.path)
+                {
+                    *row = candidate;
+                } else {
+                    if manually_added.len() == MAX_MANUAL_CANDIDATES {
+                        manually_added.remove(0);
+                    }
+                    manually_added.push(candidate);
                 }
             }
             Ok(None) => {}
@@ -444,6 +603,7 @@ impl Presentation {
     }
     pub(super) fn run_settings_worker_failed(&mut self) -> Effect {
         if let Some(dialog) = &mut self.projects.run_settings {
+            dialog.java_refresh_pending = false;
             dialog.notice = Some(Key::ProjectIoError);
         }
         Effect::Changed
@@ -452,6 +612,9 @@ impl Presentation {
 
 #[cfg(test)]
 mod tests {
+    mod download;
+    pub(super) mod java;
+
     use super::*;
     use crate::domain::projects::ProjectRepository;
     use crate::{presentation::Action, workspace::Workspace};
@@ -500,6 +663,7 @@ mod tests {
         state.complete_project(crate::presentation::ProjectCompletion::RunSettingsLoaded {
             task: task.clone(),
             result: repo.load_run_settings(project.id(), &binding),
+            configured_java: None,
         });
         assert_eq!(
             state.run_settings_model().unwrap().draft.jvm,
@@ -537,6 +701,7 @@ mod tests {
         state.complete_project(crate::presentation::ProjectCompletion::RunSettingsLoaded {
             task,
             result: Ok(None),
+            configured_java: None,
         });
         assert!(!state.run_settings_model().unwrap().draft.maximum.enabled);
         state.dispatch_run_settings(RunSettingsAction::Reset);

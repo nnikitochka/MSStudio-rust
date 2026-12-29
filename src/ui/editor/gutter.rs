@@ -222,6 +222,7 @@ mod tests {
                         epoch: 1,
                         id: FileId::Live(1),
                         generation: 1,
+                        document_editable: false,
                         editable: false,
                         editor_buffer: None,
                         document: PreviewText::for_path(text, Path::new("gutter.txt")),

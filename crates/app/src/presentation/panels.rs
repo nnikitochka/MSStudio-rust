@@ -2,6 +2,7 @@
 //! семантические значки и типизированные действия. Без размеров, цветов и UI API.
 
 use crate::domain::projects::{EntryKind, ServerRootId};
+use msstudio_projects::keymap::ActionId;
 use std::sync::Arc;
 
 use super::{
@@ -25,8 +26,12 @@ pub enum Icon {
     ChevronRight,
     Plus,
     Folder,
+    Related,
+    DependencyGraph,
     LogFolder,
     Configuration,
+    Resources,
+    Favorite,
     File,
     Image,
     Package,
@@ -146,6 +151,7 @@ pub struct ToolbarModel {
 
 pub struct RailsModel {
     pub configuration: Control,
+    pub resources: Control,
     pub logs: Control,
     pub notifications: Control,
     pub notification_unread: Option<NotificationSeverity>,
@@ -159,7 +165,7 @@ pub struct RailsModel {
 
 pub struct MenuItem {
     pub control: Control,
-    pub shortcut: &'static str,
+    pub shortcut: Option<ActionId>,
 }
 
 pub struct MenuModel {
@@ -172,11 +178,11 @@ pub struct ContextCommand {
     pub action: Action,
     pub enabled: bool,
     pub icon: Option<Icon>,
-    pub shortcut: Option<&'static str>,
+    pub shortcut: Option<ActionId>,
 }
 
 impl ContextCommand {
-    fn new(label: Key, action: Action) -> Self {
+    pub(super) fn new(label: Key, action: Action) -> Self {
         Self {
             label,
             action,
@@ -186,7 +192,7 @@ impl ContextCommand {
         }
     }
 
-    fn enabled(self, enabled: bool) -> Self {
+    pub(super) fn enabled(self, enabled: bool) -> Self {
         Self { enabled, ..self }
     }
 
@@ -197,7 +203,7 @@ impl ContextCommand {
         }
     }
 
-    fn shortcut(self, shortcut: &'static str) -> Self {
+    pub(super) fn shortcut(self, shortcut: ActionId) -> Self {
         Self {
             shortcut: Some(shortcut),
             ..self
@@ -207,11 +213,15 @@ impl ContextCommand {
 
 pub enum ProjectMenuEntry {
     Command(ContextCommand),
+    Preview {
+        command: ContextCommand,
+        text: String,
+    },
     Separator,
     Submenu {
         label: Key,
         enabled: bool,
-        children: [ContextCommand; 2],
+        children: Vec<Self>,
     },
 }
 
@@ -220,7 +230,6 @@ pub enum ProjectMenuEntry {
 pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMenuEntry> {
     use ProjectMenuEntry::{Command, Separator, Submenu};
     let mut entries = Vec::new();
-    let has_path = state.tree_path_available(row.id);
     let panel = if matches!(row.select_action, Action::SelectPluginNode(_)) {
         crate::workspace::TreePanel::Plugins
     } else {
@@ -234,7 +243,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                 Key::TreeCutFile,
                 Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Cut),
             )
-            .shortcut("Ctrl+X"),
+            .shortcut(ActionId::TreeCut),
         )
     });
     let delete = seed.map(|seed| {
@@ -243,7 +252,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                 Key::TreeDelete,
                 Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Delete),
             )
-            .shortcut("Delete"),
+            .shortcut(ActionId::TreeDelete),
         )
     });
     if group {
@@ -257,7 +266,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
                     Action::PrepareTreeBatch(seed, crate::presentation::BatchCommand::Copy),
                 )
                 .icon(Icon::Copy)
-                .shortcut("Ctrl+C"),
+                .shortcut(ActionId::TreeCopy),
             ));
         }
         entries.push(Command(paste_command(state, Some(row.id))));
@@ -267,6 +276,8 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
         }
         return entries;
     }
+    let path_menu = state.tree_path_menu(row.id);
+    let has_path = path_menu.is_some();
     if state.file_tree_enabled() {
         entries.push(new_group(state, Some(row.id)));
         entries.push(Separator);
@@ -275,15 +286,7 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
         if let Some(cut) = cut {
             entries.push(cut);
         }
-        if has_path {
-            entries.push(Command(
-                ContextCommand::new(
-                    Key::TreeCopyPathReference,
-                    Action::OpenTreePathPicker(row.id),
-                )
-                .enabled(!state.project_busy()),
-            ));
-        }
+        entries.extend(path_menu);
         if state.file_tree_enabled() {
             entries.push(Command(paste_command(state, Some(row.id))));
         }
@@ -312,23 +315,19 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
             ContextCommand::new(Key::TreeCopyFile, Action::CopyTreeFile(id))
                 .enabled(state.file_copy_available(id))
                 .icon(Icon::Copy)
-                .shortcut("Ctrl+C"),
+                .shortcut(ActionId::TreeCopy),
         ));
     }
-    entries.push(Command(
-        ContextCommand::new(
-            Key::TreeCopyPathReference,
-            Action::OpenTreePathPicker(row.id),
-        )
-        .enabled(has_path && !state.project_busy()),
-    ));
+    entries.push(path_menu.unwrap_or_else(|| Submenu {
+        label: Key::TreeCopyPathReference,
+        enabled: false,
+        children: Vec::new(),
+    }));
     if has_path && state.file_tree_enabled() {
         entries.push(Command(paste_command(state, Some(row.id))));
     }
     entries.push(Command(
-        ContextCommand::new(Key::TreeOpen, row.activate_action)
-            .enabled(!state.project_busy())
-            .shortcut("Enter"),
+        ContextCommand::new(Key::TreeOpen, row.activate_action).enabled(!state.project_busy()),
     ));
     // RenameElement перед неподдерживаемым RefactoringMenu.
     if has_path && state.file_tree_enabled() {
@@ -340,22 +339,24 @@ pub fn project_row_menu(state: &Presentation, row: &ProjectRow) -> Vec<ProjectMe
     entries.push(Command(
         ContextCommand::new(Key::TreeDelete, Action::PrepareDelete(id))
             .enabled(state.delete_available(id))
-            .shortcut("Delete"),
+            .shortcut(ActionId::TreeDelete),
     ));
     entries.push(Separator);
     entries.push(Submenu {
         label: Key::TreeOpenIn,
         enabled: has_path && state.external_open_available(),
-        children: [
-            ContextCommand::new(
-                Key::TreeRevealInFileManager,
-                Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
-            )
-            .icon(Icon::Folder),
-            ContextCommand::new(
+        children: vec![
+            Command(
+                ContextCommand::new(
+                    Key::TreeRevealInFileManager,
+                    Action::OpenFileExternally(id, ExternalOpenTarget::FileManager),
+                )
+                .icon(Icon::Folder),
+            ),
+            Command(ContextCommand::new(
                 Key::TreeOpenAssociatedApplication,
                 Action::OpenFileExternally(id, ExternalOpenTarget::AssociatedApplication),
-            ),
+            )),
         ],
     });
     entries
@@ -365,21 +366,25 @@ fn paste_command(state: &Presentation, target: Option<TreeId>) -> ContextCommand
     ContextCommand::new(Key::TreePasteFile, Action::PasteTreeFile(target))
         .enabled(state.file_paste_available(target))
         .icon(Icon::Paste)
-        .shortcut("Ctrl+V")
+        .shortcut(ActionId::TreePaste)
 }
 
 fn new_group(state: &Presentation, target: Option<TreeId>) -> ProjectMenuEntry {
     ProjectMenuEntry::Submenu {
         label: Key::TreeNew,
         enabled: state.new_entry_available(target),
-        children: [
-            ContextCommand::new(Key::TreeNewFile, Action::NewEntry(EntryKind::File, target))
-                .icon(Icon::File),
-            ContextCommand::new(
-                Key::TreeNewFolder,
-                Action::NewEntry(EntryKind::Directory, target),
-            )
-            .icon(Icon::Folder),
+        children: vec![
+            ProjectMenuEntry::Command(
+                ContextCommand::new(Key::TreeNewFile, Action::NewEntry(EntryKind::File, target))
+                    .icon(Icon::File),
+            ),
+            ProjectMenuEntry::Command(
+                ContextCommand::new(
+                    Key::TreeNewFolder,
+                    Action::NewEntry(EntryKind::Directory, target),
+                )
+                .icon(Icon::Folder),
+            ),
         ],
     }
 }
@@ -387,7 +392,7 @@ fn new_group(state: &Presentation, target: Option<TreeId>) -> ProjectMenuEntry {
 fn rename_command(state: &Presentation, target: TreeId) -> ContextCommand {
     ContextCommand::new(Key::TreeRename, Action::RenameEntry(target))
         .enabled(state.rename_available(target))
-        .shortcut("Shift+F6")
+        .shortcut(ActionId::TreeRename)
 }
 
 /// Контекст фона адресуется явному каталогу, не прежней строке.
@@ -472,12 +477,24 @@ pub struct EditorTab {
     pub maximize_action: Action,
 }
 
+/// Обычная виртуальная вкладка. Не имеет FileId и не участвует в сохранении файлов.
+pub struct EditorPluginBoardTab {
+    pub root: ServerRootId,
+    pub name: Arc<str>,
+    pub selected: bool,
+    pub context: [ContextCommand; 5],
+    pub model: Option<super::PluginBoardModel>,
+}
+
 pub struct EditorDocument {
     pub epoch: u64,
     pub scroll: Option<[u32; 2]>,
     pub restore_scroll: bool,
     pub id: FileId,
     pub generation: u64,
+    /// Возможность редактировать сам документ, независимо от занятости проекта.
+    pub document_editable: bool,
+    /// Разрешение изменять документ в текущем кадре.
     pub editable: bool,
     pub editor_buffer: Option<super::BufferView>,
     pub nbt_edit: Option<EditorNbtEdit>,
@@ -524,6 +541,7 @@ pub struct EditorLargeText {
 }
 
 pub struct EditorModel {
+    pub plugin_board: Option<EditorPluginBoardTab>,
     pub log: Option<super::LogViewerModel>,
     pub epoch: u64,
     pub tabs: Vec<EditorTab>,
@@ -583,6 +601,7 @@ impl SyntaxStatus {
                 SyntaxDiagnosticKind::Syntax
                 | SyntaxDiagnosticKind::DuplicateKey
                 | SyntaxDiagnosticKind::UnknownAlias
+                | SyntaxDiagnosticKind::UnresolvedReference
                 | SyntaxDiagnosticKind::InvalidUnicodeEscape
                 | SyntaxDiagnosticKind::InvalidEscape
                 | SyntaxDiagnosticKind::Extension => status.errors += 1,
@@ -665,6 +684,7 @@ pub struct WorkbenchModel {
     pub project: Option<ProjectModel>,
     pub plugins: Option<super::PluginsModel>,
     pub configuration: Option<super::ConfigurationModel>,
+    pub resources: Option<super::ResourcesModel>,
     pub logs: Option<super::LogsModel>,
     pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
@@ -683,7 +703,8 @@ pub struct WorkbenchModel {
 impl WorkbenchModel {
     pub(super) fn from_state(state: &Presentation) -> Self {
         let logs_active = state.logs.active();
-        let current_file = if logs_active {
+        let board_active = state.plugin_board_active();
+        let current_file = if logs_active || board_active {
             None
         } else {
             state.workspace.active_file()
@@ -846,6 +867,12 @@ impl WorkbenchModel {
                     PanelId::Configuration,
                     state,
                 ),
+                resources: Control::panel(
+                    Key::ResourcesTitle,
+                    Icon::Resources,
+                    PanelId::Resources,
+                    state,
+                ),
                 logs: Control::panel(Key::LogsTitle, Icon::LogFolder, PanelId::Logs, state),
                 notifications: Control::panel(
                     Key::NotificationsTitle,
@@ -878,6 +905,7 @@ impl WorkbenchModel {
             configuration: state
                 .panel_visible(PanelId::Configuration)
                 .then(|| state.configuration_model()),
+            resources: state.resources_model(),
             logs: state.panel_visible(PanelId::Logs).then(|| {
                 state
                     .logs
@@ -947,6 +975,30 @@ impl WorkbenchModel {
                 }
             }),
             editor: EditorModel {
+                plugin_board: state.plugin_board_root().map(|root| {
+                    use super::PluginBoardAction as Board;
+                    let name: Arc<str> = state.localization.text(Key::PluginBoardTitle).into();
+                    let group = |group| Action::PluginBoard(root, Board::CloseGroup(group));
+                    EditorPluginBoardTab {
+                        root,
+                        name,
+                        selected: board_active,
+                        context: [
+                            ContextCommand::new(
+                                Key::TabMenuClose,
+                                Action::PluginBoard(root, Board::Close),
+                            ),
+                            ContextCommand::new(Key::TabMenuCloseOthers, group(TabGroup::Others))
+                                .enabled(!open_files.is_empty() || log.is_some()),
+                            ContextCommand::new(Key::TabMenuCloseLeft, group(TabGroup::Left))
+                                .enabled(!open_files.is_empty() || log.is_some()),
+                            ContextCommand::new(Key::TabMenuCloseRight, group(TabGroup::Right))
+                                .enabled(false),
+                            ContextCommand::new(Key::TabMenuCloseAll, group(TabGroup::All)),
+                        ],
+                        model: state.plugin_board_model(),
+                    }
+                }),
                 log: log.clone(),
                 epoch: state.workspace.epoch(),
                 tabs: open_files
@@ -970,7 +1022,7 @@ impl WorkbenchModel {
                                     Key::TabMenuCloseOthers,
                                     Action::CloseFileGroup(id, TabGroup::Others),
                                 )
-                                .enabled(open_files.len() > 1),
+                                .enabled(open_files.len() > 1 || state.plugin_board_open()),
                                 ContextCommand::new(
                                     Key::TabMenuCloseLeft,
                                     Action::CloseFileGroup(id, TabGroup::Left),
@@ -980,7 +1032,7 @@ impl WorkbenchModel {
                                     Key::TabMenuCloseRight,
                                     Action::CloseFileGroup(id, TabGroup::Right),
                                 )
-                                .enabled(index + 1 < open_files.len()),
+                                .enabled(index + 1 < open_files.len() || state.plugin_board_open()),
                                 ContextCommand::new(
                                     Key::TabMenuCloseAll,
                                     Action::CloseFileGroup(id, TabGroup::All),
@@ -992,13 +1044,15 @@ impl WorkbenchModel {
                     })
                     .collect(),
                 document: current_file.and_then(|id| {
+                    let document_editable = state.workspace.can_edit(id);
                     Some(EditorDocument {
                         epoch: state.workspace.epoch(),
                         scroll: state.workspace.editor_scroll(id),
                         restore_scroll: state.workspace.restore_editor_scroll(id),
                         id,
                         generation: state.workspace.edit_generation(id),
-                        editable: state.workspace.can_edit(id) && !state.project_busy(),
+                        document_editable,
+                        editable: document_editable && !state.project_busy(),
                         editor_buffer: state.workspace.editor_buffer_view(id),
                         nbt_edit: state.workspace.nbt_edit(id).map(|edit| EditorNbtEdit {
                             can_save: edit.can_save(),
@@ -1072,6 +1126,8 @@ impl WorkbenchModel {
                 directory: active.map_or_else(|| Arc::from([]), |doc| doc.directory.clone()),
                 file_name: if logs_active {
                     log.as_ref().map(|viewer| viewer.name.clone())
+                } else if board_active {
+                    Some(state.localization.text(Key::PluginBoardTitle).into())
                 } else {
                     active.map(|doc| doc.name.clone())
                 },
@@ -1091,6 +1147,8 @@ impl WorkbenchModel {
                 },
                 notice: if logs_active {
                     Key::LogsReadOnly
+                } else if board_active {
+                    Key::PluginBoardTitle
                 } else {
                     current_file.map_or(Key::StatusPreview, |id| {
                         if let Some(edit) = state.workspace.nbt_edit(id) {
@@ -1161,7 +1219,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Folder,
                     Action::ActivatePanel(PanelId::Project),
                 ),
-                shortcut: "Alt+1",
+                shortcut: Some(ActionId::ToggleProject),
             },
             MenuItem {
                 control: Control::new(
@@ -1177,7 +1235,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Terminal,
                     Action::ActivatePanel(PanelId::Terminal),
                 ),
-                shortcut: "Alt+F12",
+                shortcut: Some(ActionId::ToggleTerminal),
             },
             MenuItem {
                 control: Control::new(
@@ -1193,7 +1251,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Plugin,
                     Action::ActivatePanel(PanelId::Plugins),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1201,7 +1259,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Colors,
                     Action::ActivatePanel(PanelId::Colors),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1209,7 +1267,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Server,
                     Action::ActivatePanel(PanelId::Server),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1217,7 +1275,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Problems,
                     Action::ActivatePanel(PanelId::Problems),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control::new(
@@ -1225,7 +1283,7 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                     Icon::Bell,
                     Action::ActivatePanel(PanelId::Notifications),
                 ),
-                shortcut: "",
+                shortcut: None,
             },
             MenuItem {
                 control: Control {
@@ -1240,14 +1298,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
                         Action::ToggleAllPanels,
                     )
                 },
-                shortcut: "Ctrl+Shift+F12",
+                shortcut: Some(ActionId::ToggleAllPanels),
             },
             MenuItem {
                 control: Control {
                     enabled: state.can_open_settings(),
                     ..Control::new(Key::ToolbarSettings, Icon::Settings, Action::OpenSettings)
                 },
-                shortcut: "Ctrl+Alt+S",
+                shortcut: Some(ActionId::OpenSettings),
             },
         ],
     }
@@ -1285,6 +1343,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Problems, Key::ProblemsTitle),
             (PanelId::Server, Key::ServerTitle),
             (PanelId::Configuration, Key::ConfigurationTitle),
+            (PanelId::Resources, Key::ResourcesTitle),
             (PanelId::Colors, Key::ColorWorkbench),
         ]
         .into_iter()

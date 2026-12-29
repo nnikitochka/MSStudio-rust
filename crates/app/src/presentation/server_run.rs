@@ -88,6 +88,16 @@ impl Presentation {
             })
     }
 
+    /// Только подсказка о наличии уже известных дескрипторов. Сам отчёт
+    /// перед запуском строится по свежей инспекции на рабочем потоке.
+    pub fn has_known_launch_plugins(&self, target: &ServerLaunch) -> bool {
+        self.restart_binding_matches(target)
+            && self.root_to_run().is_some_and(|root| {
+                root.confirmed_artifacts()
+                    .is_some_and(|artifacts| !artifacts.plugins().is_empty())
+            })
+    }
+
     pub fn revalidate_restart(&mut self, target: &ServerLaunch) -> Option<Box<ServerLaunch>> {
         if !self.restart_binding_matches(target) {
             return None;

@@ -10,6 +10,7 @@ use crate::project_files::safe_open;
 use crate::projects::{MAX_FILE_BYTES, MAX_ROOTS, ProjectFileId, ProjectId, ServerRootId};
 
 mod color_presets;
+mod extension_package;
 mod repository;
 #[cfg(test)]
 mod tests;
@@ -57,6 +58,168 @@ impl Default for ServerConsoleRatio {
     }
 }
 
+/// Предпочтительный размер содержимого настроек в логических пунктах.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsWindowSize([u16; 2]);
+
+impl SettingsWindowSize {
+    pub const MIN: [u16; 2] = [336, 240];
+    pub const MAX: u16 = 32_768;
+
+    pub fn from_points(points: [u16; 2]) -> Option<Self> {
+        points
+            .into_iter()
+            .zip(Self::MIN)
+            .all(|(value, min)| (min..=Self::MAX).contains(&value))
+            .then_some(Self(points))
+    }
+
+    pub const fn points(self) -> [u16; 2] {
+        self.0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for SettingsWindowSize {
+    fn default() -> Self {
+        Self([700, 370])
+    }
+}
+
+/// Положение каждой оси внутри свободного диапазона перемещения окна.
+/// None оставляет прежнее центрирование; координата не зависит от DPI.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsWindowPosition([Option<u16>; 2]);
+
+impl SettingsWindowPosition {
+    pub const MAX: u16 = 10_000;
+
+    pub fn from_basis_points(points: [Option<u16>; 2]) -> Option<Self> {
+        points
+            .into_iter()
+            .flatten()
+            .all(|value| value <= Self::MAX)
+            .then_some(Self(points))
+    }
+
+    pub const fn basis_points(self) -> [Option<u16>; 2] {
+        self.0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Предпочтительная ширина категорий настроек в логических пунктах.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsSidebarWidth(u16);
+
+impl SettingsSidebarWidth {
+    pub const MIN: u16 = 88;
+    pub const MAX: u16 = SettingsWindowSize::MAX;
+
+    pub fn from_points(points: u16) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&points)
+            .then_some(Self(points))
+    }
+
+    pub const fn points(self) -> u16 {
+        self.0
+    }
+}
+
+/// Устойчивый тип полноразмерного диалога, не связанный со сборкой или вкладкой.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogWindowKind {
+    Settings,
+    RunSettings,
+    JavaDownload,
+    Projects,
+    Materials,
+    PluginDependencies,
+}
+
+pub type DialogWindowSize = SettingsWindowSize;
+pub type DialogWindowPosition = SettingsWindowPosition;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogWindowState {
+    pub size: DialogWindowSize,
+    #[serde(default, skip_serializing_if = "SettingsWindowPosition::is_default")]
+    pub position: DialogWindowPosition,
+}
+
+impl DialogWindowKind {
+    pub fn default_geometry(self) -> DialogWindowState {
+        let points = match self {
+            Self::Settings => [700, 370],
+            Self::RunSettings => [590, 436],
+            Self::JavaDownload => [486, 320],
+            Self::Projects => [508, 410],
+            Self::Materials => [572, 500],
+            Self::PluginDependencies => [1000, 640],
+        };
+        DialogWindowState {
+            size: SettingsWindowSize(points),
+            position: SettingsWindowPosition::default(),
+        }
+    }
+}
+
+impl DialogWindowState {
+    fn valid(self) -> bool {
+        SettingsWindowSize::from_points(self.size.points()).is_some()
+            && SettingsWindowPosition::from_basis_points(self.position.basis_points()).is_some()
+    }
+}
+
+/// Общие предпочтения диалогов. Настройки сохраняют свои старые поля v1,
+/// чтобы обновление не сбрасывало уже выбранные размер, положение и категории.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DialogWindows(BTreeMap<DialogWindowKind, DialogWindowState>);
+
+impl DialogWindows {
+    pub fn get(&self, kind: DialogWindowKind) -> DialogWindowState {
+        self.0
+            .get(&kind)
+            .copied()
+            .unwrap_or_else(|| kind.default_geometry())
+    }
+
+    pub fn set(&mut self, kind: DialogWindowKind, state: DialogWindowState) -> bool {
+        if kind == DialogWindowKind::Settings || !state.valid() || self.get(kind) == state {
+            return false;
+        }
+        if state == kind.default_geometry() {
+            self.0.remove(&kind);
+        } else {
+            self.0.insert(kind, state);
+        }
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn valid(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(kind, state)| *kind != DialogWindowKind::Settings && state.valid())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -70,6 +233,16 @@ pub struct SessionState {
         skip_serializing_if = "crate::appearance::ColorPreviewSettings::is_default"
     )]
     pub color_preview: crate::appearance::ColorPreviewSettings,
+    #[serde(default, skip_serializing_if = "crate::keymap::Keymap::is_default")]
+    pub keymap: crate::keymap::Keymap,
+    #[serde(default, skip_serializing_if = "SettingsWindowSize::is_default")]
+    pub settings_window_size: SettingsWindowSize,
+    #[serde(default, skip_serializing_if = "SettingsWindowPosition::is_default")]
+    pub settings_window_position: SettingsWindowPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_sidebar_width: Option<SettingsSidebarWidth>,
+    #[serde(default, skip_serializing_if = "DialogWindows::is_empty")]
+    pub dialog_windows: DialogWindows,
     #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
     pub server_console_ratio: ServerConsoleRatio,
     #[serde(
@@ -79,6 +252,8 @@ pub struct SessionState {
     pub disabled_extensions: msstudio_extensions::DisabledExtensions,
     #[serde(default, skip_serializing_if = "ColorPresets::is_empty")]
     pub color_presets: ColorPresets,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_favorites: Vec<String>,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,
@@ -181,9 +356,23 @@ pub enum SessionPanel {
     Problems,
     Server,
     Configuration,
+    Resources,
     Colors,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum ResourceTab {
+    #[default]
+    Sounds,
+    Favorites,
+}
+
+impl ResourceTab {
+    fn is_default(value: &Self) -> bool {
+        *value == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -200,6 +389,10 @@ pub struct PanelState {
     pub logs: SidePanelState,
     #[serde(default)]
     pub configuration: SidePanelState,
+    #[serde(default, skip_serializing_if = "SidePanelState::is_default")]
+    pub resources: SidePanelState,
+    #[serde(default, skip_serializing_if = "ResourceTab::is_default")]
+    pub resource_tab: ResourceTab,
     #[serde(default)]
     pub plugins: SidePanelState,
     #[serde(default)]
@@ -226,6 +419,12 @@ pub struct SidePanelState {
     pub visible: bool,
     pub width: u16,
     pub restore_visible: bool,
+}
+
+impl SidePanelState {
+    fn is_default(value: &Self) -> bool {
+        value == &Self::default()
+    }
 }
 
 impl Default for SidePanelState {
@@ -277,6 +476,8 @@ impl Default for PanelState {
             details_size: DEFAULT_SIDE_WIDTH,
             logs: SidePanelState::default(),
             configuration: SidePanelState::default(),
+            resources: SidePanelState::default(),
+            resource_tab: ResourceTab::default(),
             plugins: SidePanelState::default(),
             problems: BottomPanelState::default(),
             server: BottomPanelState::default(),
@@ -348,7 +549,17 @@ impl SessionState {
             || !self.color_preview.valid()
             || !self.disabled_extensions.valid()
             || !self.color_presets.valid()
+            || !crate::resource_browser::valid_favorite_ids(&self.resource_favorites)
             || !self.panels.valid_sizes()
+            || !self.dialog_windows.valid()
+            || SettingsWindowSize::from_points(self.settings_window_size.points()).is_none()
+            || SettingsWindowPosition::from_basis_points(
+                self.settings_window_position.basis_points(),
+            )
+            .is_none()
+            || self
+                .settings_sidebar_width
+                .is_some_and(|width| SettingsSidebarWidth::from_points(width.points()).is_none())
             || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
                 .is_none()
             || !coordinates_in_range(self.window.inner_size, 1.0, 32_768.0)
@@ -562,26 +773,38 @@ impl PanelState {
             .filter(|&p| !is_bottom(p) || bottom == Some(p));
         // Правый остров тоже имеет только одного владельца. Старые
         // профили без configuration читаются с её выключенным состоянием.
-        let choose_right = |logs, configuration, preferred: Option<SessionPanel>| {
+        let choose_right = |logs, configuration, resources, preferred: Option<SessionPanel>| {
             let visible = |p| match p {
                 SessionPanel::Logs => logs,
                 SessionPanel::Configuration => configuration,
+                SessionPanel::Resources => resources,
                 _ => false,
             };
             preferred.filter(|&p| visible(p)).or_else(|| {
-                [SessionPanel::Configuration, SessionPanel::Logs]
-                    .into_iter()
-                    .find(|&p| visible(p))
+                [
+                    SessionPanel::Resources,
+                    SessionPanel::Configuration,
+                    SessionPanel::Logs,
+                ]
+                .into_iter()
+                .find(|&p| visible(p))
             })
         };
-        let is_right = |p| matches!(p, SessionPanel::Logs | SessionPanel::Configuration);
+        let is_right = |p| {
+            matches!(
+                p,
+                SessionPanel::Logs | SessionPanel::Configuration | SessionPanel::Resources
+            )
+        };
         let right = choose_right(
             self.logs.visible,
             self.configuration.visible,
+            self.resources.visible,
             self.focus.filter(|&p| is_right(p)).or(self.maximized),
         );
         self.logs.visible = right == Some(SessionPanel::Logs);
         self.configuration.visible = right == Some(SessionPanel::Configuration);
+        self.resources.visible = right == Some(SessionPanel::Resources);
         self.focus = self.focus.filter(|&p| !is_right(p) || right == Some(p));
         self.maximized = self.maximized.filter(|&p| !is_right(p) || right == Some(p));
         self.restore = self.restore.and_then(|(mut visible, maximized)| {
@@ -599,14 +822,17 @@ impl PanelState {
             let right = choose_right(
                 self.logs.restore_visible,
                 self.configuration.restore_visible,
+                self.resources.restore_visible,
                 maximized,
             );
             self.logs.restore_visible = right == Some(SessionPanel::Logs);
             self.configuration.restore_visible = right == Some(SessionPanel::Configuration);
+            self.resources.restore_visible = right == Some(SessionPanel::Resources);
             self.colors.restore_visible = bottom == Some(SessionPanel::Colors);
             (visible[..2].iter().any(|&v| v)
                 || self.logs.restore_visible
                 || self.configuration.restore_visible
+                || self.resources.restore_visible
                 || self.plugins.restore_visible
                 || self.problems.restore_visible
                 || self.server.restore_visible
@@ -623,6 +849,7 @@ impl PanelState {
         if self.restore.is_none() {
             self.logs.restore_visible = false;
             self.configuration.restore_visible = false;
+            self.resources.restore_visible = false;
             self.plugins.restore_visible = false;
             self.problems.restore_visible = false;
             self.server.restore_visible = false;
@@ -656,6 +883,7 @@ impl PanelState {
             && self.details_size <= side_limit
             && self.logs.width <= MAX_SIDE_WIDTH
             && self.configuration.width <= MAX_SIDE_WIDTH
+            && self.resources.width <= MAX_SIDE_WIDTH
             && self.plugins.width <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
             && self.problems.ratio <= 10_000

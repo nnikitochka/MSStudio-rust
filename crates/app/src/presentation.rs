@@ -6,8 +6,8 @@ mod colors;
 pub use colors::ColorsModel;
 mod completion;
 pub use completion::{
-    CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome, CompletionRequest,
-    CompletionTarget,
+    CatalogPin, CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome,
+    CompletionRequest, CompletionTarget,
 };
 mod configuration;
 pub(crate) use configuration::ConfigurationReadData;
@@ -21,23 +21,35 @@ pub use configuration::{
 pub mod diagnostic;
 mod diagnostic_reason;
 mod editing;
+mod hocon_navigation;
+pub use hocon_navigation::ReferenceRead;
 mod editor_popup;
+pub(crate) mod hocon_graph;
 pub use editor_popup::{EditorFoldGroup, EditorMenuEntry, EditorMenuIntent, EditorPopupOwner};
 #[cfg(test)]
 mod folding_tests;
 mod logs;
 mod notifications;
 mod panels;
+pub(crate) mod plugin_board;
 mod plugins;
 mod problems;
 mod projects;
+mod resource_browser;
 mod search;
 mod server_run;
 mod session;
 mod settings;
 pub use crate::extensions::InstalledExtension;
 pub use msstudio_extensions::DisabledExtensions;
+pub use msstudio_projects::keymap::KeymapIssue;
 pub use settings::{ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage};
+mod settings_storage;
+pub use msstudio_projects::cache_storage::CacheKind;
+pub use settings_storage::{
+    StorageConfirmation, StorageKinds, StorageOutcome, StoragePhase, StorageProgressModel,
+    StorageRequest, StorageResult, StorageRow, StorageSettingsModel, StorageWork,
+};
 
 use crate::domain::{
     config_search::SearchWorker,
@@ -58,14 +70,23 @@ pub use notifications::{
     Notification, NotificationAction, NotificationSeverity, NotificationSource, NotificationsModel,
 };
 pub use panels::*;
+pub use plugin_board::{
+    PluginBoardAction, PluginBoardCompleted, PluginBoardIssues, PluginBoardModel,
+    PluginBoardRequest,
+};
 pub use plugins::{PluginRow, PluginsModel};
 #[cfg(any(test, feature = "test-support"))]
 pub use problems::fixture_with_problem;
-pub use problems::{ProblemsModel, diagnostic_error_key};
+pub use problems::{ProblemsModel, diagnostic_error_key, diagnostic_error_text};
+#[cfg(test)]
+pub use projects::JavaDownloadSignal;
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::RunSettingsTask;
 pub use projects::display_native_path;
-pub use projects::{ArgumentTable, HeapKind, RunSettingsAction, RunSettingsModel, RunSettingsTab};
+pub use projects::{
+    ArgumentTable, HeapKind, JavaCatalogEvent, JavaCatalogRequest, JavaDownloadAction,
+    JavaDownloadModel, RunSettingsAction, RunSettingsModel, RunSettingsTab,
+};
 pub use projects::{
     BatchCommand, BatchCompletion, BatchDialogModel, BatchInput, BatchOwner, BatchWork,
     TreeBatchDragProof, TreeBatchIntent, TreeBatchSeed,
@@ -77,11 +98,17 @@ pub use projects::{
     MaterialAction, MaterialDialogModel, MaterialDialogState, MoveDecision, MoveDialogModel,
     MoveTask, MoveUncertainModel, MoveUpdate, NameAction, NameModel, NameRun, NameTask, NameUpdate,
     PasteTask, PasteUpdate, ProjectAction, ProjectCompletion, ProjectManagerModel,
-    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathPicker,
+    ProjectOperation, RootChange, RootUpdate, TreeMoveIntent, TreeMoveSeed, TreePathOwner,
     UndoDecision, UndoDialogModel, UndoTask, UndoUncertainModel, UndoUpdate,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use projects::{ProjectListEntry, RootDialog};
+pub use resource_browser::{
+    ResourceAction, ResourceCacheRequest, ResourceCatalogRequest, ResourceHandle, ResourceListRow,
+    ResourcePlayRequest, ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest,
+    ResourceProgressModel, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
+    resource_error_key,
+};
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
 };
@@ -106,10 +133,11 @@ pub enum PanelId {
     Server,
     Configuration,
     Colors,
+    Resources,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
@@ -119,6 +147,7 @@ impl PanelId {
         Self::Server,
         Self::Configuration,
         Self::Colors,
+        Self::Resources,
     ];
 
     pub const fn is_bottom(self) -> bool {
@@ -139,6 +168,7 @@ impl PanelId {
             Self::Server => 6,
             Self::Configuration => 7,
             Self::Colors => 8,
+            Self::Resources => 9,
         }
     }
 }
@@ -157,6 +187,7 @@ pub struct PanelSizes {
     pub plugins_width: u16,
     pub notifications_width: u16,
     pub configuration_width: u16,
+    pub resources_width: u16,
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
     pub problems_ratio: u16,
@@ -172,6 +203,7 @@ impl Default for PanelSizes {
             plugins_width: DEFAULT_SIDE_WIDTH,
             notifications_width: DEFAULT_SIDE_WIDTH,
             configuration_width: DEFAULT_SIDE_WIDTH,
+            resources_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
             problems_ratio: 3300,
             server_ratio: 3300,
@@ -188,6 +220,7 @@ impl PanelSizes {
             PanelId::Plugins => (&mut self.plugins_width, MAX_SIDE_WIDTH),
             PanelId::Notifications => (&mut self.notifications_width, MAX_SIDE_WIDTH),
             PanelId::Configuration => (&mut self.configuration_width, MAX_SIDE_WIDTH),
+            PanelId::Resources => (&mut self.resources_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
             PanelId::Problems => (&mut self.problems_ratio, 10_000),
             PanelId::Server => (&mut self.server_ratio, 10_000),
@@ -247,6 +280,8 @@ pub enum Action {
     HidePanel(PanelId),
     HideActivePanel,
     Notification(NotificationAction),
+    Resource(ResourceAction),
+    CancelStorageOperation(u64),
     ToggleAllPanels,
     TogglePanelMaximized(PanelId),
     /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
@@ -254,6 +289,12 @@ pub enum Action {
     ResizeServerConsole(u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    OpenHoconUsage {
+        file: FileId,
+        snapshot: u64,
+        declaration: usize,
+        usage: usize,
+    },
     NavigateStickyScope(
         FileId,
         u64,
@@ -301,8 +342,12 @@ pub enum Action {
     RemoveServerRoot(ServerRootId),
     RetryRoot(ServerRootId),
     OpenMaterials(ServerRootId),
+    OpenPluginDependencies(ServerRootId),
+    PluginBoard(ServerRootId, PluginBoardAction),
     OpenRunSettings(ServerRootId),
     OpenSettings,
+    HideHoconUsageLenses,
+    HideAllCodeVision,
     SearchLogs,
     MeasureLogDurations(u64, [usize; crate::domain::projects::DURATION_BATCH], usize),
     SelectLog(u64, usize),
@@ -373,11 +418,9 @@ pub enum Action {
     RevealFile(FileId),
     CopyFilePath(FileId, FilePathKind),
     CopyTreePath(TreeId, FilePathKind),
-    OpenTreePathPicker(TreeId),
+    CopyTreeMenuPath(TreePathOwner, FilePathKind),
     NewEntry(crate::domain::projects::EntryKind, Option<TreeId>),
     RenameEntry(TreeId),
-    ChooseTreePath(FilePathKind),
-    CloseTreePathPicker,
     UndoTreeFile,
     ResolveUndo(UndoDecision),
     DismissUndoUncertain,
@@ -424,11 +467,15 @@ pub struct Presentation {
     session: session::Session,
     settings: settings::SettingsState,
     configuration: configuration::ConfigurationState,
+    resources: resource_browser::ResourcesState,
     visible: [bool; PanelId::ALL.len()],
     restore_panels: Option<([bool; PanelId::ALL.len()], Option<PanelId>)>,
     focus: FocusTarget,
     panel_history: Vec<PanelId>,
     build_live: build_live::BuildLive,
+    hocon_active: Option<Box<hocon_graph::Active>>,
+    hocon_usage_hint: Option<(FileId, usize, usize)>,
+    plugin_board: plugin_board::PluginBoard,
     sizes: PanelSizes,
     server_console_ratio: crate::domain::session::ServerConsoleRatio,
     maximized_panel: Option<PanelId>,
@@ -441,7 +488,6 @@ pub struct Presentation {
     reveal_caret: Option<FileId>,
     localization: Localization,
     pending_import: Option<PendingImport>,
-    tree_path_picker: Option<projects::TreePathPicker>,
     colors: Option<Box<crate::color_workbench::Workbench>>,
     color_presets: crate::domain::session::ColorPresets,
 }
@@ -470,7 +516,7 @@ impl Presentation {
         &self,
     ) -> Option<(u64, FileId, u64, crate::domain::editor_engine::Revision)> {
         let id = self.workspace.active_file()?;
-        if self.logs.active() || self.project_busy() || !self.workspace.can_edit(id) {
+        if self.virtual_editor_active() || !self.workspace.can_edit(id) {
             return None;
         }
         Some((
@@ -531,13 +577,19 @@ impl Presentation {
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
             configuration: configuration::ConfigurationState::default(),
-            visible: [true, true, false, false, false, false, false, false, false],
+            resources: Default::default(),
+            visible: [
+                true, true, false, false, false, false, false, false, false, false,
+            ],
             colors: None,
             color_presets: Default::default(),
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
             build_live: build_live::BuildLive::default(),
+            hocon_active: None,
+            hocon_usage_hint: None,
+            plugin_board: Default::default(),
             sizes: PanelSizes::default(),
             server_console_ratio: crate::domain::session::ServerConsoleRatio::default(),
             maximized_panel: None,
@@ -552,7 +604,6 @@ impl Presentation {
             reveal_caret: None,
             localization,
             pending_import: None,
-            tree_path_picker: None,
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -765,8 +816,9 @@ third: value
     }
 
     fn open_file_at(&mut self, file: FileId, line: usize, column: usize) -> Effect {
-        if !self.project_busy() {
+        if !self.project_busy() && self.workspace.file(file).is_some() {
             self.logs.blur();
+            self.blur_plugin_board();
         }
         self.pending_caret = None;
         self.reveal_caret = None;
@@ -787,11 +839,25 @@ third: value
         if self.workspace.has_preview(file) {
             self.workspace.open(file);
             self.set_focus(FocusTarget::Editor);
-            self.jump_to_caret(file, line, column);
+            self.jump_to_disk_match(file, line, column);
             Effect::Changed
         } else {
             Effect::None
         }
+    }
+
+    /// Полнотекстовый поиск возвращает колонки исходного дискового текста.
+    /// При загрузке обычного UTF-8 буфера BOM удаляется, в mixed/raw — остаётся.
+    /// Координаты диагностики и sticky lines уже принадлежат редактору.
+    fn jump_to_disk_match(&mut self, file: FileId, line: usize, column: usize) {
+        use crate::workspace::TextEncoding;
+        let removed_bom = line == 1
+            && matches!(
+                self.workspace.edit_encoding(file),
+                Some(TextEncoding::Lf { bom: true } | TextEncoding::Crlf { bom: true })
+            );
+        let column = column.saturating_sub(usize::from(removed_bom)).max(1);
+        self.jump_to_caret(file, line, column);
     }
 
     fn jump_to_caret(&mut self, file: FileId, line: usize, column: usize) {
@@ -847,9 +913,13 @@ third: value
         match panel {
             PanelId::Project => changed |= self.hide_panel(PanelId::Plugins),
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
-            PanelId::Logs | PanelId::Notifications | PanelId::Configuration => {
+            PanelId::Logs
+            | PanelId::Notifications
+            | PanelId::Configuration
+            | PanelId::Resources => {
                 for other in [
                     PanelId::Configuration,
+                    PanelId::Resources,
                     PanelId::Logs,
                     PanelId::Notifications,
                 ] {
@@ -883,6 +953,9 @@ third: value
             return false;
         }
         self.visible[panel.index()] = false;
+        if panel == PanelId::Resources {
+            self.resources.reset_browser();
+        }
         if panel == PanelId::Configuration {
             self.dismiss_configuration_context();
         }
@@ -908,6 +981,7 @@ third: value
                 self.notifications.mark_all_read();
             }
             self.visible = [false; PanelId::ALL.len()];
+            self.resources.reset_browser();
             self.dismiss_configuration_context();
             self.refresh_colors();
             self.focus = FocusTarget::Editor;
@@ -927,7 +1001,7 @@ third: value
         if self.project_busy() || self.workspace.file(file).is_none() {
             return Effect::None;
         }
-        let blurred = self.logs.blur();
+        let blurred = self.logs.blur() | self.blur_plugin_board();
         if self.workspace.has_preview(file)
             || self.workspace.image_tab(file).is_some()
             || self.workspace.open_files().contains(&file)
@@ -951,6 +1025,65 @@ third: value
             };
         }
         self.request_file(file)
+    }
+
+    /// Виртуальные вкладки участвуют в порядке той же видимой ленты.
+    fn adjacent_editor_content(&mut self, forward: bool) -> Effect {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Target {
+            File(FileId),
+            Log(u64),
+            Board,
+        }
+        let mut tabs: Vec<_> = self
+            .workspace
+            .navigation_files()
+            .map(Target::File)
+            .collect();
+        if let Some(id) = self.logs.viewer_id() {
+            tabs.push(Target::Log(id));
+        }
+        tabs.push(Target::Board);
+        let current = if self.plugin_board_active() {
+            Some(Target::Board)
+        } else if let Some(id) = self.logs.active_viewer_id() {
+            Some(Target::Log(id))
+        } else {
+            self.workspace.active_file().map(Target::File)
+        };
+        let target = current
+            .and_then(|current| tabs.iter().position(|&target| target == current))
+            .map(|index| {
+                if forward {
+                    (index + 1) % tabs.len()
+                } else {
+                    (index + tabs.len() - 1) % tabs.len()
+                }
+            })
+            .map_or_else(
+                || {
+                    if forward {
+                        tabs[0]
+                    } else {
+                        *tabs.last().unwrap()
+                    }
+                },
+                |index| tabs[index],
+            );
+        if Some(target) == current {
+            return Effect::None;
+        }
+        match target {
+            Target::File(file) => self.open_file(file),
+            Target::Log(id) => {
+                if self.activate_log(id) {
+                    Effect::Changed
+                } else {
+                    Effect::None
+                }
+            }
+            Target::Board => self.dispatch_plugin_board(PluginBoardAction::Activate),
+        }
     }
 
     fn activate_tree_node(&mut self, node: TreeId) -> Effect {
@@ -1077,6 +1210,9 @@ third: value
     }
 
     fn dispatch_action(&mut self, action: Action) -> Effect {
+        if let Action::CancelStorageOperation(operation) = action {
+            return self.cancel_storage_operation(operation);
+        }
         if let Some(pending) = &self.projects.large_confirmation
             && !matches!(action, Action::Window(_))
         {
@@ -1101,16 +1237,6 @@ third: value
             } else {
                 Effect::None
             };
-        }
-        if self.tree_path_picker.is_some() {
-            match action {
-                Action::ChooseTreePath(kind) => return self.resolve_tree_path_picker(Some(kind)),
-                Action::CloseTreePathPicker | Action::Escape => {
-                    return self.resolve_tree_path_picker(None);
-                }
-                Action::Window(_) => {}
-                _ => return Effect::None,
-            }
         }
         if self.projects.run_settings.is_some() && !matches!(action, Action::Window(_)) {
             return if action == Action::Escape {
@@ -1190,6 +1316,10 @@ third: value
                     self.show_panel(panel)
                 }
             }
+            Action::Resource(action) => return self.dispatch_resource(action),
+            Action::CancelStorageOperation(operation) => {
+                return self.cancel_storage_operation(operation);
+            }
             Action::Notification(action) => return self.notification_action(action),
             Action::FocusPanel(panel) => self.focus_panel(panel),
             Action::HidePanel(panel) => self.hide_panel(panel),
@@ -1236,8 +1366,19 @@ third: value
             }
             Action::FocusEditor => self.set_focus(FocusTarget::Editor),
             Action::SetCaret(file, line, column) => {
+                if self.virtual_editor_active() {
+                    return Effect::None;
+                }
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
+            }
+            Action::OpenHoconUsage {
+                file,
+                snapshot,
+                declaration,
+                usage,
+            } => {
+                return self.open_hocon_usage_by_stamp(file, snapshot, declaration, usage);
             }
             Action::NavigateStickyScope(file, epoch, generation, revision, anchor) => {
                 if self.project_busy()
@@ -1245,7 +1386,7 @@ third: value
                     || self.show_menu
                     || self.search.is_some()
                     || self.switcher.is_some()
-                    || self.logs.active()
+                    || self.virtual_editor_active()
                     || self.workspace.epoch() != epoch
                     || self.workspace.active_file() != Some(file)
                     || self.workspace.edit_generation(file) != generation
@@ -1275,7 +1416,7 @@ third: value
                     || self.show_menu
                     || self.search.is_some()
                     || self.switcher.is_some()
-                    || self.logs.active()
+                    || self.virtual_editor_active()
                 {
                     false
                 } else {
@@ -1303,7 +1444,7 @@ third: value
                     || self.show_menu
                     || self.search.is_some()
                     || self.switcher.is_some()
-                    || self.logs.active()
+                    || self.virtual_editor_active()
                 {
                     false
                 } else {
@@ -1353,8 +1494,31 @@ third: value
             Action::RemoveServerRoot(root) => return self.open_root_dialog(root, true),
             Action::RetryRoot(root) => return self.retry_root(root),
             Action::OpenMaterials(root) => return self.open_materials(root),
+            Action::OpenPluginDependencies(root) => return self.open_plugin_board(root),
+            Action::PluginBoard(root, action) => {
+                if self.plugin_board_root() != Some(root) {
+                    return Effect::None;
+                }
+                self.dispatch_plugin_board(action) == Effect::Changed
+            }
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::OpenSettings => return self.open_settings(),
+            Action::HideAllCodeVision => {
+                if self.settings.current.code_vision {
+                    self.settings.current.code_vision = false;
+                    self.session_changed();
+                    return Effect::AppearanceChanged;
+                }
+                return Effect::None;
+            }
+            Action::HideHoconUsageLenses => {
+                if self.settings.current.hocon_usage_lenses {
+                    self.settings.current.hocon_usage_lenses = false;
+                    self.session_changed();
+                    return Effect::AppearanceChanged;
+                }
+                return Effect::None;
+            }
             Action::SearchLogs => return self.refresh_logs_search(),
             Action::MeasureLogDurations(generation, rows, count) => {
                 return self.measure_log_durations(generation, &rows[..count.min(rows.len())]);
@@ -1364,7 +1528,9 @@ third: value
             Action::ActivateLog(id) => self.activate_log(id),
             Action::CloseLog(id) => self.close_log(id),
             Action::PageLog(id, action) => self.page_log(id, action),
-            Action::SetEditorScroll(file, x, y) => self.workspace.set_editor_scroll(file, x, y),
+            Action::SetEditorScroll(file, x, y) => {
+                !self.virtual_editor_active() && self.workspace.set_editor_scroll(file, x, y)
+            }
             Action::ToggleMenu => {
                 self.switcher = None;
                 self.show_menu = !self.show_menu;
@@ -1378,6 +1544,11 @@ third: value
                     self.show_menu = false;
                     true
                 } else if self.cancel_configuration_secret() == Effect::Changed {
+                    true
+                } else if self.focus == FocusTarget::Editor
+                    && self.plugin_board_active()
+                    && self.clear_plugin_board_selection()
+                {
                     true
                 } else {
                     self.set_focus(FocusTarget::Editor)
@@ -1574,26 +1745,53 @@ third: value
             Action::PasteTreeFile(target) => return self.request_paste(target),
             Action::CopyFilePath(file, kind) => return self.copy_project_file_path(file, kind),
             Action::CopyTreePath(target, kind) => return self.copy_tree_path(target, kind),
-            Action::OpenTreePathPicker(target) => return self.open_tree_path_picker(target),
+            Action::CopyTreeMenuPath(owner, kind) => return self.copy_tree_menu_path(owner, kind),
             Action::NewEntry(kind, target) => return self.request_new_entry(target, kind),
             Action::RenameEntry(target) => return self.request_rename(target),
-            Action::ChooseTreePath(_) | Action::CloseTreePathPicker => return Effect::None,
             Action::OpenFileExternally(file, target) => {
                 return self.request_external_open(file, target);
             }
             Action::CloseFile(file) => self.workspace.close(file),
             Action::CloseFocusedContent => match self.focus {
                 FocusTarget::Panel(panel) => self.hide_panel(panel),
+                FocusTarget::Editor if self.plugin_board_active() => self.close_plugin_board(),
                 FocusTarget::Editor if self.logs.active() => self.logs.close(),
                 FocusTarget::Editor => self
                     .workspace
                     .active_file()
                     .is_some_and(|file| self.workspace.close(file)),
             },
-            Action::CloseFileGroup(file, group) => self.workspace.close_group(file, group),
+            Action::CloseFileGroup(file, group) => {
+                let open = self.workspace.open_files();
+                let Some(index) = open.iter().position(|&id| id == file) else {
+                    return Effect::None;
+                };
+                let blocked = open.iter().enumerate().any(|(i, &id)| {
+                    let affected = match group {
+                        TabGroup::All => true,
+                        TabGroup::Others => i != index,
+                        TabGroup::Left => i < index,
+                        TabGroup::Right => i > index,
+                    };
+                    affected && self.workspace.nbt_pending(id)
+                });
+                if blocked {
+                    return Effect::None;
+                }
+                let changed = self.workspace.close_group(file, group);
+                if self.plugin_board_open() && group != TabGroup::Left {
+                    let closed = self.close_plugin_board() | self.logs.close();
+                    changed || closed
+                } else {
+                    changed
+                }
+            }
             Action::NextFile => {
                 if self.project_busy() {
                     return Effect::None;
+                }
+                if self.plugin_board_open() {
+                    return self.adjacent_editor_content(true);
                 }
                 let changed = self.logs.blur() | self.workspace.adjacent_file(true);
                 self.set_focus(FocusTarget::Editor) || changed
@@ -1601,6 +1799,9 @@ third: value
             Action::PreviousFile => {
                 if self.project_busy() {
                     return Effect::None;
+                }
+                if self.plugin_board_open() {
+                    return self.adjacent_editor_content(false);
                 }
                 let changed = self.logs.blur() | self.workspace.adjacent_file(false);
                 self.set_focus(FocusTarget::Editor) || changed
@@ -1666,7 +1867,11 @@ mod tests {
 
         let menu = project_row_menu(&state, &row);
         let [
-            ProjectMenuEntry::Command(path),
+            ProjectMenuEntry::Submenu {
+                label: crate::localization::Key::TreeCopyPathReference,
+                enabled: false,
+                children: paths,
+            },
             ProjectMenuEntry::Command(open),
             ProjectMenuEntry::Separator,
             ProjectMenuEntry::Command(delete),
@@ -1680,22 +1885,21 @@ mod tests {
         else {
             panic!("unexpected tree menu");
         };
-        assert_eq!(path.action, Action::OpenTreePathPicker(row.id));
-        assert!(!path.enabled); // demo has no registered source.
+        assert!(paths.is_empty()); // demo has no registered source.
         assert_eq!(open.action, Action::ActivateTreeNode(row.id));
         assert!(open.enabled);
         assert_eq!(delete.action, Action::PrepareDelete(FileId::Commands));
         assert!(!delete.enabled);
         assert!(matches!(label, crate::localization::Key::TreeOpenIn));
         assert!(!enabled);
-        assert_eq!(
-            children[0].action,
-            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::FileManager)
-        );
-        assert_eq!(
-            children[1].action,
-            Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::AssociatedApplication)
-        );
+        assert!(matches!(
+            children.as_slice(),
+            [
+                ProjectMenuEntry::Command(reveal),
+                ProjectMenuEntry::Command(open_associated),
+            ] if reveal.action == Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::FileManager)
+                && open_associated.action == Action::OpenFileExternally(FileId::Commands, ExternalOpenTarget::AssociatedApplication)
+        ));
     }
 
     #[test]

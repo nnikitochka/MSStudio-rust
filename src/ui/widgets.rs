@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Layout, Painter, Pos2, Rect, Response, Role, Sense,
-    Stroke, Ui, UiBuilder, WidgetInfo,
+    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
 };
 
 use crate::{
@@ -13,6 +13,49 @@ use super::icons::{Icon, glyph};
 
 pub(super) fn color(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// Информационная подсказка привязана к позиции, не принимает ввод
+/// и не отбирает у редактора фокус. Время её жизни определяет владелец.
+pub(in crate::ui) fn editor_hint(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: Pos2,
+    message: &str,
+    palette: &Palette,
+) -> Rect {
+    let width = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                message.to_owned(),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(palette.primary),
+            )
+            .size()
+            .x
+            + 24.
+    });
+    let screen = ctx.content_rect();
+    let x = anchor
+        .x
+        .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .interactable(false)
+        .fixed_pos(egui::pos2(x, (anchor.y - 42.).max(screen.top())))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(color(palette.popup))
+                .stroke(Stroke::new(1., color(palette.completion_border)))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(12, 12))
+                .show(ui, |ui| {
+                    ui.label(message);
+                });
+        })
+        .response
+        .rect
 }
 
 fn font_definitions() -> egui::FontDefinitions {
@@ -97,6 +140,17 @@ fn prioritize_appearance_fonts(
             fonts.insert(0, selected);
         }
     }
+}
+
+pub(super) fn group_numeric_literals(context: &egui::Context) -> bool {
+    context
+        .data(|data| {
+            data.get_temp::<msstudio::appearance::AppearanceSettings>(egui::Id::unique(
+                "applied-appearance",
+            ))
+        })
+        .unwrap_or_default()
+        .group_numeric_literals
 }
 
 pub(super) fn apply_appearance(
@@ -208,6 +262,25 @@ pub(super) fn header_divider(ui: &Ui, header: Rect, palette: &Palette) {
     }
 }
 
+/// Одна физическая колонка пикселей внутри полосы разделителя панелей.
+pub(super) fn vertical_splitter_rect(divider: Rect, ppp: f32) -> Rect {
+    let x = (divider.center().x * ppp).floor();
+    let top = (divider.top() * ppp).ceil();
+    let bottom = (divider.bottom() * ppp).floor();
+    Rect::from_min_max(
+        Pos2::new(x / ppp, top / ppp),
+        Pos2::new((x + 1.) / ppp, bottom / ppp),
+    )
+}
+
+pub(super) fn vertical_splitter_line(ui: &Ui, divider: Rect, palette: &Palette) {
+    let line = vertical_splitter_rect(divider, ui.pixels_per_point());
+    if line.is_positive() && divider.contains_rect(line) {
+        ui.painter()
+            .rect_filled(line, 0., color(palette.header_divider));
+    }
+}
+
 pub(super) fn section(ui: &mut Ui, id: impl egui::AsIdSalt, rect: Rect, layout: Layout) -> Ui {
     let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
     child.set_clip_rect(ui.clip_rect().intersect(rect));
@@ -288,6 +361,64 @@ pub(super) fn control_response(
     }
 }
 
+pub(super) fn action_focus(
+    painter: &Painter,
+    rect: Rect,
+    response: &Response,
+    enabled: bool,
+    palette: &Palette,
+) {
+    // Islands Dark ActionButton.focusedBorderColor (control-brand-border).
+    // Проверяем фокус окна и виджета, в том числе возврат фокуса после Escape.
+    if enabled && response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            metrics::CONTROL_RADIUS,
+            Stroke::new(1., color(palette.accent)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+pub(super) fn toolbar_feedback(
+    ui: &Ui,
+    rect: Rect,
+    response: &Response,
+    enabled: bool,
+    palette: &Palette,
+) {
+    let fill = if !enabled {
+        None
+    } else if action_pressed(response) {
+        Some(palette.toolbar_pressed)
+    } else if response.hovered() {
+        Some(palette.toolbar_hover)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        ui.painter()
+            .rect_filled(rect, metrics::CONTROL_RADIUS, color(fill));
+    }
+    action_focus(ui.painter(), rect, response, enabled, palette);
+}
+
+fn action_pressed(response: &Response) -> bool {
+    response.is_pointer_button_down_on()
+        && response.ctx.input(|input| {
+            input.pointer.primary_down()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|position| response.interact_rect.contains(position))
+        })
+}
+
+fn darkened(rgb: u32) -> u32 {
+    let scale = |shift: u32| (((rgb >> shift) & 0xff) * 215_u32 / 255) << shift;
+    scale(16) | scale(8) | scale(0)
+}
+
 pub(super) struct IconButton {
     pub icon: Icon,
     pub selected: bool,
@@ -329,17 +460,20 @@ impl IconButton {
         palette: &Palette,
     ) -> Response {
         let response = interactive(ui, id, rect, label);
-        if self.selected || response.hovered() {
-            let fill = if self.selected {
-                palette.accent
-            } else if self.danger {
-                palette.danger
-            } else {
-                palette.hover
+        let pressed = action_pressed(&response);
+        if self.selected || response.hovered() || pressed {
+            let fill = match (self.selected, self.danger, pressed) {
+                (true, _, true) => darkened(palette.accent),
+                (true, _, false) => palette.accent,
+                (false, true, true) => darkened(palette.danger),
+                (false, true, false) => palette.danger,
+                (false, false, true) => palette.toolbar_pressed,
+                _ => palette.hover,
             };
             ui.painter()
                 .rect_filled(rect, metrics::CONTROL_RADIUS, color(fill));
         }
+        action_focus(ui.painter(), rect, &response, ui.is_enabled(), palette);
         let rgb = if self.selected {
             palette.on_accent
         } else {

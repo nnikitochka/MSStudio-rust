@@ -3,8 +3,8 @@ use eframe::egui::{
     pos2, vec2,
 };
 use msstudio_app::color_workbench::{
-    self as cw, Action, Backdrop, ColorSpace, CopyKind, Decoration, JsonTarget, Markup, Model,
-    OutputFormat, Scene, Stop, UnicodeStyle,
+    self as cw, Action, Backdrop, CopyKind, Decoration, JsonTarget, Markup, Model, OutputFormat,
+    Scene, Stop, UnicodeStyle,
 };
 
 use super::copy;
@@ -188,7 +188,7 @@ const FORMATS: [&str; 7] = [
     "BBCode",
 ];
 
-pub(super) fn format(ui: &mut Ui, model: &Model, local: Localization, commands: &mut Vec<Action>) {
+fn format(ui: &mut Ui, model: &Model, local: Localization, commands: &mut Vec<Action>) {
     if let Some(format) = choice(
         ui,
         "colors-format",
@@ -346,16 +346,7 @@ pub(super) fn gradient(
         {
             commands.push(Action::RemoveStop(index));
         }
-        if let Some(space) = choice(
-            ui,
-            "colors-space",
-            model.gradient.gradient.space(),
-            &ColorSpace::ALL,
-            83.,
-            |space| ["sRGB", "HSL", "OKLab", "OKLCH", "CIELAB", "Luv LCh"][space as usize],
-        ) {
-            commands.push(Action::Space(space));
-        }
+        format(ui, model, local, commands);
         ui.menu_button(local.text(Key::ColorPaletteTools), |ui| {
             for (action, name) in [
                 (Action::Reverse, Key::ColorReverse),

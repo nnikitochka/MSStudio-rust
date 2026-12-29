@@ -1,5 +1,7 @@
 //! Анализ TOML: подсветка исходного текста и независимая строгая проверка.
 
+mod completion;
+pub use completion::material_value_context;
 mod diagnostic;
 mod highlight;
 mod lexical;
@@ -129,9 +131,31 @@ pub fn analyze(source: &str) -> TomlAnalysis {
     }) {
         result.index_braces(source, TomlHighlightKind::Punctuation);
     }
+    if result.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.kind,
+            TomlDiagnosticKind::ResourceLimit | TomlDiagnosticKind::Unavailable
+        )
+    }) {
+        result
+            .structure
+            .set_folds(crate::folding::FoldIndex::default());
+    } else {
+        let invalid_lexical: Vec<_> = result
+            .highlights
+            .iter()
+            .filter(|span| matches!(span.kind, TomlHighlightKind::InvalidEscape))
+            .map(|span| span.range.clone())
+            .collect();
+        result.exclude_folds_at_ranges(source, invalid_lexical);
+        result.exclude_diagnosed_folds(source, |kind| matches!(kind, TomlDiagnosticKind::Syntax));
+    }
     result
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);
+    if result.diagnostics.is_empty() {
+        result.set_numeric_highlights(TomlHighlightKind::Number);
+    }
     result
 }
 

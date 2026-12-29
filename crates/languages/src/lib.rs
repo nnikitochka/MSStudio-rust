@@ -1,8 +1,10 @@
 use msstudio_editor::folding;
-pub use syntax::DiagnosticReason;
+pub use syntax::{DiagnosticReason, ListMember, decimal_integer_range};
 pub mod color_preview;
 pub mod hocon;
 pub mod json;
+mod material;
+pub use material::MaterialValueContext;
 pub mod markdown;
 pub mod properties;
 pub mod script;

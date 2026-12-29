@@ -64,6 +64,10 @@ impl ServerLaunch {
         self.core.minecraft_version.as_deref()
     }
 
+    pub(super) fn matches_core(&self, detected: &super::CoreDetection) -> bool {
+        matches!(detected, super::CoreDetection::Detected { core } if core == &self.core)
+    }
+
     pub fn no_gui(&self) -> bool {
         !matches!(
             self.core.kind,

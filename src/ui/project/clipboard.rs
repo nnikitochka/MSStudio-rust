@@ -1,7 +1,9 @@
 //! Egui-winit transforms Ctrl+C/V press into Copy/Paste; an empty OS
 //! clipboard produces no Paste at all. The V release fallback is internal
 //! only and never modifies the OS clipboard or editor events.
+use crate::ui::keymap::{self, Bindings};
 use eframe::egui::{Context, Event, Id, InputState, Key, Modifiers};
+use msstudio::keymap::ActionId;
 
 #[derive(Clone, Copy, Default)]
 struct ShortcutState {
@@ -19,17 +21,22 @@ fn consume(
     events: &mut Vec<Event>,
     modifiers: Modifiers,
     state: &mut ShortcutState,
+    bindings: &Bindings,
 ) -> (bool, bool, bool) {
     let mut copy = false;
     let mut paste = false;
     let mut undo = false;
+    let native_paste = bindings.uses_native_clipboard(ActionId::TreePaste);
     events.retain(|event| match event {
         Event::Copy => {
-            copy = true;
+            copy |= bindings.matches(ActionId::TreeCopy, event);
             state.ctrl_seen |= ctrl(modifiers) || state.ctrl_down;
             false
         }
         Event::Paste(_) | Event::PasteImage(_) => {
+            if !native_paste {
+                return false;
+            }
             state.block_release = false;
             if !state.paste_seen {
                 paste = true;
@@ -38,23 +45,18 @@ fn consume(
             state.paste_seen |= state.ctrl_seen;
             false
         }
-        Event::Key {
-            key: Key::Z,
-            pressed: true,
-            repeat,
-            modifiers,
-            ..
-        } if ctrl(*modifiers) => {
+        Event::Key { repeat, .. } if bindings.matches(ActionId::TreeUndo, event) => {
             undo |= !repeat;
             false
         }
-        Event::Key {
-            key: Key::C,
-            pressed: true,
-            modifiers,
-            ..
-        } if ctrl(*modifiers) => {
+        Event::Key { .. } if bindings.matches(ActionId::TreeCopy, event) => {
             copy = true;
+            false
+        }
+        Event::Key { repeat, .. }
+            if !native_paste && bindings.matches(ActionId::TreePaste, event) =>
+        {
+            paste |= !repeat;
             false
         }
         Event::Key {
@@ -62,8 +64,8 @@ fn consume(
             pressed: true,
             modifiers,
             ..
-        } => {
-            if ctrl(*modifiers) {
+        } if native_paste => {
+            if bindings.matches(ActionId::TreePaste, event) {
                 state.block_release = false;
                 if !state.paste_seen {
                     paste = true;
@@ -83,7 +85,7 @@ fn consume(
             pressed: false,
             modifiers,
             ..
-        } => {
+        } if native_paste => {
             let eligible = state.ctrl_seen && !state.plain_v && !state.block_release;
             let handled = state.block_release || state.paste_seen || eligible;
             if eligible && !state.paste_seen {
@@ -127,30 +129,67 @@ fn consume(
     (copy, paste, undo)
 }
 
-fn ambiguous_owner(input: &InputState) -> bool {
+fn ambiguous_owner(input: &InputState, bindings: &Bindings) -> bool {
     !input.focused
         || input.raw.events.iter().any(|event| {
-            matches!(
+            if matches!(
                 event,
-                Event::PointerButton { .. }
-                    | Event::WindowFocused(false)
-                    | Event::Key {
-                        key: Key::ArrowUp
-                            | Key::ArrowDown
-                            | Key::ArrowLeft
-                            | Key::ArrowRight
-                            | Key::Home
-                            | Key::End
-                            | Key::Enter
-                            | Key::Escape
-                            | Key::Tab
-                            | Key::F4
-                            | Key::F12
-                            | Key::Num1,
-                        pressed: true,
-                        ..
-                    }
-            )
+                Event::PointerButton { .. } | Event::WindowFocused(false)
+            ) {
+                return true;
+            }
+            if [
+                ActionId::OpenSettings,
+                ActionId::SearchEverywhere,
+                ActionId::ToggleProject,
+                ActionId::ToggleTerminal,
+                ActionId::ToggleAllPanels,
+                ActionId::HideActivePanel,
+                ActionId::SwitcherNext,
+                ActionId::SwitcherPrevious,
+                ActionId::CloseContent,
+                ActionId::PreviousFile,
+                ActionId::NextFile,
+                ActionId::TreeSelectAll,
+            ]
+            .into_iter()
+            .any(|action| bindings.matches(action, event))
+            {
+                return true;
+            }
+            let Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            // Сопоставление команд происходит раньше обычной навигации.
+            if [
+                ActionId::TreeCopy,
+                ActionId::TreeCut,
+                ActionId::TreePaste,
+                ActionId::TreeUndo,
+                ActionId::TreeCopyPath,
+                ActionId::TreeRename,
+                ActionId::TreeDelete,
+            ]
+            .into_iter()
+            .any(|action| bindings.matches(action, event))
+            {
+                return false;
+            }
+            let plain = modifiers.is_none();
+            let extend =
+                modifiers.shift && !modifiers.alt && (!modifiers.ctrl || modifiers.command);
+            match key {
+                Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End => plain || extend,
+                Key::ArrowLeft | Key::ArrowRight | Key::Enter | Key::Escape => plain,
+                Key::Tab => plain || modifiers.shift_only(),
+                _ => false,
+            }
         })
 }
 
@@ -160,99 +199,39 @@ pub(in crate::ui) fn take_context_keys(ctx: &Context, tree_focused: bool) -> (bo
     if !tree_focused {
         return (false, false);
     }
+    let bindings = keymap::active(ctx);
     ctx.input_mut(|input| {
-        if ambiguous_owner(input) {
-            return (false, false);
+        if ambiguous_owner(input, &bindings) {
+            (false, false)
+        } else {
+            (
+                bindings.consume_once(ActionId::TreeCopyPath, input),
+                bindings.consume_once(ActionId::TreeDelete, input),
+            )
         }
-        let mut absolute = false;
-        let mut delete = false;
-        input.events.retain(|event| match event {
-            Event::Key {
-                key: Key::C,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
-                absolute |= !repeat;
-                false
-            }
-            Event::Key {
-                key: Key::Delete,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } if *modifiers == Modifiers::NONE => {
-                delete |= !repeat;
-                false
-            }
-            _ => true,
-        });
-        (absolute, delete)
     })
 }
 
-/// Shift+F6 — только однозначный владелец файлового дерева.
+/// Переименование только для однозначного владельца файлового дерева.
 pub(in crate::ui) fn take_rename_key(ctx: &Context, tree_focused: bool) -> bool {
     if !tree_focused {
         return false;
     }
+    let bindings = keymap::active(ctx);
     ctx.input_mut(|input| {
-        if ambiguous_owner(input) {
-            return false;
-        }
-        let mut rename = false;
-        input.events.retain(|event| {
-            if let Event::Key {
-                key: Key::F6,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
-                && *modifiers == Modifiers::SHIFT
-            {
-                rename |= !repeat;
-                false
-            } else {
-                true
-            }
-        });
-        rename
+        !ambiguous_owner(input, &bindings) && bindings.consume_once(ActionId::TreeRename, input)
     })
 }
 
-/// Абсолютный путь внутри открытого chooser. Не отнимает сочетание
+/// Абсолютный путь внутри открытого подменю. Не отнимает сочетание
 /// у закрывающегося popup или другого владельца ввода.
-pub(super) fn take_picker_absolute(ctx: &Context, popup_focused: bool) -> bool {
+pub(super) fn take_path_shortcut(ctx: &Context, popup_focused: bool) -> bool {
     if !popup_focused {
         return false;
     }
+    let bindings = keymap::active(ctx);
     ctx.input_mut(|input| {
-        if ambiguous_owner(input) {
-            return false;
-        }
-        let mut absolute = false;
-        input.events.retain(|event| {
-            if let Event::Key {
-                key: Key::C,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
-                && modifiers.ctrl
-                && modifiers.shift
-                && !modifiers.alt
-            {
-                absolute |= !repeat;
-                false
-            } else {
-                true
-            }
-        });
-        absolute
+        !ambiguous_owner(input, &bindings) && bindings.consume_once(ActionId::TreeCopyPath, input)
     })
 }
 
@@ -260,31 +239,21 @@ pub(in crate::ui) fn take_cut(ctx: &Context, tree_focused: bool) -> bool {
     if !tree_focused {
         return false;
     }
+    let bindings = keymap::active(ctx);
     ctx.input_mut(|input| {
-        let mut cut = false;
-        input.events.retain(|event| match event {
-            Event::Cut => {
-                cut = true;
-                false
-            }
-            Event::Key {
-                key: Key::X,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } if ctrl(*modifiers) => {
-                cut |= !repeat;
-                false
-            }
-            _ => true,
-        });
+        if ambiguous_owner(input, &bindings) {
+            return false;
+        }
+        let cut = bindings.consume_once(ActionId::TreeCut, input);
+        // Старое системное событие не обращается к дереву после переназначения.
+        input.events.retain(|event| !matches!(event, Event::Cut));
         cut
     })
 }
 
 pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, bool) {
     let id = Id::unique("project-file-clipboard-shortcut");
+    let bindings = keymap::active(ctx);
     let mut state = ctx
         .data(|d| d.get_temp::<ShortcutState>(id))
         .unwrap_or_default();
@@ -331,7 +300,7 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, boo
         // Semantic focus describes the previous painted frame. If current
         // input can change focus or selected row, never mutate an old target
         // before editor/tree process that input. Leave text events intact.
-        if ambiguous_owner(input) {
+        if ambiguous_owner(input, &bindings) {
             // A swallowed native V press can still deliver a later release.
             // Suppress that fallback, not a future explicit Paste event.
             let blocked = input.focused
@@ -350,7 +319,7 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, boo
             };
             return (false, false, false);
         }
-        consume(&mut input.events, input.modifiers, &mut state)
+        consume(&mut input.events, input.modifiers, &mut state, &bindings)
     });
     ctx.data_mut(|d| d.insert_temp(id, state));
     result
@@ -359,6 +328,15 @@ pub(in crate::ui) fn take(ctx: &Context, tree_focused: bool) -> (bool, bool, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn consume_default(
+        events: &mut Vec<Event>,
+        modifiers: Modifiers,
+        state: &mut ShortcutState,
+    ) -> (bool, bool, bool) {
+        consume(events, modifiers, state, &Bindings::default())
+    }
+
     use crate::ui::test_support::HeadlessContextExt;
     fn v_release(modifiers: Modifiers) -> Event {
         Event::Key {
@@ -392,7 +370,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!take_picker_absolute(ui.ctx(), false));
+                assert!(!take_path_shortcut(ui.ctx(), false));
                 assert_eq!(take_context_keys(ui.ctx(), false), (false, false));
                 assert!(!take_rename_key(ui.ctx(), false));
                 assert_eq!(ui.ctx().input(|i| i.events.len()), 3);
@@ -418,7 +396,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!take_picker_absolute(ui.ctx(), true));
+                assert!(!take_path_shortcut(ui.ctx(), true));
                 assert!(!take_rename_key(ui.ctx(), true));
                 assert_eq!(take_context_keys(ui.ctx(), true), (false, false));
                 assert!(ui.ctx().input(|i| i.events.iter().any(|e| matches!(
@@ -438,15 +416,15 @@ mod tests {
         let mut state = ShortcutState::default();
         let mods = Modifiers::CTRL;
         assert_eq!(
-            consume(&mut vec![Event::Copy], mods, &mut state),
+            consume_default(&mut vec![Event::Copy], mods, &mut state),
             (true, false, false)
         );
         assert_eq!(
-            consume(&mut vec![v_release(mods)], mods, &mut state),
+            consume_default(&mut vec![v_release(mods)], mods, &mut state),
             (false, true, false)
         );
         assert_eq!(
-            consume(
+            consume_default(
                 &mut vec![Event::Paste("ordinary text".into())],
                 mods,
                 &mut state
@@ -454,11 +432,11 @@ mod tests {
             (false, true, false)
         );
         assert_eq!(
-            consume(&mut vec![v_release(mods)], mods, &mut state),
+            consume_default(&mut vec![v_release(mods)], mods, &mut state),
             (false, false, false)
         );
         assert_eq!(
-            consume(
+            consume_default(
                 &mut vec![
                     Event::ModifiersChanged(mods),
                     Event::ModifiersChanged(Modifiers::NONE),
@@ -595,11 +573,11 @@ mod tests {
         };
         let mut state = ShortcutState::default();
         assert_eq!(
-            consume(&mut vec![z(false)], Modifiers::CTRL, &mut state),
+            consume_default(&mut vec![z(false)], Modifiers::CTRL, &mut state),
             (false, false, true)
         );
         assert_eq!(
-            consume(&mut vec![z(true)], Modifiers::CTRL, &mut state),
+            consume_default(&mut vec![z(true)], Modifiers::CTRL, &mut state),
             (false, false, false)
         );
         let ctx = Context::default();

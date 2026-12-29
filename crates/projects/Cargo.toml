@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 msstudio-extensions.workspace = true
 # Стандартные каталоги; явные overrides и отказ для изоляции проверяет приложение.
@@ -28,6 +31,8 @@ sha1 = "=0.10.7"
 ureq = { version = "=3.4.2", default-features = false, features = ["native-tls"] }
 # Ограниченное потоковое чтение временного JAR и атомарная публикация кэша.
 tempfile = "=3.27.0"
+# Потоковое чтение заголовков TAR, без автоматической распаковки и xattr.
+tar = { version = "=0.4.47", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
@@ -42,6 +47,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Threading",
+    "Win32_System_Registry",
     "Win32_System_Memory",
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

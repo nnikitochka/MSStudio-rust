@@ -9,6 +9,8 @@ use serde::Serialize;
 
 use crate::project_files::safe_open;
 
+pub(crate) mod private_cache;
+
 fn private_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -128,12 +130,34 @@ pub(crate) fn read_bytes(
     file_name: &str,
     max_bytes: u64,
 ) -> io::Result<Option<Vec<u8>>> {
+    read_bytes_checked(directory, file_name, max_bytes, |_| Ok(()))
+}
+
+/// Дополнительная проверка контракта конкретного хранилища на том же
+/// открытом обычном файле, который будет прочитан, без повторного lookup.
+pub(crate) fn read_bytes_checked(
+    directory: &Path,
+    file_name: &str,
+    max_bytes: u64,
+    check: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Option<Vec<u8>>> {
     let storage = match fs::canonicalize(directory) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let file = match safe_open::open_regular_file(&storage, Path::new(file_name)) {
+    read_bytes_registered(&storage, file_name, max_bytes, check)
+}
+
+/// Уже подтверждённый каталог: не разрешаем его повторно через symlink.
+/// Ограниченный reader остаётся единым для метаданных профиля и пакетов.
+pub(crate) fn read_bytes_registered(
+    storage: &Path,
+    file_name: &str,
+    max_bytes: u64,
+    check: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Option<Vec<u8>>> {
+    let file = match safe_open::open_regular_file(storage, Path::new(file_name)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
@@ -141,6 +165,7 @@ pub(crate) fn read_bytes(
         }
         Err(error) => return Err(error),
     };
+    check(&file)?;
     if file.metadata()?.len() > max_bytes {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
     }

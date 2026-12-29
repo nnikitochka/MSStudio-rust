@@ -153,7 +153,7 @@ impl EditorMenuEntry {
 
 impl Presentation {
     pub(super) fn editor_popup_allowed(&self, owner: EditorPopupOwner) -> bool {
-        !self.logs.active()
+        !self.virtual_editor_active()
             && !self.show_menu
             && self.can_open_search()
             && owner.matches_workspace(&self.workspace)

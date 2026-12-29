@@ -65,7 +65,6 @@ struct Operation {
 pub(in crate::ui) struct Tracker {
     task: Option<Operation>,
     open: Cell<bool>,
-    docked: Cell<bool>,
     acknowledged: Cell<bool>,
     cancel: Cell<bool>,
 }
@@ -76,7 +75,6 @@ impl Tracker {
             state: Arc::new(Mutex::new(Snapshot::new())),
         });
         self.open.set(true);
-        self.docked.set(false);
         self.acknowledged.set(false);
         self.cancel.set(false);
     }
@@ -116,28 +114,20 @@ impl Tracker {
         self.task.as_ref().is_some_and(|t| t.version == version)
     }
     pub(in crate::ui) fn opened(&self) -> bool {
-        self.open.get() && !self.docked.get()
-    }
-    pub(in crate::ui) fn docked(&self) -> bool {
-        self.open.get() && self.docked.get()
-    }
-    pub(in crate::ui) fn toggle_docked(&self) {
-        if self.docked() {
-            self.hide();
-        } else if self.task.is_some() {
-            self.docked.set(true);
-            self.open.set(true);
-        }
+        self.open.get()
     }
     pub(in crate::ui) fn show(&self) {
         if self.task.is_some() {
-            self.docked.set(false);
             self.open.set(true);
         }
     }
     pub(in crate::ui) fn hide(&self) {
         self.open.set(false);
-        self.docked.set(false);
+        if !self.active() {
+            self.acknowledged.set(true);
+        }
+    }
+    pub(super) fn acknowledge_if_finished(&self) {
         if !self.active() {
             self.acknowledged.set(true);
         }
@@ -175,10 +165,10 @@ mod tests {
             })
         });
         t.hide();
-        t.toggle_docked();
-        assert!(t.docked() && !t.opened());
-        t.toggle_docked();
-        assert!(!t.docked() && t.active());
+        assert!(!t.opened() && t.active());
+        t.show();
+        assert!(t.opened() && t.active());
+        t.hide();
         let (_, s) = t.inline().unwrap();
         assert!(s.completed(DownloadStage::Cache));
         assert!(!s.completed(DownloadStage::Manifest));

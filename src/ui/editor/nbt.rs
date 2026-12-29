@@ -4,13 +4,15 @@ mod text;
 
 use super::super::{
     Studio,
+    action_popup::{self, Entry, Trigger},
     scroll::{self, IslandScrollArea},
     widgets::{color, section},
 };
 use super::{folding::Marker, gutter, viewport::Viewport};
+use crate::ui::keymap;
 use crate::{
     localization::Key,
-    presentation::{Action, EditorNbt},
+    presentation::{Action, EditorNbt, Icon},
     theme::metrics,
     workspace::FileId,
 };
@@ -18,6 +20,7 @@ use eframe::egui::{
     self, Align, Event, FontId, Id, Layout, Margin, Rect, ScrollArea, Sense, TextEdit, Ui, pos2,
     text::CCursor, vec2,
 };
+use msstudio::keymap::ActionId;
 use msstudio::nbt::{NbtDocument, NodeId, TagKind};
 use projection::{ARRAY_PAGE, ArrayPage, Projection, Row, container, full_spans};
 use std::{
@@ -333,11 +336,12 @@ impl Studio {
                     && !input.viewport().minimized.unwrap_or(false)
             });
         let keyboard_here = enabled && editor_active && !egui::Popup::is_any_open(child.ctx());
+        let bindings = keymap::active(child.ctx());
         if keyboard_here
             && child
                 .ctx()
                 .memory(|m| m.focused().is_none_or(|id| id == owner || id == search_id))
-            && child.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            && child.input_mut(|input| bindings.consume_once(ActionId::Find, input))
         {
             state.search_open = true;
             child.ctx().memory_mut(|m| m.request_focus(search_id));
@@ -674,28 +678,33 @@ impl Studio {
                     }
                     response.clone().on_hover_text(hint);
                 }
-                response.context_menu(|ui| {
-                    for (column, key) in [
-                        (Column::Name, Key::NbtCopyName),
-                        (Column::Value, Key::NbtCopyValue),
-                    ] {
-                        let available = match (row, column) {
-                            (Row::Tag(id), Column::Name) => doc.name_preview(id, 1).is_some(),
-                            (Row::Tag(_), Column::Value) => !container(node.kind),
-                            (Row::Element(..), Column::Value) => true,
-                            _ => false,
-                        };
-                        if ui
-                            .add_enabled(enabled && available, egui::Button::new(t.text(key)))
-                            .clicked()
-                        {
-                            if let Some(text) = copy_text(doc, row, column) {
-                                ui.ctx().copy_text(text);
+                let column =
+                    action_popup::context_menu(&response, Trigger::Widget, self.palette, || {
+                        [
+                            (Column::Name, Key::NbtCopyName),
+                            (Column::Value, Key::NbtCopyValue),
+                        ]
+                        .into_iter()
+                        .map(|(column, key)| {
+                            let available = match (row, column) {
+                                (Row::Tag(id), Column::Name) => doc.name_preview(id, 1).is_some(),
+                                (Row::Tag(_), Column::Value) => !container(node.kind),
+                                (Row::Element(..), Column::Value) => true,
+                                _ => false,
+                            };
+                            Entry::Command {
+                                label: t.text(key),
+                                icon: Some(Icon::Copy),
+                                enabled: enabled && available,
+                                shortcut: None,
+                                action: column,
                             }
-                            ui.close();
-                        }
-                    }
-                });
+                        })
+                        .collect()
+                    });
+                if let Some(text) = column.and_then(|column| copy_text(doc, row, column)) {
+                    response.ctx.copy_text(text);
+                }
             }
         });
         if measured_width > state.max_width {
@@ -714,11 +723,35 @@ impl Studio {
                     },
                 )
             });
-            child.input_mut(|input| input.events.retain(|event| {
-                if matches!(event, Event::Copy) || matches!(event, Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command_only()) { copy = true; false }
-                else if let Event::Key { key, pressed: true, modifiers, .. } = event && modifiers.is_none() && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown) { navigation = Some(*key); false }
-                else { true }
-            }));
+            child.input_mut(|input| {
+                input.events.retain(|event| {
+                    if bindings.matches(ActionId::EditorCopy, event) {
+                        copy = true;
+                        false
+                    } else if matches!(event, Event::Copy) {
+                        false
+                    } else if let Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                        && modifiers.is_none()
+                        && matches!(
+                            key,
+                            egui::Key::ArrowLeft
+                                | egui::Key::ArrowRight
+                                | egui::Key::ArrowUp
+                                | egui::Key::ArrowDown
+                        )
+                    {
+                        navigation = Some(*key);
+                        false
+                    } else {
+                        true
+                    }
+                })
+            });
             if navigation.is_some() {
                 child.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }
@@ -865,11 +898,9 @@ mod tests {
         assert_eq!(state().selected, (Row::Tag(target), Column::Value));
         let output = frame(vec![Event::Copy], ctrl);
         assert!(
-            output
-                .platform_output
-                .commands
-                .iter()
-                .any(|command| matches!(command, OutputCommand::CopyText(text) if text == r#""abc""#))
+            output.platform_output.commands.iter().any(
+                |command| matches!(command, OutputCommand::CopyText(text) if text == r#""abc""#)
+            )
         );
         output.drop_without_applying_deltas();
         frame(

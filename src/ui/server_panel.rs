@@ -16,7 +16,7 @@ use super::{
     layout::horizontal_drag,
     scroll::IslandScrollArea,
     tool_windows::Heading,
-    widgets::{color, header_divider, section, text, text_width},
+    widgets::{header_divider, section, text, text_width},
 };
 
 const METRIC_ROW_HEIGHT: f32 = 28.;
@@ -90,11 +90,9 @@ impl Split {
             .and_then(|(start, delta)| self.resize(start, delta.x, ratio))
     }
 
+    #[cfg(test)]
     fn line(&self, ppp: f32) -> Rect {
-        let x = (self.divider.center().x * ppp).floor();
-        let top = (self.divider.top() * ppp).ceil();
-        let bottom = (self.divider.bottom() * ppp).floor();
-        Rect::from_min_max(pos2(x / ppp, top / ppp), pos2((x + 1.) / ppp, bottom / ppp))
+        super::widgets::vertical_splitter_rect(self.divider, ppp)
     }
 }
 
@@ -284,7 +282,10 @@ impl Studio {
                 focus: model.focus_action,
                 maximize: model.maximize_action,
                 active: model.active,
-                title_width: Some(metrics::TERMINAL_CAPTION_WIDTH),
+                title_width: Some(
+                    self.terminal
+                        .header_caption_width(split(rect, ratio).console.width()),
+                ),
             },
             actions,
         );
@@ -329,11 +330,7 @@ impl Studio {
             self.palette,
             actions,
         );
-        let line = split.line(ui.pixels_per_point());
-        if line.is_positive() && split.divider.contains_rect(line) {
-            ui.painter()
-                .rect_filled(line, 0., color(self.palette.header_divider));
-        }
+        super::widgets::vertical_splitter_line(&ui, split.divider, &self.palette);
         draw_metrics(
             &mut ui,
             metrics_rect,

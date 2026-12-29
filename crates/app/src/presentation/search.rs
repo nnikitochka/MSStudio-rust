@@ -64,7 +64,7 @@ pub enum SearchIcon {
 pub struct SearchEntry {
     pub name: Arc<str>,
     pub directory: Arc<[Arc<str>]>,
-    pub shortcut: &'static str,
+    pub shortcut: Option<msstudio_projects::keymap::ActionId>,
     pub icon: SearchIcon,
     pub action: Action,
     pub content: Option<ContentRow>,
@@ -76,7 +76,7 @@ impl SearchEntry {
         Some(Self {
             name: doc.name.clone(),
             directory: doc.directory.clone(),
-            shortcut: "",
+            shortcut: None,
             icon: SearchIcon::File(doc.kind),
             action: Action::OpenFile(file),
             content: None,
@@ -366,6 +366,43 @@ mod tests {
     use super::*;
     use crate::{presentation::Effect, workspace::FolderId};
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn opening_disk_match_accounts_for_bom_only_in_a_decoded_first_line() {
+        use crate::project_io::fixtures::{EditingFixture, action};
+
+        for (text, expected) in [
+            ("\u{feff}й: match\r\nnext match\r\n", 4),
+            ("\u{feff}й: match\nnext match\n", 4),
+            ("\u{feff}й: match\r\nnext match\n", 5),
+            ("й: match\nnext match\n", 4),
+        ] {
+            let mut fixture = EditingFixture::for_file("config.yml", text);
+            let first_line = text.lines().next().unwrap();
+            let raw_column = first_line[..first_line.find("match").unwrap()]
+                .chars()
+                .count()
+                + 1;
+            let file = fixture.file;
+            action(
+                &mut fixture.state,
+                &fixture.repo,
+                Action::OpenFileAt(file, 1, raw_column),
+            );
+            let doc = fixture.state.model().editor.document.unwrap();
+            assert_eq!(doc.caret, (1, expected));
+            assert_eq!(doc.document.line(0).chars().nth(doc.caret.1 - 1), Some('m'));
+
+            action(
+                &mut fixture.state,
+                &fixture.repo,
+                Action::OpenFileAt(file, 2, 6),
+            );
+            let doc = fixture.state.model().editor.document.unwrap();
+            assert_eq!(doc.caret, (2, 6));
+        }
+    }
+
     #[test]
     fn search_includes_unopened_files_even_if_the_tree_is_folded() {
         let mut state = Presentation::default();
@@ -509,6 +546,7 @@ mod tests {
             panic!("first preview must read actual file")
         };
         state.complete_project(ProjectCompletion::ReadFile {
+            reference: None,
             project: id,
             id: file,
             result: project
@@ -565,6 +603,7 @@ mod tests {
         };
         assert_eq!(file, game_id);
         state.complete_project(ProjectCompletion::ReadFile {
+            reference: None,
             project: id,
             id: file,
             result: project

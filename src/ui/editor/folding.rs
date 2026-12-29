@@ -12,13 +12,16 @@ use msstudio::{
     folding::{CollectionStyle, FoldLabel, FoldProjection, MarkdownLabel, RowPart},
 };
 
-use super::{color, document_layout, markdown, viewport::VisualLine};
+use super::{color, document_layout, markdown, numeric_preview, viewport::VisualLine};
+
+mod inline;
 use crate::{
     localization::{Key, Localization},
     presentation::{Action, EditorDocument},
     theme::EditorPalette,
     workspace::TextSource,
 };
+pub(super) use inline::grouped_line;
 
 pub(super) fn projection(active: &EditorDocument) -> Option<&Arc<FoldProjection>> {
     active
@@ -124,6 +127,10 @@ enum PartKind {
         markdown: Option<(Arc<markdown::SourceMap>, usize)>,
     },
     Placeholder,
+    // Визуальный интервал без добавленных байтов исходника. Нажатие
+    // переносит на его действительную граничную позицию.
+    Gap,
+    GroupedNumber(numeric_preview::Grouping),
     Preview {
         bitmap: Option<super::color_preview::BitmapLayout>,
         boundaries: Arc<[msstudio_app::workspace::color_preview_value::SourceBoundary]>,
@@ -133,6 +140,7 @@ enum PartKind {
 /// One row only. Keep sparse segments, not the hidden text or one entry per
 /// hidden byte. The Galley owns rendered fragments shared with existing UI.
 pub(super) struct RowMap {
+    list_glyphs: Option<Range<usize>>,
     pub last: usize,
     pub live: bool,
     pub height: f32,
@@ -149,6 +157,7 @@ impl RowMap {
             return None;
         }
         match &part.kind {
+            PartKind::Gap => None,
             PartKind::Placeholder => {
                 if byte == part.source.start {
                     Some(part.glyphs.start)
@@ -157,6 +166,9 @@ impl RowMap {
                 } else {
                     None
                 }
+            }
+            PartKind::GroupedNumber(grouping) => {
+                Some(part.glyphs.start + grouping.display(byte - part.source.start))
             }
             PartKind::Preview {
                 boundaries,
@@ -198,6 +210,22 @@ impl RowMap {
         }
     }
     pub(super) fn cursor(&self, byte: usize, rendered: &str) -> Option<usize> {
+        if self
+            .parts
+            .iter()
+            .any(|part| matches!(part.kind, PartKind::Gap) && part.source.start == byte)
+        {
+            // Следующая настоящая кавычка, а не левый край виртуального
+            // промежутка, является позицией данного байта исходника.
+            if let Some(index) = self
+                .parts
+                .iter()
+                .filter(|part| part.source.start == byte && !part.source.is_empty())
+                .find_map(|part| Self::to_display(part, byte, rendered))
+            {
+                return Some(index);
+            }
+        }
         self.parts
             .iter()
             .find_map(|p| Self::to_display(p, byte, rendered))
@@ -213,12 +241,17 @@ impl RowMap {
         };
         let local = index.saturating_sub(p.glyphs.start).min(p.glyphs.len());
         match &p.kind {
+            PartKind::Gap => (p.source.start, p.start_col),
             PartKind::Placeholder => {
                 if local * 2 < p.glyphs.len() {
                     (p.source.start, p.start_col)
                 } else {
                     (p.source.end, p.end_col)
                 }
+            }
+            PartKind::GroupedNumber(grouping) => {
+                let raw = grouping.raw(local);
+                (p.source.start + raw, p.start_col + raw)
             }
             PartKind::Preview { boundaries, .. } => {
                 // Текстовый inlay имеет один пробел отступа с каждой стороны.
@@ -253,6 +286,7 @@ impl RowMap {
             let PartKind::Preview {
                 bitmap: Some(bitmap),
                 boundaries,
+                ..
             } = &p.kind
             else {
                 continue;
@@ -282,6 +316,7 @@ impl RowMap {
             let PartKind::Preview {
                 bitmap: Some(bitmap),
                 boundaries,
+                ..
             } = &p.kind
             else {
                 continue;
@@ -299,16 +334,20 @@ impl RowMap {
         None
     }
     pub(super) fn source_glyph_index(&self, byte: usize, rendered: &str) -> Option<usize> {
-        let part = self
-            .parts
-            .iter()
-            .find(|p| p.source.contains(&byte) && matches!(p.kind, PartKind::Source { .. }))?;
+        let part = self.parts.iter().find(|p| {
+            p.source.contains(&byte)
+                && matches!(p.kind, PartKind::Source { .. } | PartKind::GroupedNumber(_))
+        })?;
         Self::to_display(part, byte, rendered).filter(|at| part.glyphs.contains(at))
     }
     pub(super) fn glyph(&self, index: usize, rendered: &str) -> Option<usize> {
         let p = self.parts.iter().find(|p| p.glyphs.contains(&index))?;
         match &p.kind {
-            PartKind::Placeholder | PartKind::Preview { .. } => None,
+            PartKind::Placeholder | PartKind::Preview { .. } | PartKind::Gap => None,
+            PartKind::GroupedNumber(grouping) => {
+                let local = index - p.glyphs.start;
+                (!grouping.synthetic(local)).then_some(p.source.start + grouping.raw(local))
+            }
             PartKind::Source {
                 markdown: Some((map, base)),
             } => map
@@ -317,40 +356,106 @@ impl RowMap {
             _ => Some(self.hit(index, rendered).0),
         }
     }
+    pub(super) fn number_at_separator(&self, index: usize) -> Option<Range<usize>> {
+        let part = self
+            .parts
+            .iter()
+            .find(|part| part.glyphs.contains(&index))?;
+        let PartKind::GroupedNumber(grouping) = &part.kind else {
+            return None;
+        };
+        grouping
+            .synthetic(index - part.glyphs.start)
+            .then(|| part.source.clone())
+    }
     pub(super) fn placeholders(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
         self.parts
             .iter()
             .filter(|p| matches!(p.kind, PartKind::Placeholder))
             .map(|p| (p.source.clone(), p.glyphs.clone()))
     }
+    fn gap_rect(galley: &Galley, part: &Part) -> Option<Rect> {
+        // Отступ LayoutSection.leading_space расположен ПЕРЕД прозрачным
+        // глифом. Его начало — конец предыдущего глифа, не x самой
+        // служебной ячейки. Поэтому клик в любой точке отступа точен.
+        let [row] = galley.rows.as_slice() else {
+            return None;
+        };
+        let left = part
+            .glyphs
+            .start
+            .checked_sub(1)
+            .and_then(|index| row.glyphs.get(index))
+            .map_or(row.pos.x, |glyph| row.pos.x + glyph.max_x());
+        let right = row.pos.x + row.x_offset(CharIndex(part.glyphs.end));
+        Some(Rect::from_min_max(
+            Pos2::new(left, row.pos.y),
+            Pos2::new(right, row.pos.y + row.height()),
+        ))
+    }
+
+    pub(super) fn gap_hit(
+        &self,
+        galley: &Galley,
+        pointer: Pos2,
+        origin: Pos2,
+    ) -> Option<(usize, usize)> {
+        self.parts
+            .iter()
+            .find(|part| {
+                matches!(part.kind, PartKind::Gap)
+                    && Self::gap_rect(galley, part)
+                        .is_some_and(|rect| rect.contains(pointer - origin.to_vec2()))
+            })
+            .map(|part| (part.source.start, part.start_col))
+    }
+
+    pub(super) fn list_edges(&self, galley: &Galley) -> Option<(f32, f32)> {
+        let range = self.list_glyphs.clone()?;
+        if range.is_empty() {
+            let at = galley
+                .pos_from_cursor(egui::text::CCursor::new(range.start))
+                .left();
+            return Some((at, at));
+        }
+        let first = range.start;
+        let rects = glyph_rects(galley, range, Pos2::ZERO);
+        let [rect] = rects.as_slice() else {
+            return None;
+        };
+        let left = self
+            .parts
+            .iter()
+            .find(|part| part.glyphs.start == first && matches!(part.kind, PartKind::Gap))
+            .and_then(|part| Self::gap_rect(galley, part))
+            .map_or(rect.left(), |gap| gap.left());
+        Some((left, rect.right()))
+    }
+
     pub(super) fn decorate_previews(
         &self,
         painter: &Painter,
         galley: &Galley,
         origin: Pos2,
         row: Rect,
-        palette: &EditorPalette,
+        list: Option<&Range<usize>>,
     ) {
-        let background = color(crate::theme::ISLAND_DARK.island);
-        let foreground = color(palette.text);
-        let mix = |a: u8, b: u8| (f32::from(a) * 0.92 + f32::from(b) * 0.08).round() as u8;
-        let tint = egui::Color32::from_rgb(
-            mix(background.r(), foreground.r()),
-            mix(background.g(), foreground.g()),
-            mix(background.b(), foreground.b()),
-        );
-        for part in self
-            .parts
-            .iter()
-            .filter(|p| matches!(p.kind, PartKind::Preview { .. }))
-        {
+        use super::color_preview::list_backdrop::{inset, pill, tint};
+        for part in self.parts.iter().filter(|p| {
+            matches!(
+                p.kind,
+                PartKind::Preview { .. } | PartKind::GroupedNumber(_)
+            )
+        }) {
+            if matches!(part.kind, PartKind::Preview { .. })
+                && list.is_some_and(|range| {
+                    range.start <= part.source.start && part.source.end <= range.end
+                })
+            {
+                continue;
+            }
             for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
-                painter.rect_filled(
-                    mark.with_min_y(row.top() + 2.)
-                        .with_max_y(row.bottom() - 2.),
-                    4.,
-                    tint,
-                );
+                painter.add(pill(inset(mark, row), tint()));
             }
         }
     }
@@ -376,6 +481,19 @@ impl RowMap {
     ) -> Vec<Rect> {
         let mut intervals: Vec<Range<usize>> = Vec::new();
         for p in &self.parts {
+            if matches!(p.kind, PartKind::Gap) {
+                if selected.start < p.source.start && selected.end >= p.source.start {
+                    if let Some(last) = intervals
+                        .last_mut()
+                        .filter(|last| last.end >= p.glyphs.start)
+                    {
+                        last.end = last.end.max(p.glyphs.end);
+                    } else {
+                        intervals.push(p.glyphs.clone());
+                    }
+                }
+                continue;
+            }
             let start = selected.start.max(p.source.start);
             let end = selected.end.min(p.source.end);
             if start >= end {
@@ -383,6 +501,10 @@ impl RowMap {
             }
             let glyphs = match &p.kind {
                 PartKind::Placeholder | PartKind::Preview { .. } => p.glyphs.clone(),
+                PartKind::GroupedNumber(grouping) => {
+                    p.glyphs.start + grouping.display(start - p.source.start)
+                        ..p.glyphs.start + grouping.display_end(end - p.source.start)
+                }
                 _ => {
                     let Some(a) = Self::to_display(p, start, galley.text()) else {
                         continue;
@@ -445,7 +567,13 @@ fn byte_at(text: &str, chars: usize) -> usize {
 }
 
 fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize>) {
-    for section in &original.sections {
+    let first = original
+        .sections
+        .partition_point(|section| section.byte_range.end.0 <= bytes.start);
+    for section in &original.sections[first..] {
+        if section.byte_range.start.0 >= bytes.end {
+            break;
+        }
         let start = bytes.start.max(section.byte_range.start.0);
         let end = bytes.end.min(section.byte_range.end.0);
         if start < end {
@@ -465,104 +593,26 @@ fn append_fragment(job: &mut LayoutJob, original: &LayoutJob, bytes: Range<usize
     }
 }
 
-/// Разделяем только подтверждённые значения; остальной текст и подсветка
-/// сохраняются. Попадание в проекцию переводится в точную позицию
-/// исходника и раскрывает значение для обычного редактирования.
-fn inline_row(
-    painter: &Painter,
-    active: &EditorDocument,
-    physical: usize,
-    palette: &EditorPalette,
-) -> Option<VisualLine> {
-    let (cached, focused) = super::color_preview::row(painter.ctx(), active, physical)?;
-    let doc = &active.document;
-    let range = doc.line_range(physical);
-    let primary = active.editor_buffer.as_ref()?.primary;
-    let contains = |r: &Range<usize>, byte: usize| r.start <= byte && byte <= r.end;
-    let values = cached.values().iter().filter(|value| {
-        let r = range.start + value.range.start..range.start + value.range.end;
-        !focused || (!contains(&r, primary.head) && !contains(&r, primary.anchor))
-    });
-    let mut values = values.peekable();
-    values.peek()?;
-    let typography = super::typography::Typography::from_context(painter.ctx());
-    let original = typography.scale_job(document_layout(
-        doc,
-        &doc.text[range.clone()],
-        range.start,
-        palette,
-        false,
-    ));
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let mut map = RowMap {
-        last: physical,
-        live: false,
-        height: typography.line_height(),
-        inset: 0.,
-        source: range.clone(),
-        parts: Vec::new(),
-    };
-    let mut glyphs = 0;
-    let mut cursor = 0;
-    let mut push = |job: &LayoutJob, start_display: usize, local: Range<usize>, kind: PartKind| {
-        let source = range.start + local.start..range.start + local.end;
-        let count = job.text[start_display..].chars().count();
-        map.parts.push(Part {
-            start_col: doc.line_column(source.start).1,
-            end_col: doc.line_column(source.end).1,
-            source,
-            glyphs: glyphs..glyphs + count,
-            rendered: start_display..job.text.len(),
-            kind,
-        });
-        glyphs += count;
-    };
-    for value in values {
-        let start = job.text.len();
-        if cursor < value.interior.start {
-            append_fragment(&mut job, &original, cursor..value.interior.start);
-            push(
-                &job,
-                start,
-                cursor..value.interior.start,
-                PartKind::Source { markdown: None },
-            );
-        }
-        let start = job.text.len();
-        let bitmap = value.append(painter, &mut job, typography);
-        push(
-            &job,
-            start,
-            value.interior.clone(),
-            PartKind::Preview {
-                bitmap,
-                boundaries: value.boundaries.clone(),
-            },
-        );
-        cursor = value.interior.end;
-    }
-    if cursor < range.len() {
-        let start = job.text.len();
-        append_fragment(&mut job, &original, cursor..range.len());
-        push(
-            &job,
-            start,
-            cursor..range.len(),
-            PartKind::Source { markdown: None },
-        );
-    }
-    // Растровая вставка резервирует полную высоту строки. Обычные
-    // глифы и текстовые вставки центрируются внутри той же рамки,
-    // иначе стандартный Align::BOTTOM сдвигает ключи и кавычки вниз.
-    for section in &mut job.sections {
-        section.format.valign = eframe::egui::Align::Center;
-    }
-    Some(VisualLine::folded(painter.layout_job(job), map))
-}
-
 /// Non-folded rows reuse the existing exact source or Markdown live path.
 /// Only an effective collapsed row composes a new row from visible fragments.
+pub(super) fn aligned_list_extent(
+    painter: &Painter,
+    active: &EditorDocument,
+    palette: &EditorPalette,
+    cell_width: f32,
+) -> f32 {
+    inline::aligned_extent(painter, active, palette, cell_width)
+}
+
+pub(super) fn measure_list(
+    painter: &Painter,
+    active: &EditorDocument,
+    key: super::color_preview::ListKey,
+    palette: &EditorPalette,
+) -> Option<super::color_preview::list_backdrop::Measure> {
+    inline::measure_list(painter, active, key, palette)
+}
+
 pub(super) fn layout(
     painter: &Painter,
     active: &EditorDocument,
@@ -572,20 +622,59 @@ pub(super) fn layout(
     palette: &EditorPalette,
     language: Localization,
 ) -> VisualLine {
+    layout_mode(
+        painter,
+        active,
+        row,
+        column,
+        (live, numeric_preview::Reveal::for_editor(active)),
+        palette,
+        language,
+    )
+}
+
+pub(super) fn layout_for_width(
+    painter: &Painter,
+    active: &EditorDocument,
+    row: usize,
+    palette: &EditorPalette,
+    language: Localization,
+) -> VisualLine {
+    layout_mode(
+        painter,
+        active,
+        row,
+        None,
+        (None, numeric_preview::Reveal::default()),
+        palette,
+        language,
+    )
+}
+
+fn layout_mode(
+    painter: &Painter,
+    active: &EditorDocument,
+    row: usize,
+    column: Option<usize>,
+    (live, reveal): (Option<markdown::View>, numeric_preview::Reveal),
+    palette: &EditorPalette,
+    language: Localization,
+) -> VisualLine {
     let source_row = physical(active, row);
     let ordinary = || {
         live.map_or_else(
             || {
-                if let Some(inline) = inline_row(painter, active, source_row, palette) {
+                if let Some(inline) = inline::row(painter, active, source_row, palette, reveal) {
                     return inline;
                 }
-                VisualLine::layout(
+                VisualLine::layout_source(
                     painter,
                     &active.document,
                     source_row,
                     column,
                     palette,
                     active.epoch == 0,
+                    active.editor_buffer.is_none(),
                 )
             },
             |view| view.layout(painter, &active.document, source_row, palette),
@@ -605,6 +694,7 @@ pub(super) fn layout(
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let mut map = RowMap {
+        list_glyphs: None,
         last: projected.last,
         live: live.is_some(),
         height: typography.line_height(),
@@ -688,7 +778,20 @@ pub(super) fn layout(
                             false,
                         );
                         let raw = typography.scale_job(raw);
-                        append_fragment(&mut job, &raw, 0..raw.text.len());
+                        inline::Composer {
+                            doc,
+                            job: &mut job,
+                            map: &mut map,
+                            glyphs: &mut glyphs,
+                        }
+                        .source(
+                            &raw,
+                            range.start,
+                            range,
+                            reveal,
+                            numeric_preview::enabled(painter.ctx()),
+                        );
+                        continue;
                     }
                     (range, PartKind::Source { markdown: None })
                 }
@@ -890,6 +993,8 @@ struct ScrollAnchor {
     physical: usize,
     within: f32,
     live: bool,
+    text_top: f32,
+    at_start: bool,
 }
 
 pub(super) fn same_projection(
@@ -916,18 +1021,28 @@ pub(super) fn restored_y(
         .ctx()
         .data(|d| d.get_temp::<ScrollAnchor>(egui::Id::unique("active-fold-scroll")))?;
     let current = projection(active).map(Arc::downgrade);
-    if anchor.owner != owner
-        || anchor.revision != model.revision
-        || same_projection(&anchor.projection, &current)
-        || anchor.live != geometry.is_some()
+    let live = geometry.is_some() && active.document.is_markdown();
+    if anchor.owner != owner || anchor.revision != model.revision || anchor.live != live {
+        return None;
+    }
+    let same_folds = same_projection(&anchor.projection, &current);
+    if same_folds && active.document.syntax_format() != Some(crate::workspace::SyntaxFormat::Hocon)
     {
         return None;
     }
     let row = visual(active, anchor.physical).min(row_count(active).saturating_sub(1));
     let top = geometry.map_or(
         row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
-        |g| g.lock().unwrap().top(row),
+        |g| g.lock().unwrap().text_top(row),
     );
+    // Смена счётчика не меняет прокрутку, если видимая строка осталась
+    // на прежней высоте. Учитываем геометрию, а не ревизию анализа.
+    if same_folds && anchor.text_top == top {
+        return None;
+    }
+    if anchor.at_start {
+        return Some(0.);
+    }
     Some((top + anchor.within + f32::from(super::viewport::CONTENT_TOP)).max(0.))
 }
 
@@ -942,23 +1057,25 @@ pub(super) fn remember_scroll(
         return;
     };
     // Capture only when the file can actually fold (including expanded state).
-    if active.folding.is_none() {
+    if active.folding.is_none()
+        && active.document.syntax_format() != Some(crate::workspace::SyntaxFormat::Hocon)
+    {
         ui.ctx()
             .data_mut(|d| d.remove::<ScrollAnchor>(egui::Id::unique("active-fold-scroll")));
         return;
     }
     let y = offset - f32::from(super::viewport::CONTENT_TOP);
-    let (row, within) = if let Some(geometry) = geometry {
+    let (row, top) = if let Some(geometry) = geometry {
         let g = geometry.lock().unwrap();
         let row = g.row_at(y.max(0.));
-        (row, y - g.top(row))
+        (row, g.text_top(row))
     } else {
         let row = (y.max(0.) / super::typography::Typography::from_context(ui.ctx()).line_height())
             .floor() as usize;
         let row = row.min(row_count(active).saturating_sub(1));
         (
             row,
-            y - row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
+            row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
         )
     };
     let anchor = ScrollAnchor {
@@ -966,8 +1083,10 @@ pub(super) fn remember_scroll(
         revision: model.revision,
         projection: projection(active).map(Arc::downgrade),
         physical: physical(active, row),
-        within,
-        live: geometry.is_some(),
+        within: y - top,
+        live: geometry.is_some() && active.document.is_markdown(),
+        text_top: top,
+        at_start: offset <= 0.,
     };
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::unique("active-fold-scroll"), anchor));
@@ -996,101 +1115,4 @@ pub(super) fn adjacent_boundary(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
-    use eframe::egui::{Context, RawInput};
-
-    #[test]
-    fn collapsed_row_contains_exact_visible_suffix_and_atomic_source_mapping() {
-        let ctx = Context::default();
-        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-        let source = "{ \"items\": [\n  1,\n  2\n], \"next\": \"ключ🚀\" }\n";
-        let (mut workspace, mut active) =
-            super::super::test_fixture::editor(source, "probe.json", true);
-        let view = workspace.editor_folding(active.id).unwrap();
-        let id = view
-            .index
-            .regions()
-            .iter()
-            .position(|r| {
-                matches!(
-                    r.label,
-                    FoldLabel::Collection {
-                        style: CollectionStyle::JsonArray,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        assert!(workspace.toggle_editor_fold(
-            active.id,
-            active.epoch,
-            active.generation,
-            view.revision,
-            view.index.token(),
-            id
-        ));
-        active.folding = workspace.editor_folding(active.id);
-        let range = active
-            .folding
-            .as_ref()
-            .unwrap()
-            .projection
-            .effective_regions()
-            .next()
-            .unwrap()
-            .range();
-        assert_eq!(row_count(&active), 2);
-        ctx.run_ui(RawInput::default(), |ui| {
-            let line = layout(
-                ui.painter(),
-                &active,
-                0,
-                None,
-                None,
-                &ISLAND_DARK.editor,
-                Localization::russian(),
-            );
-            let map = line.fold_map().unwrap();
-            assert!(line.galley.text().contains("next"));
-            assert!(line.galley.text().contains("ключ🚀"));
-            assert_eq!(map.last, 3);
-            let rendered = line.galley.text();
-            let (placeholder, glyphs) = map.placeholders().next().unwrap();
-            assert_eq!(placeholder, range);
-            assert_eq!(map.hit(glyphs.start, rendered).0, range.start);
-            assert_eq!(map.hit(glyphs.end - 1, rendered).0, range.end);
-            assert!(map.glyph(glyphs.start, rendered).is_none());
-            assert!(map.cursor(range.start + 1, rendered).is_none());
-            let suffix = source.find("ключ🚀").unwrap();
-            let index = map.cursor(suffix, rendered).unwrap();
-            assert_eq!(map.hit(index, rendered).0, suffix);
-            assert_eq!(map.glyph(index, rendered), Some(suffix));
-            assert!(!line.range_rects(range.clone(), Pos2::ZERO, 0.).is_empty());
-            let allocated =
-                Rect::from_min_size(Pos2::ZERO, vec2(line.galley.size().x, line.height()));
-            assert_eq!(
-                line.unwrapped_row_band(allocated),
-                Some(allocated.y_range())
-            );
-            assert!(map.source_glyph_index(range.start + 1, rendered).is_none());
-            assert!(matches!(
-                expand_action(&active, range.clone()),
-                Some(Action::ExpandFold(..))
-            ));
-        })
-        .drop_without_applying_deltas();
-        assert_eq!(active.document.text.as_ref(), source);
-        // Pending analysis may clear the whole FoldView at the same revision.
-        ctx.run_ui(RawInput::default(), |ui| {
-            let owner = egui::Id::unique("fold-scroll-regression");
-            remember_scroll(ui, &active, owner, None, 12.);
-            active.folding = None;
-            assert!(restored_y(ui, &active, owner, None).is_some());
-            remember_scroll(ui, &active, owner, None, 30.);
-            assert!(restored_y(ui, &active, owner, None).is_none());
-        })
-        .drop_without_applying_deltas();
-    }
-}
+mod tests;

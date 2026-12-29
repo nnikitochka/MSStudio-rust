@@ -1,0 +1,742 @@
+//! Браузер ресурсов: типизированные действия, виртуализированные строки,
+//! общая геометрия боковых инструментов. Ни файлового I/O, ни аудиодекода.
+use eframe::egui::{
+    Align, Button, FontId, Key as KeyboardKey, Layout, Margin, Modifiers, Rect, Response, RichText,
+    ScrollArea, Sense, Slider, TextEdit, Ui, style::ScrollAnimation, vec2,
+};
+
+use super::{
+    Studio,
+    icons::glyph,
+    scroll::{self, IslandScrollArea, panel_bottom_margin, tabs},
+    tool_windows::Heading,
+    widgets::{color, control_action, header_divider, section},
+};
+use crate::{
+    localization::{Key, Localization},
+    presentation::{
+        Action, Control, Icon, PanelId, ResourceAction, ResourceListRow, ResourcePreloadModel,
+        ResourcePreloadPhase, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
+    },
+    theme::metrics,
+};
+
+const ROW: f32 = 26.;
+const INSET: f32 = 8.;
+const TAB_ROLE: &str = "resource-groups";
+
+fn row_id(resource_id: &str) -> (&'static str, &str) {
+    ("resource-row", resource_id)
+}
+
+fn control(
+    label: Key,
+    icon: Icon,
+    action: ResourceAction,
+    selected: bool,
+    enabled: bool,
+) -> Control {
+    Control {
+        label,
+        icon,
+        action: Action::Resource(action),
+        enabled,
+        selected,
+        active: false,
+    }
+}
+
+fn tabs_for(model: &ResourcesModel, pane: &Ui, header: Rect) -> bool {
+    if !pane.is_enabled() {
+        return false;
+    }
+    let scale = pane.pixels_per_point();
+    let key = (model.tab, (header.width() * scale).round(), scale);
+    pane.ctx().data_mut(|data| {
+        let id = eframe::egui::Id::unique("resource-groups-last");
+        let previous = data.get_temp::<(ResourceTab, f32, f32)>(id);
+        data.insert_temp(id, key);
+        previous != Some(key)
+    })
+}
+
+/// Egui Slider горизонтально объединяет дорожку и DragValue, поэтому сам
+/// компонент не умеет переноситься после подписи. Проверяем оставшееся
+/// место для обеих частей по фактическим метрикам числового поля.
+fn resource_volume_control(
+    ui: &mut Ui,
+    label: &str,
+    volume: &mut u8,
+    stop: impl FnOnce(&mut Ui),
+) -> eframe::egui::Response {
+    const MIN_RAIL: f32 = 24.;
+    const MAX_RAIL: f32 = 110.;
+    let value_font = ui.style().drag_value_text_style.resolve(ui.style());
+    let value_text = ui.painter().layout_no_wrap(
+        "100%".to_owned(),
+        value_font,
+        eframe::egui::Color32::PLACEHOLDER,
+    );
+    let value_width = (value_text.size().x + 2. * ui.spacing().button_padding.x)
+        .max(ui.spacing().interact_size.x)
+        + ui.spacing().item_spacing.x;
+    // В horizontal_wrapped available_width() означает ширину с учётом
+    // следующей строки. Для составного регулятора нужна оставшаяся
+    // область именно текущей строки, ограниченная фактическим clip.
+    let current_row_width = |ui: &Ui| {
+        ui.available_rect_before_wrap()
+            .intersect(ui.clip_rect())
+            .width()
+            .max(0.)
+    };
+    let mut draw_slider = |ui: &mut Ui| {
+        ui.spacing_mut().slider_width = (current_row_width(ui) - value_width).clamp(1., MAX_RAIL);
+        ui.add(Slider::new(volume, 0..=100).suffix("%"))
+            .on_hover_text(label)
+    };
+    let mut inline = None;
+    ui.horizontal_wrapped(|ui| {
+        stop(ui);
+        ui.label(label);
+        if current_row_width(ui) >= MIN_RAIL + value_width {
+            inline = Some(draw_slider(ui));
+        }
+    });
+    inline.unwrap_or_else(|| ui.horizontal(draw_slider).inner)
+}
+
+/// Управление загрузкой остаётся в браузере, сам ход работы показывается
+/// общей панелью прогресса. Stop звука — отдельная команда.
+fn resource_preload_controls(
+    ui: &mut Ui,
+    model: &ResourcePreloadModel,
+    t: Localization,
+) -> Option<(Response, ResourceAction)> {
+    use ResourcePreloadPhase::{
+        Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
+    };
+    let (key, action) = match model.phase {
+        Idle => (Key::ResourcesPreloadStart, ResourceAction::StartPreload),
+        Preparing | Downloading | PausedForPlayback => {
+            (Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)
+        }
+        Paused => (Key::ResourcesPreloadResume, ResourceAction::ResumePreload),
+        Failed => (Key::ResourcesPreloadRetry, ResourceAction::ResumePreload),
+        Ready => return None,
+    };
+    let label = t.text(key);
+    let response = ui
+        .push_id("resources-preload-action", |ui| {
+            ui.add(Button::new(label).wrap()).on_hover_text(label)
+        })
+        .inner;
+    Some((response, action))
+}
+
+impl Studio {
+    pub(super) fn resource_browser_panel(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        model: &ResourcesModel,
+        actions: &mut Vec<Action>,
+        query_edit: &mut Option<String>,
+    ) {
+        let t = self.localization;
+        let mut pane = section(ui, "resources-pane", rect, Layout::top_down(Align::Min));
+        let header = self.tool_window_heading(
+            &mut pane,
+            rect,
+            Heading {
+                title: t.text(Key::ResourcesTitle),
+                hide: Control {
+                    label: Key::ResourcesHide,
+                    icon: Icon::HideToolWindow,
+                    action: Action::HidePanel(PanelId::Resources),
+                    enabled: true,
+                    selected: false,
+                    active: false,
+                },
+                focus: Action::FocusPanel(PanelId::Resources),
+                maximize: Action::TogglePanelMaximized(PanelId::Resources),
+                active: model.active,
+                title_width: None,
+            },
+            actions,
+        );
+        header_divider(&pane, header, self.palette);
+        let body = rect.with_min_y(header.bottom());
+        let Some(header) = tabs::label_header(&pane, body) else {
+            return;
+        };
+        let reveal = tabs_for(model, &pane, header);
+        tabs::LabelStrip {
+            role: TAB_ROLE,
+            header,
+            palette: self.palette,
+            active: model.active,
+            reveal,
+        }
+        .show(
+            &mut pane,
+            (),
+            [
+                (
+                    ResourceTab::Sounds,
+                    t.text(Key::ResourcesSounds),
+                    model.tab == ResourceTab::Sounds,
+                ),
+                (
+                    ResourceTab::Favorites,
+                    t.text(Key::ResourcesFavorites),
+                    model.tab == ResourceTab::Favorites,
+                ),
+            ],
+            |tab, clicked| {
+                actions.push(if clicked {
+                    Action::Resource(ResourceAction::Tab(tab))
+                } else {
+                    Action::FocusPanel(PanelId::Resources)
+                });
+            },
+        );
+        let body = body.with_min_y(header.bottom()).shrink2(vec2(INSET, INSET));
+        // Поддерживаем общую компрессию островов. При экстремальной ширине
+        // не создаём невидимые активные кнопки, остаются заголовок и лента.
+        if !body.is_positive() || body.width() < 76. || body.height() < ROW {
+            return;
+        }
+        let mut controls = section(
+            &mut pane,
+            "resource-controls",
+            body,
+            Layout::top_down(Align::Min),
+        );
+        let controls_max = (body.height() - 2. * ROW).max(ROW);
+        ScrollArea::vertical()
+            .id_salt("resources-controls-scroll")
+            .max_height(controls_max)
+            .auto_shrink([false, true])
+            .show_island(&mut controls, |controls| {
+                controls.spacing_mut().item_spacing.y = 5.;
+                // Версия уже определяется выбранной сборкой. Не добавляем
+                // заголовок или пустую строку; оставляем только возможность
+                // повторить неудавшееся получение метаданных.
+                if model.version.is_some() && !model.catalog_ready && !model.loading {
+                    let label = t.text(Key::ResourcesRetryCatalog);
+                    if controls
+                        .add(Button::new(label).wrap())
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        actions.push(Action::Resource(ResourceAction::Refresh));
+                    }
+                }
+                let mut query = model.query.to_string();
+                let search = controls.add_sized(
+                    vec2(controls.available_width(), metrics::DIALOG_CONTROL_HEIGHT),
+                    TextEdit::singleline(&mut query)
+                        .id_salt("resources-search")
+                        .hint_text(t.text(Key::ResourcesSearch))
+                        .char_limit(192),
+                );
+                if search.changed() {
+                    *query_edit = Some(query);
+                    controls.ctx().data_mut(|data| {
+                        data.remove::<eframe::egui::scroll_area::State>(scroll::state_id(
+                            "resource-events",
+                            model.tab,
+                        ))
+                    });
+                }
+                if search.clicked()
+                    || search.gained_focus()
+                    || (search.has_focus() && !model.active)
+                {
+                    actions.push(Action::FocusPanel(PanelId::Resources));
+                }
+                // Ошибки каталога, хранилища и проигрывателя уже публикуются
+                // в общем журнале уведомлений. В браузере сохраняем только
+                // необходимые подсказки, которые сами не являются ошибками.
+                if !model.loading
+                    && let Some(
+                        notice @ (Key::ResourcesNoAssets
+                        | Key::ResourcesNoVersion
+                        | Key::ResourcesPreloadNeedDownload),
+                    ) = model.notice
+                {
+                    controls.colored_label(color(self.palette.muted), t.text(notice));
+                }
+                if let Some(preload) = model.preload.as_ref().filter(|preload| {
+                    model.catalog_ready
+                        && (preload.phase != ResourcePreloadPhase::Idle
+                            || model.tab == ResourceTab::Sounds)
+                }) {
+                    if let Some((response, action)) =
+                        resource_preload_controls(controls, preload, t)
+                        && response.clicked()
+                    {
+                        actions.push(Action::Resource(action));
+                    }
+                }
+                let mut volume = model.volume;
+                if resource_volume_control(
+                    controls,
+                    t.text(Key::ResourcesVolume),
+                    &mut volume,
+                    |ui| {
+                        let enabled = model.playing.is_some();
+                        let (hit, _) = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover());
+                        actions.extend(control_action(
+                            ui,
+                            "resource-stop",
+                            hit,
+                            control(
+                                Key::ResourcesStop,
+                                Icon::Stop,
+                                ResourceAction::Stop,
+                                false,
+                                enabled,
+                            ),
+                            t,
+                            self.palette,
+                            15.,
+                        ));
+                    },
+                )
+                .changed()
+                {
+                    actions.push(Action::Resource(ResourceAction::Volume(volume)));
+                }
+                // Состояние воспроизведения отображает сама кнопка Stop.
+                // Не вставляем и не удаляем строки при старте/окончании звука.
+            });
+        let content = body.with_min_y(controls.cursor().min.y.max(body.top()).min(body.bottom()));
+        if content.height() < ROW {
+            return;
+        }
+        self.resource_events(&mut pane, content, model, actions);
+    }
+
+    fn resource_events(
+        &self,
+        pane: &mut Ui,
+        rect: Rect,
+        model: &ResourcesModel,
+        actions: &mut Vec<Action>,
+    ) {
+        if !rect.is_positive() {
+            return;
+        }
+        let owner = model.tab;
+        let (mut list, area) = scroll::section(
+            pane,
+            "resource-events",
+            owner,
+            rect,
+            Layout::top_down(Align::Min),
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .content_margin(Margin {
+                    right: (metrics::SCROLLBAR_WIDTH + metrics::SCROLLBAR_EDGE_INSET) as i8,
+                    ..panel_bottom_margin()
+                }),
+            None,
+        );
+        list.spacing_mut().item_spacing.y = 0.;
+        if model.rows.is_empty() {
+            if model.catalog_ready && !model.loading {
+                list.label(self.localization.text(Key::ResourcesNoMatches));
+            }
+            return;
+        }
+        area.show_island_rows(&mut list, ROW, model.list_len(), |ui, rows| {
+            for index in rows {
+                match model.list_row(index) {
+                    Some(ResourceListRow::Header(row)) => {
+                        self.resource_event(ui, model, row, index, actions);
+                    }
+                    Some(ResourceListRow::Variant(row, variant)) => {
+                        self.resource_variant(ui, model, row, variant, actions);
+                    }
+                    None => break,
+                }
+            }
+        });
+    }
+
+    fn resource_event(
+        &self,
+        ui: &mut Ui,
+        model: &ResourcesModel,
+        row: &ResourceRow,
+        virtual_index: usize,
+        actions: &mut Vec<Action>,
+    ) {
+        let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        if !bounds.is_positive() {
+            return;
+        }
+        let action_left = (bounds.right() - 2. * ROW).max(bounds.left());
+        let label_rect = bounds.with_max_x(action_left);
+        let response = ui.interact(
+            label_rect,
+            ui.make_persistent_id(row_id(&row.id)),
+            Sense::click(),
+        );
+        let selected = model.selected == Some(row.handle);
+        let event_index = row.handle.index as usize;
+        response.widget_info(|| {
+            eframe::egui::WidgetInfo::selected(
+                eframe::egui::Role::Button,
+                ui.is_enabled(),
+                selected,
+                row.id.as_ref(),
+            )
+        });
+        if selected || response.hovered() {
+            let fill = if selected {
+                if model.active {
+                    self.palette.selection
+                } else {
+                    self.palette.inactive_selection
+                }
+            } else {
+                self.palette.row_hover
+            };
+            ui.painter()
+                .rect_filled(bounds, metrics::CONTROL_RADIUS, color(fill));
+        }
+        if label_rect.width() > 18. {
+            let rgb = if row.unavailable.is_some() {
+                self.palette.muted
+            } else {
+                self.palette.primary
+            };
+            let painter = ui
+                .painter()
+                .with_clip_rect(label_rect.shrink2(vec2(2., 0.)).intersect(ui.clip_rect()));
+            glyph(
+                &painter,
+                if model.group_expanded(event_index) {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                label_rect.left_center() + vec2(9., 0.),
+                14.,
+                rgb,
+            );
+            let text = painter.layout_no_wrap(
+                row.id.to_string(),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(rgb),
+            );
+            painter.galley(
+                label_rect.left_center() + vec2(18., -text.size().y * 0.5),
+                text,
+                color(rgb),
+            );
+        }
+        if response.clicked_by(eframe::egui::PointerButton::Primary) {
+            response.request_focus();
+        }
+        if response.clicked() {
+            actions.push(Action::Resource(ResourceAction::ToggleGroup(row.handle)));
+        } else if response.has_focus() && !model.active {
+            actions.push(Action::FocusPanel(PanelId::Resources));
+        }
+        if response.has_focus() && ui.is_enabled() {
+            let target = ui.input_mut(|input| {
+                if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowUp) {
+                    Some(event_index.saturating_sub(1))
+                } else if input.consume_key(Modifiers::NONE, KeyboardKey::ArrowDown) {
+                    Some((event_index + 1).min(model.rows.len() - 1))
+                } else if input.consume_key(Modifiers::NONE, KeyboardKey::Home) {
+                    Some(0)
+                } else if input.consume_key(Modifiers::NONE, KeyboardKey::End) {
+                    Some(model.rows.len() - 1)
+                } else {
+                    None
+                }
+            });
+            if target.is_some() {
+                // Egui уже запланировал геометрический переход в начале кадра.
+                // Оставляем ровно один шаг по собственному списку заголовков.
+                ui.memory_mut(|memory| memory.move_focus(eframe::egui::FocusDirection::None));
+            }
+            if let Some(target) = target.filter(|&target| target != event_index) {
+                let row = &model.rows[target];
+                actions.push(Action::Resource(ResourceAction::FocusEvent(row.handle)));
+                let id = ui.make_persistent_id(row_id(&row.id));
+                ui.memory_mut(|memory| memory.request_focus(id));
+                let target_index = model.header_index(target);
+                ui.scroll_to_rect_animation(
+                    bounds.translate(vec2(0., (target_index as f32 - virtual_index as f32) * ROW)),
+                    None,
+                    ScrollAnimation::none(),
+                );
+            }
+        }
+        response.on_hover_ui(|ui| {
+            ui.label(row.id.as_ref());
+            if let Some(reason) = row.unavailable {
+                ui.label(self.localization.text(reason));
+            }
+        });
+        let copy_rect = bounds
+            .with_min_x(action_left)
+            .with_max_x((action_left + ROW).min(bounds.right()));
+        let favorite_rect = bounds.with_min_x(copy_rect.right());
+        for (id, hit, spec) in [
+            (
+                "copy",
+                copy_rect,
+                control(
+                    Key::ResourcesCopyId,
+                    Icon::Copy,
+                    ResourceAction::CopyId(row.handle),
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "favorite",
+                favorite_rect,
+                control(
+                    if row.favorite {
+                        Key::ResourcesFavoriteRemove
+                    } else {
+                        Key::ResourcesFavoriteAdd
+                    },
+                    Icon::Favorite,
+                    ResourceAction::ToggleFavorite(row.handle),
+                    row.favorite,
+                    true,
+                ),
+            ),
+        ] {
+            if hit.width() >= 16. {
+                actions.extend(control_action(
+                    ui,
+                    (id, row.id.as_ref()),
+                    hit,
+                    spec,
+                    self.localization,
+                    self.palette,
+                    15.,
+                ));
+            }
+        }
+    }
+
+    fn resource_variant(
+        &self,
+        ui: &mut Ui,
+        model: &ResourcesModel,
+        row: &ResourceRow,
+        variant: Option<&ResourceVariantRow>,
+        actions: &mut Vec<Action>,
+    ) {
+        let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let bounds = bounds.with_min_x((bounds.left() + INSET).min(bounds.right()));
+        let Some(variant) = variant else {
+            let reason = row.unavailable.unwrap_or(Key::ResourcesEventNoRecording);
+            let mut label = section(
+                ui,
+                ("resource-variant-empty", row.id.as_ref()),
+                bounds,
+                Layout::left_to_right(Align::Center),
+            );
+            label
+                .add(eframe::egui::Label::new(self.localization.text(reason)).truncate())
+                .on_hover_text(self.localization.text(reason));
+            return;
+        };
+        let active = model
+            .playing
+            .as_ref()
+            .is_some_and(|(event, index)| event == &row.id && *index == variant.index);
+        let button = bounds.with_max_x((bounds.left() + ROW).min(bounds.right()));
+        actions.extend(control_action(
+            ui,
+            ("variant-play", row.id.as_ref(), variant.index),
+            button,
+            control(
+                if active {
+                    Key::ResourcesStop
+                } else if model.loading {
+                    Key::ResourcesLoading
+                } else if !variant.available {
+                    Key::ResourcesVariantUnavailable
+                } else if variant.playable {
+                    Key::ResourcesPlay
+                } else if model.cache_checking {
+                    Key::ResourcesCacheChecking
+                } else {
+                    Key::ResourcesPreloadNeedDownload
+                },
+                if active { Icon::Stop } else { Icon::Run },
+                if active {
+                    ResourceAction::Stop
+                } else {
+                    ResourceAction::Play(row.handle, variant.index)
+                },
+                active,
+                active || (variant.available && variant.playable && !model.loading),
+            ),
+            self.localization,
+            self.palette,
+            14.,
+        ));
+        let label_rect = bounds.with_min_x(button.right());
+        if label_rect.is_positive() {
+            let mut label = section(
+                ui,
+                ("variant-label", row.id.as_ref(), variant.index),
+                label_rect,
+                Layout::left_to_right(Align::Center),
+            );
+            let name = RichText::new(variant.id.as_ref()).color(color(if variant.available {
+                self.palette.primary
+            } else {
+                self.palette.muted
+            }));
+            label
+                .add(eframe::egui::Label::new(name).truncate())
+                .on_hover_ui(|ui| {
+                    ui.label(variant.id.as_ref());
+                    if !variant.available {
+                        ui.label(self.localization.text(Key::ResourcesVariantUnavailable));
+                    }
+                });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_support::HeadlessContextExt;
+    use eframe::egui::{Context, RawInput, pos2};
+
+    fn preload_fixture(phase: ResourcePreloadPhase) -> ResourcePreloadModel {
+        use msstudio_projects::resource_browser::SoundPreloadProgress;
+        let progress = if matches!(phase, ResourcePreloadPhase::Preparing) {
+            SoundPreloadProgress {
+                completed: 0,
+                total: 0,
+                ready_bytes: 0,
+                total_bytes: 0,
+            }
+        } else if matches!(phase, ResourcePreloadPhase::Ready) {
+            SoundPreloadProgress {
+                completed: 12,
+                total: 12,
+                ready_bytes: 4_000_000,
+                total_bytes: 4_000_000,
+            }
+        } else {
+            SoundPreloadProgress {
+                completed: 3,
+                total: 12,
+                ready_bytes: 900_000,
+                total_bytes: 4_000_000,
+            }
+        };
+        ResourcePreloadModel {
+            phase,
+            progress,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn preload_controls_fit_narrow_and_wide_panel_and_keep_distinct_actions() {
+        use ResourcePreloadPhase::{
+            Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
+        };
+        let t = Localization::russian();
+        let cases = [
+            (Idle, Some(ResourceAction::StartPreload)),
+            (Preparing, Some(ResourceAction::CancelPreload)),
+            (Downloading, Some(ResourceAction::CancelPreload)),
+            (Paused, Some(ResourceAction::ResumePreload)),
+            (PausedForPlayback, Some(ResourceAction::CancelPreload)),
+            (Ready, None),
+            (Failed, Some(ResourceAction::ResumePreload)),
+        ];
+        for width in [114., 198., 300.] {
+            for (phase, expected) in cases {
+                let ctx = Context::default();
+                let mut model = preload_fixture(phase);
+                if matches!(phase, Failed) {
+                    model.error = Some(Key::ResourcesErrorNetwork);
+                }
+                let _ = ctx.run_headless_ui(RawInput::default(), |root| {
+                    let bounds = Rect::from_min_size(pos2(0., 0.), vec2(width, 300.));
+                    let mut panel = section(
+                        root,
+                        "preload-fixture",
+                        bounds,
+                        Layout::top_down(Align::Min),
+                    );
+                    let before = panel.cursor().min.y;
+                    let control = resource_preload_controls(&mut panel, &model, t);
+                    assert_eq!(control.as_ref().map(|(_, action)| *action), expected);
+                    if matches!(phase, Ready) {
+                        assert_eq!(panel.cursor().min.y, before, "ready cache reserves no row");
+                    }
+                    assert!(
+                        panel.min_rect().right() <= bounds.right() + 0.1,
+                        "panel {:?}, bounds {:?}",
+                        panel.min_rect(),
+                        bounds
+                    );
+                    let following = panel.allocate_exact_size(vec2(1., ROW), Sense::hover()).0;
+                    if let Some((button, _)) = control {
+                        assert!(!button.clicked());
+                        assert!(bounds.expand(0.1).contains_rect(button.rect));
+                        assert!(following.top() >= button.rect.bottom() - 0.1);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn resource_volume_keeps_rail_and_numeric_field_inside_narrow_and_wide_panel() {
+        let ctx = Context::default();
+        for (width, compact) in [(114., Some(true)), (198., None), (260., Some(false))] {
+            let _output = ctx.run_headless_ui(RawInput::default(), |root| {
+                let bounds = Rect::from_min_size(pos2(0., 0.), vec2(width, 120.));
+                let mut panel = section(
+                    root,
+                    ("volume-fixture", width as u32),
+                    bounds,
+                    Layout::top_down(Align::Min),
+                );
+                let mut volume = 100;
+                let mut stop_rect = Rect::NOTHING;
+                let slider =
+                    resource_volume_control(&mut panel, "Громкость", &mut volume, |ui| {
+                        stop_rect = ui.allocate_exact_size(vec2(ROW, ROW), Sense::hover()).0;
+                    });
+                assert!(
+                    slider.rect.right() <= bounds.right() + 0.1,
+                    "slider {:?}, panel {:?}",
+                    slider.rect,
+                    bounds
+                );
+                assert!(slider.rect.width() > 40.);
+                if compact == Some(true) {
+                    assert!(slider.rect.top() >= stop_rect.bottom() - 0.1);
+                } else if compact == Some(false) {
+                    assert!(slider.rect.left() >= stop_rect.right());
+                    assert!(slider.rect.top() < stop_rect.bottom());
+                }
+                assert!(panel.cursor().min.y >= slider.rect.bottom() - 0.1);
+            });
+        }
+    }
+}

@@ -81,6 +81,9 @@ pub enum EditorInput {
     OpenCommentLink {
         range: Range<usize>,
     },
+    NavigateReference {
+        range: Range<usize>,
+    },
     DropSelection {
         source: Selection,
         target: usize,
@@ -154,6 +157,7 @@ impl EditorInput {
                 | Self::Diagnostic(_)
                 | Self::FindJump { .. }
                 | Self::OpenCommentLink { .. }
+                | Self::NavigateReference { .. }
                 | Self::Move { .. }
                 | Self::MoveVertical { .. }
                 | Self::ScrollRows(_)
@@ -180,6 +184,7 @@ pub struct EditorFeedback {
     pub clipboard: Option<String>,
     pub primary: Option<String>,
     pub link: Option<String>,
+    pub(crate) external_reference: Option<Range<usize>>,
     pub changed: bool,
     pub text_changed: bool,
     pub find_resume: Option<usize>,
@@ -1209,6 +1214,7 @@ impl Workspace {
                     command,
                     EditorInput::DropSelection { .. }
                         | EditorInput::OpenCommentLink { .. }
+                        | EditorInput::NavigateReference { .. }
                         | EditorInput::PastePrimaryAt { .. }
                 )
             })
@@ -1355,6 +1361,27 @@ impl Workspace {
                         }
                         if outcome == Ok(EditOutcome::TextChanged) {
                             feedback.find_resume = Some(editor.buffer.selections().primary().head);
+                        }
+                        outcome
+                    }
+                    EditorInput::NavigateReference { range } => {
+                        let Some(AnalysisSnapshot::Authoritative(snapshot)) =
+                            &editor.metadata.analysis
+                        else {
+                            continue;
+                        };
+                        let Some((path, target)) = snapshot.analysis.reference_declaration(&range)
+                        else {
+                            continue;
+                        };
+                        if path.is_some() {
+                            feedback.external_reference = Some(range);
+                            continue;
+                        }
+                        let outcome = editor.find_jump(target, false);
+                        if outcome.is_ok() {
+                            feedback.reveal_caret = true;
+                            feedback.changed = true;
                         }
                         outcome
                     }
@@ -1561,6 +1588,9 @@ impl Workspace {
                             editor.metadata.max_line_columns.max(max_columns);
                         editor.metadata.first_error = None;
                         editor.metadata.analysis = None;
+                        editor
+                            .metadata
+                            .project_hocon_usage_labels(&editor.buffer, revision);
                         editor.metadata.indent_guides = None;
                         editor.metadata.markdown = None;
                         if let Some(configuration) = &mut editor.metadata.configuration {

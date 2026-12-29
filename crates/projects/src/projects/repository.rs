@@ -247,11 +247,18 @@ impl ProjectRepository {
         let settings = settings
             .clean()
             .map_err(|_| ProjectError::InvalidRunSettings)?;
-        if let super::JavaRuntime::Local(path) = &settings.java {
-            let candidate = super::validate_local_java(path, binding.path())
-                .map_err(|_| ProjectError::InvalidRunSettings)?;
-            if candidate.path != *path {
-                return Err(ProjectError::InvalidRunSettings);
+        match &settings.java {
+            super::JavaRuntime::Path => {}
+            super::JavaRuntime::Local(path) => {
+                let candidate = super::validate_local_java(path, binding.path())
+                    .map_err(|_| ProjectError::InvalidRunSettings)?;
+                if candidate.path != *path {
+                    return Err(ProjectError::InvalidRunSettings);
+                }
+            }
+            super::JavaRuntime::Alias(path) => {
+                super::resolve_alias_java(path, binding.path())
+                    .map_err(|_| ProjectError::InvalidRunSettings)?;
             }
         }
         self.update(|catalog| {
@@ -322,9 +329,13 @@ impl ProjectRepository {
             }
             let tree = match tree_mode {
                 super::BuildTreeInspection::Skip => None,
-                super::BuildTreeInspection::Scan => {
-                    Some(project.scan_root(&scope.binding.id()).map(Some))
-                }
+                super::BuildTreeInspection::Scan => Some(
+                    project
+                        .scan_root_cancellable(&scope.binding.id(), &|| {
+                            cancel.load(Ordering::Relaxed)
+                        })
+                        .map(Some),
+                ),
                 super::BuildTreeInspection::Probe => {
                     Some(project.check_root(&scope.binding.id()).map(|()| None))
                 }

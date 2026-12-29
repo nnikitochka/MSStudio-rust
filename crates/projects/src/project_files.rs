@@ -38,6 +38,20 @@ pub(crate) fn registered_directory_files(
     max_matches: usize,
     matches: impl Fn(&Path) -> bool,
 ) -> io::Result<Vec<PathBuf>> {
+    registered_directory_files_cancellable(root, child, max_entries, max_matches, matches, &|| {
+        false
+    })
+}
+
+pub(crate) fn registered_directory_files_cancellable(
+    root: &Path,
+    child: Option<&OsStr>,
+    max_entries: usize,
+    max_matches: usize,
+    matches: impl Fn(&Path) -> bool,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Vec<PathBuf>> {
+    check_cancelled(cancelled)?;
     let root_dir = Directory::open_registered_root(root)?;
     let mut directory = match child {
         None => root_dir,
@@ -58,7 +72,11 @@ pub(crate) fn registered_directory_files(
     };
     let mut paths = Vec::new();
     let mut visited = 0;
-    while let Some(entry) = directory.next_entry() {
+    loop {
+        check_cancelled(cancelled)?;
+        let Some(entry) = directory.next_entry() else {
+            break;
+        };
         let entry = entry?;
         if child.is_none() && is_build_cache_name(&entry.name) {
             continue;
@@ -122,29 +140,39 @@ impl ProjectTree {
         // Удаляем замыкающий слеш и «.», чтобы они не обошли запрет ссылок в корне.
         let root: PathBuf = std::path::absolute(root)?.components().collect();
         let directory = Directory::open_root(&root)?;
-        Ok(Self::scan_directory(root, directory, limits))
+        Self::scan_directory(root, directory, limits, &|| false)
     }
 
     /// Зарегистрированный канонический путь не должен сменить назначение
     /// из-за ссылки в одном из каталогов-предков.
-    pub(crate) fn scan_registered_root(root: &Path) -> io::Result<Self> {
+    pub(crate) fn scan_registered_root(
+        root: &Path,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        check_cancelled(cancelled)?;
         let directory = Directory::open_registered_root(root)?;
-        Ok(Self::scan_directory(
+        Self::scan_directory(
             root.to_path_buf(),
             directory,
             ScanLimits::DEFAULT,
-        ))
+            cancelled,
+        )
     }
 
-    fn scan_directory(root: PathBuf, directory: Directory, limits: ScanLimits) -> Self {
+    fn scan_directory(
+        root: PathBuf,
+        directory: Directory,
+        limits: ScanLimits,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Self> {
         let mut scan = Scan::new(limits);
-        let entries = scan.read_children(directory, Path::new(""), 0);
-        Self {
+        let entries = scan.read_children(directory, Path::new(""), 0, cancelled)?;
+        Ok(Self {
             root,
             entries,
             issues: scan.issues,
             omitted_issues: scan.omitted_issues,
-        }
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -358,9 +386,11 @@ impl Scan {
         mut directory: Directory,
         parent: &Path,
         depth: usize,
-    ) -> Vec<ProjectNode> {
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Vec<ProjectNode>> {
         let mut children = Vec::new();
         while !self.stopped {
+            check_cancelled(cancelled)?;
             let Some(entry) = directory.next_entry() else {
                 break;
             };
@@ -391,7 +421,9 @@ impl Scan {
                 EntryKind::Directory => {
                     let children = if depth < self.limits.depth {
                         match directory.open_child(&entry.name) {
-                            Ok(child) => self.read_children(child, &relative_path, depth + 1),
+                            Ok(child) => {
+                                self.read_children(child, &relative_path, depth + 1, cancelled)?
+                            }
                             Err(error) => {
                                 self.report(&relative_path, ScanIssueKind::Io(error.kind()));
                                 Vec::new()
@@ -417,7 +449,7 @@ impl Scan {
                 .cmp(&a.kind.is_directory())
                 .then_with(|| a.name().cmp(b.name()))
         });
-        children
+        Ok(children)
     }
 
     fn report(&mut self, relative_path: &Path, kind: ScanIssueKind) {
@@ -429,5 +461,13 @@ impl Scan {
         } else {
             self.omitted_issues += 1;
         }
+    }
+}
+
+pub(crate) fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
     }
 }

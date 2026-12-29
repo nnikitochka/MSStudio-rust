@@ -39,9 +39,8 @@ pub enum PropertiesDiagnosticReason {
 /// Не декодирует значения и не изменяет исходные байты.
 pub fn analyze(source: &str) -> PropertiesAnalysis {
     if source.len() <= MAX_SOURCE_BYTES
-        && let Ok(mut result) = scanner::scan(source, Instant::now() + PHASE_BUDGET)
+        && let Ok(result) = scanner::scan(source, Instant::now() + PHASE_BUDGET)
     {
-        mark_numeric_values(source, &mut result.highlights);
         return result;
     }
     PropertiesAnalysis {
@@ -65,6 +64,17 @@ pub fn scalar_value_ranges(
         return None;
     }
     scanner::scalar_ranges(source, keys, Instant::now() + PHASE_BUDGET).ok()
+}
+
+/// Java Properties — плоская карта; точка и кавычки в имени буквальны.
+/// Подсказка допустима только для однозначного material, без замены
+/// логического продолжения, escape или комментария.
+pub fn material_value_context(source: &str, caret: usize) -> Option<crate::MaterialValueContext> {
+    if source.len() > MAX_SOURCE_BYTES || !source.is_char_boundary(caret) || source.contains('\0') {
+        return None;
+    }
+    let range = scanner::material_range(source, Instant::now() + PHASE_BUDGET).ok()??;
+    crate::material::plain_value(source, caret, range, false)
 }
 
 /// У Java Properties все значения строки. Цвет числа — только визуальное

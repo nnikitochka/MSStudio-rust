@@ -1,5 +1,16 @@
 use super::*;
 
+fn default_key_command(
+    key: Key,
+    physical: Option<Key>,
+    mods: Modifiers,
+    os: OperatingSystem,
+) -> Option<EditorInput> {
+    let ctx = eframe::egui::Context::default();
+    ctx.set_os(os);
+    key_command(&keymap::active(&ctx), key, physical, mods)
+}
+
 const CTRL: Modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
 const CMD: Modifiers = Modifiers::MAC_CMD.plus(Modifiers::COMMAND);
 const OPTION: Modifiers = Modifiers::ALT;
@@ -8,7 +19,10 @@ const SHIFT: Modifiers = Modifiers::SHIFT;
 macro_rules! mapped {
     ($os:expr, $key:ident, $mods:expr, $pattern:pat) => {
         assert!(
-            matches!(key_command(Key::$key, None, $mods, $os), Some($pattern)),
+            matches!(
+                default_key_command(Key::$key, None, $mods, $os),
+                Some($pattern)
+            ),
             "{:?} {:?} {:?}",
             $os,
             Key::$key,
@@ -136,7 +150,7 @@ fn linux_and_windows_use_the_same_editor_commands() {
             (Key::ArrowRight, OPTION | SHIFT),
             (Key::W, CMD),
         ] {
-            assert!(key_command(key, None, mods, os).is_none());
+            assert!(default_key_command(key, None, mods, os).is_none());
         }
     }
 }
@@ -268,7 +282,7 @@ fn mac_uses_idea_option_and_command_without_reserved_chords() {
         (Key::ArrowRight, CMD | Modifiers::CTRL),
     ] {
         assert!(
-            key_command(key, None, mods, mac).is_none(),
+            default_key_command(key, None, mods, mac).is_none(),
             "{key:?} {mods:?}"
         );
     }
@@ -299,7 +313,7 @@ fn altgr_never_interprets_text_chords_as_editing_commands() {
         ] {
             for mods in [Modifiers::CTRL | OPTION, CTRL | OPTION | SHIFT] {
                 assert!(
-                    key_command(key, None, mods, os).is_none(),
+                    default_key_command(key, None, mods, os).is_none(),
                     "{os:?} {key:?} {mods:?}"
                 );
             }

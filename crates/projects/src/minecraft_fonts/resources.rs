@@ -11,51 +11,22 @@ use zip::{
     unstable::read::ZipIterable,
 };
 
+use crate::minecraft_resources::policy::{FONT_JSON_LIMIT as JSON_LIMIT, safe_path};
+pub(super) use crate::minecraft_resources::policy::{
+    MAX_FONT_ENTRIES, font_resource_limit as resource_limit,
+};
+
 use super::{FontBundle, FontError, FontProvider, GlyphSizeOverride};
 
 pub(super) const VERSION_MARKER: &str = "msstudio-minecraft-font-version";
 pub(super) const BUNDLE_LIMIT: u64 = 8 * 1024 * 1024;
-const JSON_LIMIT: u64 = 128 * 1024;
-const IMAGE_LIMIT: u64 = 512 * 1024;
-const HEX_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 48_000;
-pub(super) const MAX_FONT_ENTRIES: usize = 96;
 const MAX_PROVIDERS: usize = 64;
 const MAX_DEPTH: usize = 8;
 const DEFAULT_JSON: &str = "minecraft/font/default.json";
 const CLASSIC_ASCII: &str = "minecraft/textures/font/ascii.png";
 
 pub(super) type Resources = BTreeMap<String, Arc<[u8]>>;
-
-fn safe_path(path: &str) -> bool {
-    path.len() <= 192
-        && path.split('/').all(|segment| {
-            !segment.is_empty()
-                && segment != "."
-                && segment != ".."
-                && segment.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
-                })
-        })
-}
-
-pub(super) fn resource_limit(name: &str) -> Option<u64> {
-    if !safe_path(name) {
-        return None;
-    }
-    if name.starts_with("minecraft/font/") && name.ends_with(".json") {
-        Some(JSON_LIMIT)
-    } else if name.starts_with("minecraft/textures/font/")
-        && name.ends_with(".png")
-        && !name.contains("/unicode_page_")
-    {
-        Some(IMAGE_LIMIT)
-    } else if name.starts_with("minecraft/font/") && name.ends_with(".zip") {
-        Some(HEX_LIMIT)
-    } else {
-        None
-    }
-}
 
 pub(super) fn probe_cache_version(file: impl Read + Seek, version: &str) -> Result<(), FontError> {
     let mut archive =

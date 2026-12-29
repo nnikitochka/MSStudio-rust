@@ -9,10 +9,12 @@ use crate::project_files::{registered_child_directories, safe_open};
 
 use sha2::{Digest, Sha256};
 
-use super::{MaterialError, MaterialSource, MaterialSourceKind, ServerCore, ServerCoreKind, class};
+use super::{
+    CatalogKind, MaterialError, MaterialSource, MaterialSourceKind, ServerCore, ServerCoreKind,
+    class,
+};
 use crate::projects::{artifact_stamp::FileStamp, artifact_zip, server_core};
 
-const MATERIAL: &[u8] = b"org/bukkit/Material.class";
 const MAX_READ: u64 = 64 * 1024 * 1024;
 const MAX_LIBRARY_LIST: u64 = 128 * 1024;
 const LIBRARIES: &[u8] = b"META-INF/libraries.list";
@@ -21,14 +23,14 @@ const MAX_GRADLE_ENTRIES: usize = 24;
 type Data = (MaterialSource, Vec<String>);
 
 #[derive(Clone, Copy)]
-pub(super) struct Family {
+struct Family {
     group: &'static str,
     artifact: &'static str,
     properties: &'static [u8],
 }
 
 impl Family {
-    pub(super) fn for_core(kind: ServerCoreKind) -> Option<Self> {
+    fn for_core(kind: ServerCoreKind) -> Option<Self> {
         let (group, artifact, properties): (_, _, &[u8]) = match kind {
             ServerCoreKind::CraftBukkit => (
                 "org.bukkit",
@@ -148,10 +150,11 @@ fn read_names(
     file: &File,
     remaining: &mut u64,
     api: Option<(Family, &str)>,
+    spec: class::ClassSpec,
 ) -> Result<Option<Vec<String>>, MaterialError> {
     let mut entries = artifact_zip::read_selected(file, remaining, |name| {
-        if name == MATERIAL {
-            Some((MATERIAL, class::MAX_CLASS))
+        if name == spec.entry {
+            Some((spec.entry, class::MAX_CLASS))
         } else {
             api.filter(|(family, _)| name == family.properties)
                 .map(|(family, _)| (family.properties, MAX_METADATA))
@@ -166,8 +169,8 @@ fn read_names(
         return Err(MaterialError::InvalidSource);
     }
     entries
-        .remove(MATERIAL)
-        .map(|bytes| class::names(&bytes).ok_or(MaterialError::InvalidSource))
+        .remove(spec.entry)
+        .map(|bytes| class::names(&bytes, spec).ok_or(MaterialError::InvalidSource))
         .transpose()
 }
 
@@ -218,17 +221,11 @@ fn declared_library(
                     family.artifact,
                     family.artifact
                 )
-            || digest.len() != 64
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
             || found.is_some()
         {
             return Err(MaterialError::InvalidSource);
         }
-        let mut checksum = [0; 32];
-        for (i, byte) in checksum.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16)
-                .map_err(|_| MaterialError::InvalidSource)?;
-        }
+        let checksum = artifact_zip::parse_sha256(digest).ok_or(MaterialError::InvalidSource)?;
         found = Some(DeclaredLibrary {
             version: version.to_owned(),
             checksum,
@@ -241,19 +238,26 @@ pub(super) fn read(
     root: &Path,
     home: Option<&Path>,
     core: &ServerCore,
-    family: Family,
     require_declared: bool,
+    catalog: CatalogKind,
 ) -> Result<Data, MaterialError> {
+    let family = Family::for_core(core.kind);
+    if family.is_none() && core.kind != ServerCoreKind::Paperclip {
+        return Err(MaterialError::UnsupportedCore);
+    }
+    let spec = class::ClassSpec::for_kind(catalog);
     let file = safe_open::open_regular_file(root, &core.jar).map_err(invalid)?;
     let before = FileStamp::for_file(&file).map_err(invalid)?;
     let mut remaining = MAX_READ;
     // Подтверждаем заново на том же fd, с которого читаем класс/список.
     let checked =
         server_core::jar::inspect(&file, &mut remaining, core.jar.clone()).map_err(invalid)?;
-    if checked.as_ref() != Some(core) {
+    if checked.map(|core| core.for_root(root)).as_ref() != Some(core) {
         return Err(MaterialError::InvalidSource);
     }
-    let data = if let Some(names) = read_names(&file, &mut remaining, None)? {
+    let data = if core.kind == ServerCoreKind::Paperclip {
+        super::legacy_paperclip::read(root, core, &file, &mut remaining, catalog)?
+    } else if let Some(names) = read_names(&file, &mut remaining, None, spec)? {
         (
             MaterialSource {
                 kind: MaterialSourceKind::Core,
@@ -267,6 +271,7 @@ pub(super) fn read(
             (name == LIBRARIES).then_some((LIBRARIES, MAX_LIBRARY_LIST))
         })
         .map_err(invalid)?;
+        let family = family.ok_or(MaterialError::UnsupportedCore)?;
         let declared = entries
             .get(LIBRARIES)
             .map(|bytes| declared_library(bytes, family, core))
@@ -283,7 +288,15 @@ pub(super) fn read(
         {
             return Err(MaterialError::NoSource);
         }
-        from_api(root, home, family, core, declared.as_ref(), remaining)?
+        from_api(
+            root,
+            if require_declared { None } else { home },
+            family,
+            core,
+            declared.as_ref(),
+            remaining,
+            catalog,
+        )?
     };
     let current = safe_open::open_regular_file(root, &core.jar).map_err(invalid)?;
     if before != FileStamp::for_file(&file).map_err(invalid)?
@@ -294,7 +307,16 @@ pub(super) fn read(
     Ok(data)
 }
 
-fn checksum_matches(
+pub(super) fn pinned_names(
+    file: &File,
+    remaining: &mut u64,
+    catalog: CatalogKind,
+) -> Result<Vec<String>, MaterialError> {
+    read_names(file, remaining, None, class::ClassSpec::for_kind(catalog))?
+        .ok_or(MaterialError::NoSource)
+}
+
+pub(super) fn checksum_matches(
     mut file: &File,
     stamp: &FileStamp,
     remaining: &mut u64,
@@ -326,6 +348,7 @@ struct CandidateReader<'a> {
     remaining: u64,
     found: Option<(Data, FileStamp)>,
     checksum: Option<&'a [u8; 32]>,
+    catalog: CatalogKind,
 }
 
 impl CandidateReader<'_> {
@@ -356,8 +379,17 @@ impl CandidateReader<'_> {
         } else {
             Some((self.family, self.version))
         };
-        let names =
-            read_names(&file, &mut self.remaining, api)?.ok_or(MaterialError::InvalidSource)?;
+        let names = read_names(
+            &file,
+            &mut self.remaining,
+            api,
+            class::ClassSpec::for_kind(self.catalog),
+        )?
+        .ok_or(if self.catalog == CatalogKind::Materials {
+            MaterialError::InvalidSource
+        } else {
+            MaterialError::NoSource
+        })?;
         if before
             != FileStamp::for_file(&safe_open::open_regular_file(root, relative).map_err(invalid)?)
                 .map_err(invalid)?
@@ -403,6 +435,7 @@ fn from_api(
     core: &ServerCore,
     declared: Option<&DeclaredLibrary>,
     remaining: u64,
+    catalog: CatalogKind,
 ) -> Result<Data, MaterialError> {
     let version = declared
         .map(|library| library.version.clone())
@@ -416,6 +449,7 @@ fn from_api(
         remaining,
         found: None,
         checksum: declared.map(|library| &library.checksum),
+        catalog,
     };
     reader.consider(
         root,

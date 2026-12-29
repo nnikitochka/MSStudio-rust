@@ -1,6 +1,7 @@
 //! Нативный диалог параметров запуска: три вкладки и независимый черновик.
 use super::{
     Studio,
+    dialog_geometry::{self, DialogResult, Geometry, Preferences},
     modal_action::{self, Fields},
     scroll::IslandScrollArea,
     widgets::{color, section, text_width},
@@ -11,220 +12,255 @@ use crate::{
     theme::metrics,
 };
 use eframe::egui::{
-    self, Align, Frame, Id, Layout, Modal, Rect, ScrollArea, Sense, TextEdit, Ui, pos2, vec2,
+    self, Align, Frame, Layout, Modal, Rect, ScrollArea, Sense, TextEdit, Ui, pos2, vec2,
 };
 use msstudio::projects::{
-    HeapSize, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS, MEMORY_STEP_MB,
-    MIN_MEMORY_MB, MemoryUnit,
+    HeapSize, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS, MEMORY_STEP_MB, MIN_MEMORY_MB,
+    MemoryUnit,
 };
+
+use msstudio::session::DialogWindowKind;
+
+mod header;
+mod java;
+mod java_download;
 
 impl Studio {
     pub(super) fn run_settings_modal(
         &self,
         ui: &mut Ui,
-        model: RunSettingsModel<'_>,
-    ) -> Vec<RunSettingsAction> {
+        mut model: RunSettingsModel<'_>,
+    ) -> DialogResult<RunSettingsAction> {
+        let frozen = model.download.is_some();
+        if frozen {
+            // Состояния каталога/установки принадлежат дочернему окну.
+            // При их смене форма параметров запуска не перестраивается.
+            model.busy = None;
+        }
         let mut actions = Vec::new();
         let t = self.localization;
         let saving = matches!(model.busy, Some(Key::RunSettingsSaving));
-        let editable = model.loaded && model.busy.is_none();
-        let id = Id::unique("server-run-settings");
+        let discovering = model.busy == Some(Key::RunSettingsDiscovering);
+        let editable = model.loaded && (model.busy.is_none() || discovering);
+        let kind = DialogWindowKind::RunSettings;
+        let id = dialog_geometry::dialog_id(kind);
         let target = model.target;
         let stage = id.with((
             target.project,
             target.binding.id(),
             target.binding.revision(),
             target.epoch,
+            target.serial,
             model.tab as u8,
         ));
-        let response = modal_action::show(
-            Modal::new(id).frame(Frame::popup(ui.style()).inner_margin(16)),
-            ui.ctx(),
-            Some(stage),
-            Fields::Preserve,
-            |ui, primary| {
-                ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(280., 560.));
-                ui.spacing_mut().item_spacing = vec2(8., 8.);
-                ui.spacing_mut().interact_size.y = metrics::DIALOG_CONTROL_HEIGHT;
-                ui.spacing_mut().button_padding = vec2(10., 4.);
-                ui.visuals_mut().widgets.inactive.bg_stroke =
-                    egui::Stroke::new(1., color(self.palette.toolbar_border));
-                // In a short effective viewport (large UI scale) the
-                // entire upper section must be scrollable, not just the tab body.
-                let viewport_height = ui.ctx().content_rect().height();
-                let compact = viewport_height < 420.;
-                let content_width = ui.available_width();
-                let mut draw_contents = |ui: &mut Ui| {
-                    ui.label(egui::RichText::new(t.text(Key::RunSettingsTitle)).font(
-                        egui::FontId::new(
-                            15.,
-                            egui::FontFamily::Name("inter-reference-bold".into()),
-                        ),
-                    ));
-                    ui.weak(model.name);
+        let ctx = ui.ctx();
+        let frame = Frame::popup(ui.style()).inner_margin(0);
+        let preferred = self.presentation.dialog_window_geometry(kind);
+        let geometry = Geometry::prepare(
+            ctx,
+            id,
+            Preferences {
+                size: preferred.size,
+                position: preferred.position,
+                sidebar: None,
+            },
+            None,
+            frame.total_margin().sum(),
+        );
+        if !frozen {
+            geometry.suppress_confirmation(ctx);
+        }
+        let modal = Modal::new(id).area(geometry.area(id)).frame(frame);
+        let content = |ui: &mut Ui, primary: &mut modal_action::Primary| {
+            let (rect, _) = ui.allocate_exact_size(geometry.size, Sense::hover());
+            let outer = frame.outer_rect(rect);
+            ui.set_clip_rect(ui.clip_rect().intersect(outer));
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::region(ui, "run.window", rect);
+            let stacked = rect.width() - 32. < 3. * metrics::DIALOG_BUTTON_WIDTH + 16.;
+            let footer_height = 20.
+                + metrics::DIALOG_CONTROL_HEIGHT
+                + if stacked {
+                    metrics::DIALOG_CONTROL_HEIGHT + 8.
+                } else {
+                    0.
+                };
+            let layout = dialog_geometry::chrome(ui, rect, footer_height, &self.palette);
+            let mut header_ui = section(
+                ui,
+                id.with("header"),
+                layout
+                    .header
+                    .shrink2(vec2(16., 0.).min(layout.header.size() / 4.)),
+                Layout::left_to_right(Align::Center),
+            );
+            let badge = header::title_with_build(
+                &mut header_ui,
+                t.text(Key::RunSettingsTitle),
+                model.name,
+                &self.palette,
+            );
+
+            let body_rect = layout
+                .body
+                .shrink2(vec2(16., 8.).min(layout.body.size() / 4.));
+            let mut body = section(ui, id.with("body"), body_rect, Layout::top_down(Align::Min));
+            modal_action::dialog_style(&mut body);
+            let content_width = (body_rect.width() - metrics::SCROLLBAR_WIDTH - 5.).max(1.);
+            let scroll = ScrollArea::vertical()
+                .id_salt(id.with(("body-scroll", model.tab as u8)))
+                .max_height(body_rect.height())
+                .min_scrolled_height(0.)
+                .auto_shrink([false, false])
+                .show_island(&mut body, |ui| {
+                    ui.set_width(content_width);
                     if let Some(key) = model.notice {
                         ui.colored_label(color(self.palette.danger), t.text(key));
                     }
-                    if let Some(key) = model.busy {
+                    if let Some(key) = model.busy.filter(|_| !discovering) {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(t.text(key));
                         });
                     }
                     ui.add_enabled_ui(editable, |ui| {
-                    // Завершить ввод текущей вкладки до перехода на Java:
-                    // её async discovery блокирует следующие действия.
-                    let mut tab_action = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (tab, key) in [(RunSettingsTab::Jvm, Key::RunSettingsJvm), (RunSettingsTab::Program, Key::RunSettingsProgram), (RunSettingsTab::Java, Key::RunSettingsJava)] {
-                            if ui.selectable_label(model.tab == tab, t.text(key)).clicked() && model.tab != tab { tab_action = Some(RunSettingsAction::Tab(tab)); }
+                        // Завершить ввод текущей вкладки до перехода на другую.
+                        let mut tab_action = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (tab, key) in [
+                                (RunSettingsTab::Jvm, Key::RunSettingsJvm),
+                                (RunSettingsTab::Program, Key::RunSettingsProgram),
+                                (RunSettingsTab::Java, Key::RunSettingsJava),
+                            ] {
+                                if ui.selectable_label(model.tab == tab, t.text(key)).clicked()
+                                    && model.tab != tab
+                                {
+                                    tab_action = Some(RunSettingsAction::Tab(tab));
+                                }
+                            }
+                        });
+                        ui.separator();
+                        match model.tab {
+                            RunSettingsTab::Jvm => {
+                                ui.weak(t.text(Key::RunSettingsMemory));
+                                self.heap_adjuster(
+                                    ui,
+                                    HeapKind::Initial,
+                                    model.draft.initial,
+                                    Key::RunSettingsInitial,
+                                    primary,
+                                    &mut actions,
+                                );
+                                self.heap_adjuster(
+                                    ui,
+                                    HeapKind::Maximum,
+                                    model.draft.maximum,
+                                    Key::RunSettingsMaximum,
+                                    primary,
+                                    &mut actions,
+                                );
+                                self.arguments_table(
+                                    ui,
+                                    ArgumentTable::Jvm,
+                                    &model,
+                                    body_rect.height(),
+                                    primary,
+                                    &mut actions,
+                                );
+                            }
+                            RunSettingsTab::Program => self.arguments_table(
+                                ui,
+                                ArgumentTable::Program,
+                                &model,
+                                body_rect.height(),
+                                primary,
+                                &mut actions,
+                            ),
+                            RunSettingsTab::Java => {
+                                self.run_java_settings(ui, &model, primary, &mut actions)
+                            }
+                        }
+                        if let Some(action) = tab_action {
+                            actions.push(action);
                         }
                     });
-                    ui.separator();
-                    let max_body = (ui.ctx().content_rect().height() - 210.).max(100.);
-                    let mut draw_tab = |ui: &mut Ui| match model.tab {
-                        RunSettingsTab::Jvm => {
-                            ui.weak(t.text(Key::RunSettingsMemory));
-                            self.heap_adjuster(ui, HeapKind::Initial, model.draft.initial, Key::RunSettingsInitial, primary, &mut actions);
-                            self.heap_adjuster(ui, HeapKind::Maximum, model.draft.maximum, Key::RunSettingsMaximum, primary, &mut actions);
-                            self.arguments_table(ui, ArgumentTable::Jvm, &model, primary, &mut actions);
-                        }
-                        RunSettingsTab::Program => self.arguments_table(ui, ArgumentTable::Program, &model, primary, &mut actions),
-                        RunSettingsTab::Java => {
-                            ui.label(t.text(Key::RunSettingsJavaHint));
-                            let label = match &model.draft.java {
-                                JavaRuntime::Path => t.text(Key::RunSettingsJavaNone).to_owned(),
-                                JavaRuntime::Local(path) => model.candidates.and_then(|rows| rows.iter().find(|row| row.path == *path)).map_or_else(|| short_java_path(path), |row| format!("{} · {}", row.label, short_java_path(path))),
-                            };
-                            let combo_response = egui::ComboBox::from_id_salt("run-settings-java")
-                                .width(ui.available_width())
-                                .truncate()
-                                .selected_text(&label)
-                                .show_ui(ui, |ui| {
-                                    if ui.selectable_label(matches!(model.draft.java, JavaRuntime::Path), t.text(Key::RunSettingsJavaNone)).clicked() { actions.push(RunSettingsAction::SelectJava(None)); }
-                                    if let Some(candidates) = model.candidates {
-                                        for (index, candidate) in candidates.iter().enumerate() {
-                                            let selected = matches!(&model.draft.java, JavaRuntime::Local(path) if path == &candidate.path);
-                                            if ui.selectable_label(selected, format!("{} · {}", candidate.label, short_java_path(&candidate.path))).on_hover_text(crate::presentation::display_native_path(&candidate.path)).clicked() {
-                                                actions.push(RunSettingsAction::SelectJava(Some(index)));
-                                            }
-                                        }
-                                    }
-                                }).response;
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.combo", &combo_response);
-                            let _ = combo_response;
-                            if let JavaRuntime::Local(path) = &model.draft.java {
-                                ui.add(egui::Label::new(crate::presentation::display_native_path(path)).truncate()).on_hover_text(crate::presentation::display_native_path(path));
-                            }
-                            let add = t.text(Key::RunSettingsAddJava);
-                            let browse = t.text(Key::RunSettingsBrowseJava);
-                            let button_width = |text: &str| {
-                                let font = egui::TextStyle::Button.resolve(ui.style());
-                                let text_width = ui.painter().layout_no_wrap(
-                                    text.to_owned(), font, egui::Color32::WHITE,
-                                ).size().x;
-                                (text_width + 2. * ui.spacing().button_padding.x + 4.)
-                                    .ceil().max(metrics::DIALOG_BUTTON_WIDTH)
-                            };
-                            let add_width = button_width(add);
-                            let browse_width = button_width(browse);
-                            let width = ui.available_width();
-                            let rects = java_path_rects(pos2(0., 0.), width, add_width, browse_width);
-                            let (row, _) = ui.allocate_exact_size(
-                                vec2(width, rects[2].bottom()), Sense::hover(),
-                            );
-                            let [path_rect, add_rect, browse_rect] =
-                                rects.map(|rect| rect.translate(row.min.to_vec2()));
-                            let mut path = model.java_path.to_owned();
-                            let response = section(ui, "java-path", path_rect, Layout::left_to_right(Align::Center))
-                                .add(TextEdit::singleline(&mut path)
-                                    .desired_width(path_rect.width())
-                                    .margin(egui::Margin::symmetric(8, 4))
-                                    .min_size(path_rect.size())
-                                    .hint_text(t.text(Key::RunSettingsJavaPath)).char_limit(MAX_RUN_ROW_BYTES));
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.path", &response);
-                            if response.changed() { actions.push(RunSettingsAction::JavaPath(path.clone())); }
-                            let mut add_ui = section(ui, "java-add", add_rect, Layout::left_to_right(Align::Center));
-                            let (_add_response, add_clicked) = primary.secondary(&mut add_ui, add, std::path::Path::new(&path).is_absolute(), egui::Button::new(add).min_size(add_rect.size()).truncate());
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.add", &_add_response);
-                            if add_clicked {
-                                actions.push(RunSettingsAction::AddJavaPath);
-                            }
-                            let mut browse_ui = section(ui, "java-browse", browse_rect, Layout::left_to_right(Align::Center));
-                            let (_browse_response, browse_clicked) = primary.secondary(&mut browse_ui, browse, true, egui::Button::new(browse).min_size(browse_rect.size()).truncate());
-                            #[cfg(test)]
-                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.browse", &_browse_response);
-                            if browse_clicked {
-                                actions.push(RunSettingsAction::Browse(t.text(Key::RunSettingsChoosingJava)));
-                            }
-                        }
-                    };
-                    if compact {
-                        draw_tab(ui);
-                    } else {
-                        ScrollArea::vertical().id_salt("run-settings-body")
-                            .max_height(max_body).auto_shrink([false, true])
-                            .show_island(ui, draw_tab);
-                    }
-                    if let Some(action) = tab_action { actions.push(action); }
-                });
                     ui.weak(t.text(Key::RunSettingsHint));
-                };
-                if compact {
-                    // Reserve the entire footer and frame padding. The scrollbar
-                    // has its own right gutter so it cannot cover combo arrows.
-                    let max_height = (viewport_height - 90.).max(40.);
-                    let scroll = ScrollArea::vertical()
-                        .id_salt("run-settings-compact")
-                        .max_height(max_height)
-                        .auto_shrink([false, true])
-                        .show_island(ui, |ui| {
-                            ui.set_width((content_width - 12.).max(100.));
-                            draw_contents(ui);
-                        });
+                });
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::scroll(&body, "run.scroll.viewport", &scroll);
+            let _ = scroll;
+
+            let footer_rect = layout
+                .footer
+                .shrink2(vec2(16., 10.).min(layout.footer.size() / 4.));
+            let mut footer = section(
+                ui,
+                id.with("footer"),
+                footer_rect,
+                Layout::top_down(Align::Min),
+            );
+            modal_action::dialog_style(&mut footer);
+            let reset = t.text(Key::RunSettingsReset);
+            let cancel = t.text(Key::RunSettingsCancel);
+            let draw_end = |ui: &mut Ui,
+                            primary: &mut modal_action::Primary,
+                            actions: &mut Vec<RunSettingsAction>| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (_cancel_response, cancel_clicked) =
+                        primary.secondary(ui, cancel, !saving, run_button(cancel));
                     #[cfg(test)]
-                    super::test_support::ui_lab::observe::scroll(
+                    super::test_support::ui_lab::observe::response(
                         ui,
-                        "run.scroll.viewport",
-                        &scroll,
+                        "run.footer.cancel",
+                        &_cancel_response,
                     );
-                    let _ = scroll;
-                } else {
-                    draw_contents(ui);
+                    if cancel_clicked {
+                        actions.push(RunSettingsAction::Cancel);
+                    }
+                    if primary.footer_button(
+                        ui,
+                        t.text(Key::RunSettingsOk),
+                        editable && !discovering && model.can_save,
+                    ) {
+                        actions.push(RunSettingsAction::Save);
+                    }
+                });
+            };
+            if stacked {
+                if primary
+                    .secondary(&mut footer, reset, editable, run_button(reset))
+                    .1
+                {
+                    actions.push(RunSettingsAction::Reset);
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let reset = t.text(Key::RunSettingsReset);
+                draw_end(&mut footer, primary, &mut actions);
+            } else {
+                footer.horizontal(|ui| {
                     if primary.secondary(ui, reset, editable, run_button(reset)).1 {
                         actions.push(RunSettingsAction::Reset);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let cancel = t.text(Key::RunSettingsCancel);
-                        let (_cancel_response, cancel_clicked) =
-                            primary.secondary(ui, cancel, !saving, run_button(cancel));
-                        #[cfg(test)]
-                        super::test_support::ui_lab::observe::response(
-                            ui,
-                            "run.footer.cancel",
-                            &_cancel_response,
-                        );
-                        if cancel_clicked {
-                            actions.push(RunSettingsAction::Cancel);
-                        }
-                        if primary.footer_button(
-                            ui,
-                            t.text(Key::RunSettingsOk),
-                            editable && model.can_save,
-                        ) {
-                            actions.push(RunSettingsAction::Save);
-                        }
-                    });
+                    draw_end(ui, primary, &mut actions);
                 });
-            },
-        );
+            }
+            // Заголовок целиком владеет перетаскиванием, поэтому
+            // подсказка плашки привязана к этому же владельцу ввода.
+            if !frozen
+                && let (Some(badge), Some(grip)) =
+                    (badge, geometry.handles(ui, id, outer, layout.header, None))
+                && grip.hovered()
+                && ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|pointer| badge.contains(pointer))
+            {
+                grip.on_hover_text_at_pointer(model.name);
+            }
+        };
+        if let Some(download) = &model.download {
+            modal_action::show_frozen(modal, ctx, content);
+            return self.java_download_modal(ui, download);
+        }
+        let response = modal_action::show(modal, ctx, Some(stage), Fields::Preserve, content);
         if !saving
             && response.is_top_modal
             && !response.any_popup_open
@@ -235,7 +271,10 @@ impl Studio {
             actions.clear();
             actions.push(RunSettingsAction::Cancel);
         }
-        actions
+        DialogResult {
+            actions,
+            geometry: geometry.window_commit(),
+        }
     }
 
     fn heap_adjuster(
@@ -395,6 +434,7 @@ impl Studio {
         ui: &mut Ui,
         table: ArgumentTable,
         model: &RunSettingsModel<'_>,
+        body_height: f32,
         primary: &mut modal_action::Primary,
         actions: &mut Vec<RunSettingsAction>,
     ) {
@@ -450,8 +490,7 @@ impl Studio {
                     });
                     ui.separator();
                     let row_height = metrics::DIALOG_CONTROL_HEIGHT;
-                    let height =
-                        argument_table_height(rows.len(), ui.ctx().content_rect().height());
+                    let height = argument_table_height(rows.len(), body_height);
                     ScrollArea::vertical()
                         .content_margin(super::scroll::panel_bottom_margin())
                         .id_salt("args-scroll")
@@ -577,23 +616,6 @@ fn java_path_rects(origin: egui::Pos2, width: f32, add: f32, browse: f32) -> [Re
     }
 }
 
-fn short_java_path(path: &std::path::Path) -> String {
-    let path = crate::presentation::display_native_path(path);
-    const MAX: usize = 48;
-    if path.chars().count() <= MAX {
-        return path;
-    }
-    let suffix: String = path
-        .chars()
-        .rev()
-        .take(MAX - 1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("…{suffix}")
-}
-
 fn run_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(label).min_size(vec2(
         metrics::DIALOG_BUTTON_WIDTH,
@@ -601,10 +623,10 @@ fn run_button(label: &str) -> egui::Button<'_> {
     ))
 }
 
-fn argument_table_height(rows: usize, window_height: f32) -> f32 {
+fn argument_table_height(rows: usize, body_height: f32) -> f32 {
     let row = metrics::DIALOG_CONTROL_HEIGHT;
     let desired = rows.clamp(2, 6) as f32 * row;
-    desired.min((window_height - 280.).max(2. * row))
+    desired.min(body_height.max(2. * row))
 }
 
 #[cfg(test)]
@@ -691,6 +713,6 @@ mod tests {
         assert_eq!(argument_table_height(0, 760.), 2. * row);
         assert_eq!(argument_table_height(3, 760.), 3. * row);
         assert_eq!(argument_table_height(32, 760.), 6. * row);
-        assert!(argument_table_height(32, 420.) < 6. * row);
+        assert!(argument_table_height(32, 120.) < 6. * row);
     }
 }

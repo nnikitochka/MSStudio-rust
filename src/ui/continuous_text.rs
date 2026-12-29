@@ -1,5 +1,6 @@
 //! Continuous read-only view over one bounded, stamp-verified byte window.
 //! No file access, speculative parsing, all-file index or scrolling timer.
+use crate::ui::keymap;
 use crate::{
     localization::Key,
     presentation::{Action, DisplayLogPage, LargePageAction, LogByteMap},
@@ -19,6 +20,7 @@ use eframe::egui::{
     text::CCursor,
     vec2,
 };
+use msstudio::keymap::ActionId;
 use msstudio::projects::{LARGE_WINDOW_KEEP_BYTES, LARGE_WINDOW_KEEP_LINES, LargeTextPage};
 use std::{
     ops::Range,
@@ -783,24 +785,15 @@ pub(super) fn show(
     }
     // True document beginning/end, not just the loaded page's local EOF.
     if enabled && active && ui.ctx().memory(|m| m.has_focus(widget)) {
+        let bindings = keymap::active(ui.ctx());
         let mut seek = None;
         ui.input_mut(|input| {
             input.events.retain(|event| {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                    && modifiers.command
-                    && !modifiers.alt
-                    && !modifiers.shift
-                {
-                    match key {
-                        egui::Key::Home => seek = Some(0),
-                        egui::Key::End => seek = Some(page.total),
-                        _ => return true,
-                    };
+                if bindings.matches(ActionId::DocumentStart, event) {
+                    seek = Some(0);
+                    false
+                } else if bindings.matches(ActionId::DocumentEnd, event) {
+                    seek = Some(page.total);
                     false
                 } else {
                     true

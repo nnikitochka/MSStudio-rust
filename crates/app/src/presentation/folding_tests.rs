@@ -325,6 +325,88 @@ fn menu_folds_real_regions_without_editing_each_supported_format() {
 }
 
 #[test]
+fn yaml_fold_commands_keep_proven_regions_usable_around_error() {
+    use crate::{
+        localization::Key,
+        presentation::{EditorMenuEntry, EditorMenuIntent, EditorPopupOwner},
+    };
+    let source = "before:\n  items:\n    - one\n    - two\nbroken:\n  msg: 'first\n  continuation\n  last'\nafter:\n  items:\n    - three\n    - four\n";
+    let mut state = Presentation::default();
+    let id = FileId::ServerProperties;
+    assert!(state.workspace.insert_loaded(
+        id,
+        LoadedDocument::new(source.into(), Ok(None), Path::new("probe.yml"))
+    ));
+    assert!(state.model().editor.syntax().unwrap().errors > 0);
+    let original = state.model().editor.document.unwrap();
+    let ranges: Vec<_> = original
+        .folding
+        .as_ref()
+        .unwrap()
+        .index
+        .regions()
+        .iter()
+        .map(|region| region.range())
+        .collect();
+    assert_eq!(ranges.len(), 4);
+    let command = |entries: &[EditorMenuEntry], key: Key| {
+        entries
+            .iter()
+            .find_map(|entry| match entry {
+                EditorMenuEntry::Command {
+                    label,
+                    intent: EditorMenuIntent::Dispatch(action),
+                    enabled: true,
+                    ..
+                } if *label == key => Some(*action),
+                _ => None,
+            })
+            .expect("доступна команда для достоверной секции")
+    };
+    for range in ranges {
+        let document = state.model().editor.document.unwrap();
+        let owner = EditorPopupOwner::from_document(&document).unwrap();
+        let entries = state.editor_popup_entries(&document, owner, false, Some(&range));
+        assert_eq!(
+            state.dispatch(command(&entries, Key::FoldCollapse)),
+            Effect::Changed
+        );
+        let collapsed = state.model().editor.document.unwrap();
+        assert!(
+            collapsed
+                .folding
+                .as_ref()
+                .unwrap()
+                .projection
+                .effective_regions()
+                .any(|region| region.range() == range)
+        );
+        let entries = state.editor_popup_entries(&collapsed, owner, false, Some(&range));
+        assert_eq!(
+            state.dispatch(command(&entries, Key::FoldExpand)),
+            Effect::Changed
+        );
+        assert_eq!(
+            state
+                .model()
+                .editor
+                .document
+                .unwrap()
+                .folding
+                .unwrap()
+                .projection
+                .effective_regions()
+                .count(),
+            0
+        );
+        assert!(state.model().editor.syntax().unwrap().errors > 0);
+    }
+    let after = state.model().editor.document.unwrap();
+    assert!(after.document.text.same_identity(&original.document.text));
+    assert!(state.next_save(Instant::now(), true).0.is_none());
+}
+
+#[test]
 fn menu_has_direct_fold_commands_and_only_useful_global_collapse() {
     use crate::{
         localization::Key,

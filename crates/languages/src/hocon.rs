@@ -1,16 +1,123 @@
-//! Локальный анализ синтаксиса HOCON без чтения include и разрешения подстановок.
+//! Локальный анализ HOCON без чтения include и вычисления подстановок.
 
 mod grammar;
 mod lexer;
+mod material;
+mod path;
+mod references;
 
-use std::time::Instant;
+pub use material::material_value_context;
+pub use references::{ReferenceTarget, resolver};
+
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use crate::syntax::{
     Analysis, Diagnostic, Highlight, HighlightError, MAX_HIGHLIGHTS, MAX_SOURCE_BYTES,
     PHASE_BUDGET, Structure, disjoint_ranges,
 };
 
-pub type HoconAnalysis = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
+type Syntax = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
+
+#[derive(Debug, Default)]
+pub struct HoconAnalysis {
+    syntax: Syntax,
+    references: Vec<ReferenceTarget>,
+    dependencies: Vec<PathBuf>,
+    needs_graph: bool,
+    has_declarations: bool,
+}
+
+impl std::ops::Deref for HoconAnalysis {
+    type Target = Syntax;
+
+    fn deref(&self) -> &Self::Target {
+        &self.syntax
+    }
+}
+
+impl std::ops::DerefMut for HoconAnalysis {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.syntax
+    }
+}
+
+impl HoconAnalysis {
+    pub fn reference_targets(&self) -> &[ReferenceTarget] {
+        &self.references
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.syntax.bytes()
+            + self.references.capacity() * size_of::<ReferenceTarget>()
+            + self.dependencies.capacity() * size_of::<PathBuf>()
+            + self
+                .dependencies
+                .iter()
+                .map(|path| path.capacity())
+                .sum::<usize>()
+    }
+
+    /// Синтаксически подтверждены и импорты, и подстановки.
+    pub fn needs_graph(&self) -> bool {
+        self.needs_graph
+    }
+
+    /// Есть доступное по пути объявление в грамматически корректном документе.
+    pub fn has_declarations(&self) -> bool {
+        self.has_declarations
+    }
+
+    /// Проверенные и запрошенные локальные зависимости в рамках корня сборки.
+    pub fn dependencies(&self) -> &[PathBuf] {
+        &self.dependencies
+    }
+
+    /// None означает объявление в том же снимке документа.
+    pub fn reference_document(&self, target: &ReferenceTarget) -> Option<&Path> {
+        usize::from(target.document())
+            .checked_sub(1)
+            .and_then(|i| self.dependencies.get(i))
+            .map(PathBuf::as_path)
+    }
+
+    pub fn project_visuals(&self, before: &str, after: &str) -> Option<Self> {
+        use HoconHighlightKind as H;
+        self.syntax
+            .project_highlights_with_visuals(
+                before,
+                after,
+                |kind| {
+                    matches!(
+                        kind,
+                        H::Key
+                            | H::String
+                            | H::Number
+                            | H::Comment
+                            | H::Substitution
+                            | H::UnresolvedSubstitution
+                    )
+                },
+                |kind| match kind {
+                    H::InvalidEscape => H::Escape,
+                    H::UnresolvedSubstitution => H::Substitution,
+                    _ => kind,
+                },
+                H::Number,
+                |_| false,
+            )
+            .map(|syntax| Self {
+                syntax,
+                references: Vec::new(),
+                dependencies: Vec::new(),
+                needs_graph: false,
+                has_declarations: false,
+            })
+    }
+}
+
 pub type HoconHighlight = Highlight<HoconHighlightKind>;
 pub type HoconDiagnostic = Diagnostic<HoconDiagnosticKind>;
 
@@ -24,6 +131,7 @@ pub enum HoconHighlightKind {
     Escape,
     InvalidEscape,
     Substitution,
+    UnresolvedSubstitution,
     Include,
     Punctuation,
 }
@@ -32,6 +140,7 @@ pub enum HoconHighlightKind {
 pub enum HoconDiagnosticKind {
     Syntax,
     InvalidEscape,
+    UnresolvedReference,
     ResourceLimit,
     Unavailable,
 }
@@ -67,6 +176,10 @@ pub enum HoconDiagnosticReason {
 /// Проверяет единственный снимок текста, не создавая дерево значений. Никаких
 /// операций с окружением, другими файлами или сетью, даже для include.
 pub fn analyze(source: &str) -> HoconAnalysis {
+    analyze_with(source, None)
+}
+
+fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAnalysis {
     if source.len() > MAX_SOURCE_BYTES {
         return limited();
     }
@@ -74,27 +187,20 @@ pub fn analyze(source: &str) -> HoconAnalysis {
     let Ok(mut lexical) = lexer::scan(source, deadline) else {
         return limited();
     };
-    let parsed = grammar::check(source, &mut lexical.tokens, deadline);
-    if matches!(parsed, Err(grammar::Failure::Limit)) {
+    let Ok(parsed) = grammar::check(source, &mut lexical.tokens, deadline, None) else {
         return limited();
-    }
+    };
 
     let mut result = HoconAnalysis::default();
     // Лексическая ошибка имеет более точную позицию, например внутри строки.
     // Показываем первую ошибку, а не вторичные последствия её восстановления.
-    let (ranges, folds, failure) = match parsed {
-        Ok(parsed) => (parsed.ranges, Some(parsed.folds), None),
-        Err(failure) => (Vec::new(), None, Some(failure)),
-    };
-    let diagnostic = match (lexical.error, failure) {
-        (Some(lexical), Some(grammar::Failure::Syntax(grammar)))
-            if grammar.range.start < lexical.range.start =>
-        {
+    let complete = lexical.error.is_none() && parsed.error.is_none();
+    let diagnostic = match (lexical.error, parsed.error) {
+        (Some(lexical), Some(grammar)) if grammar.range.start < lexical.range.start => {
             Some(grammar)
         }
         (Some(lexical), _) => Some(lexical),
-        (None, Some(grammar::Failure::Syntax(grammar))) => Some(grammar),
-        (None, _) => None,
+        (None, grammar) => grammar,
     };
     if let Some(error) = diagnostic {
         result.diagnostics.push(error);
@@ -121,6 +227,41 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         };
         Some((offset, symbol))
     }));
+    // Лексер отмечает все неправильные токены, хотя диагностика показывает
+    // только первый. Ни одна содержащая такой токен область не скрывается.
+    let invalid: Vec<_> = lexical
+        .tokens
+        .iter()
+        .filter(|token| !token.valid)
+        .map(|token| token.range())
+        .chain(parsed.recovered)
+        .collect();
+    let graph_start = Instant::now();
+    result.has_declarations = complete && parsed.has_declarations;
+    let references = complete
+        .then(|| {
+            let local = parsed.references?;
+            result.needs_graph = local.needs_graph();
+            if let Some(input) = graph.as_mut() {
+                resolver::resolve(
+                    input,
+                    local,
+                    source,
+                    &lexical.tokens,
+                    deadline,
+                    &mut result.dependencies,
+                )
+            } else {
+                local.finish(source, &lexical.tokens, deadline)
+            }
+        })
+        .flatten();
+    let graph_limited = graph.is_some() && result.needs_graph && references.is_none();
+    let deadline = if graph.is_some() && result.needs_graph {
+        deadline + graph_start.elapsed()
+    } else {
+        deadline
+    };
     for token in lexical.tokens {
         if let Some(kind) = token.style {
             if lexical.spans.len() == MAX_HIGHLIGHTS {
@@ -132,12 +273,17 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             });
         }
     }
-    result.structure = Structure::from_ranges(ranges);
-    if result.diagnostics.is_empty()
-        && let Some(folds) = folds
-    {
-        result.structure.set_folds(folds.finish(source));
-    }
+    result.structure = Structure::from_inspected_ranges(parsed.ranges, complete);
+    result.structure.mark_lists(parsed.lists);
+    result.structure.mark_literals(parsed.literals);
+    result.structure.set_folds(parsed.folds.finish(source));
+    result.exclude_folds_at_ranges(source, invalid);
+    result.exclude_diagnosed_folds(source, |kind| {
+        matches!(
+            kind,
+            HoconDiagnosticKind::Syntax | HoconDiagnosticKind::InvalidEscape
+        )
+    });
     result.structure.set_escapes(
         lexical
             .spans
@@ -150,6 +296,16 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             })
             .map(|span| span.range.clone()),
     );
+    if let Some((_, diagnostics)) = &references
+        && lexical.spans.len() + diagnostics.len() <= MAX_HIGHLIGHTS
+    {
+        lexical
+            .spans
+            .extend(diagnostics.iter().map(|diagnostic| HoconHighlight {
+                range: diagnostic.range.clone(),
+                kind: HoconHighlightKind::UnresolvedSubstitution,
+            }));
+    }
     match disjoint_ranges(&lexical.spans, priority) {
         Ok(spans) if Instant::now() < deadline => result.highlights = spans,
         Ok(_) | Err(HighlightError::ResourceLimit) => return limited(),
@@ -165,11 +321,25 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             );
         }
     }
+    if result.diagnostics.is_empty() {
+        result.set_numeric_values(parsed.numbers);
+        if let Some((targets, diagnostics)) = references {
+            result.references = targets;
+            result.diagnostics.extend(diagnostics);
+        } else if graph_limited {
+            result.diagnostics.push(HoconDiagnostic {
+                kind: HoconDiagnosticKind::ResourceLimit,
+                range: 0..0,
+                reason: None,
+            });
+        }
+    }
     result
 }
 
 fn priority(kind: HoconHighlightKind) -> u8 {
     match kind {
+        HoconHighlightKind::UnresolvedSubstitution => 4,
         HoconHighlightKind::InvalidEscape => 3,
         HoconHighlightKind::Escape => 2,
         _ => 1,
@@ -177,14 +347,13 @@ fn priority(kind: HoconHighlightKind) -> u8 {
 }
 
 fn limited() -> HoconAnalysis {
-    HoconAnalysis {
-        diagnostics: vec![HoconDiagnostic {
-            range: 0..0,
-            kind: HoconDiagnosticKind::ResourceLimit,
-            reason: None,
-        }],
-        ..HoconAnalysis::default()
-    }
+    let mut result = HoconAnalysis::default();
+    result.diagnostics.push(HoconDiagnostic {
+        range: 0..0,
+        kind: HoconDiagnosticKind::ResourceLimit,
+        reason: None,
+    });
+    result
 }
 
 #[cfg(test)]

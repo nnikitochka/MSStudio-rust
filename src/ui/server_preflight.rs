@@ -1,25 +1,34 @@
 //! Один запуск, один снимок диагностики, одна модаль. UI не читает ОС.
-use eframe::egui::{Id, Modal, Ui};
+use eframe::egui::{Frame, Id, Ui};
 use msstudio::{
     projects::{
-        Check, LaunchWarning, ProcessIdentity, ProcessOwner, ServerLaunch, ServerPreflight,
+        Check, LaunchWarning, PluginLoadPhase, ProcessIdentity, ProcessOwner, ServerLaunch,
+        ServerPreflight,
     },
     terminal::TabId,
 };
 
 use super::{Studio, modal_action};
-use crate::{localization::Key, presentation::NotificationSource};
+use crate::{
+    localization::{Key, Localization},
+    presentation::NotificationSource,
+};
+use msstudio_projects::plugin_graph::{GraphIssueKind, PluginIssueReport};
+
+const PLUGIN_ISSUES_PER_PAGE: usize = 16;
 
 struct Pending {
     id: u64,
     launch: ServerLaunch,
     previous: Option<TabId>,
     owned_processes: Vec<(ProcessIdentity, TabId)>,
+    check_plugins: bool,
 }
 
 struct Conflict {
     pending: Pending,
     result: ServerPreflight,
+    plugin_page: usize,
 }
 
 #[derive(Default)]
@@ -63,6 +72,7 @@ enum Choice {
     Config,
     WorldConfig,
     Console(TabId),
+    PluginPage(usize),
     Cancel,
 }
 
@@ -90,6 +100,7 @@ impl Studio {
             .is_some_and(|pending| !allowed || !self.preflight_matches(pending))
         {
             self.server_preflight.pending = None;
+            self.project_io.cancel_server_preflight();
             context.request_repaint();
         }
         if self
@@ -108,7 +119,7 @@ impl Studio {
         context: &eframe::egui::Context,
         launch: ServerLaunch,
     ) -> bool {
-        self.submit_preflight_with_warning(context, launch, LaunchWarning::default())
+        self.submit_preflight_with_warning(context, launch, LaunchWarning::default(), false)
     }
 
     fn submit_preflight_with_warning(
@@ -116,6 +127,7 @@ impl Studio {
         context: &eframe::egui::Context,
         launch: ServerLaunch,
         approval: LaunchWarning,
+        recheck_plugins: bool,
     ) -> bool {
         if !self.preflight_allowed(context)
             || self.server_preflight.checking()
@@ -134,10 +146,18 @@ impl Studio {
             return false;
         };
         let owned_processes = self.terminal.server_processes().collect();
-        if !self
-            .project_io
-            .submit_server_preflight(&self.io_host, id, launch, approval)
-        {
+        // Продолжение/Retry не теряет уже проверяемый этап, даже если watcher
+        // ещё не опубликовал свежий снимок после внешнего изменения плагинов.
+        let check_plugins = recheck_plugins
+            || approval.plugins.is_some()
+            || self.presentation.has_known_launch_plugins(&current);
+        if !self.project_io.submit_server_preflight(
+            &self.io_host,
+            id,
+            launch,
+            approval,
+            check_plugins,
+        ) {
             return false;
         }
         self.server_preflight.pending = Some(Pending {
@@ -145,6 +165,7 @@ impl Studio {
             launch: *current,
             previous,
             owned_processes,
+            check_plugins,
         });
         context.request_repaint();
         true
@@ -181,7 +202,11 @@ impl Studio {
                         Key::ServerPreflightWorldNotice,
                     );
                 }
-                self.server_preflight.conflict = Some(Conflict { pending, result });
+                self.server_preflight.conflict = Some(Conflict {
+                    pending,
+                    result,
+                    plugin_page: 0,
+                });
             }
             Ok(_) => {
                 if self.terminal.start_server(
@@ -220,23 +245,32 @@ impl Studio {
         let context = ui.ctx();
         let l = self.localization;
         let possible = !conflict.result.blocked() && conflict.result.needs_input();
-        let modal = Modal::new(Id::unique("server-launch-conflict"));
-        let response = modal_action::show(
-            modal,
+        let plugin_report = match &conflict.result.plugins {
+            Check::Possible(report) => Some(report.as_ref()),
+            _ => None,
+        };
+        let response = modal_action::bounded::Dialog {
+            id: Id::unique("server-launch-conflict"),
+            frame: Frame::popup(ui.style()),
+            width: 440.,
+            title: l.text(if plugin_report.is_some() {
+                Key::ServerPreflightPluginsTitle
+            } else if possible {
+                Key::ServerPreflightPossibleTitle
+            } else {
+                Key::ServerPreflightTitle
+            }),
+            actions: [
+                Some((Choice::Cancel, l.text(Key::TerminalCancel))),
+                possible.then(|| (Choice::Continue, l.text(Key::ServerPreflightContinue))),
+                Some((Choice::Retry, l.text(Key::ServerPreflightRetry))),
+            ],
+            default: Some(2),
+        }
+        .show(
             context,
             Some(Id::unique(("server-launch-retry", conflict.pending.id))),
-            modal_action::Fields::Preserve,
             |ui, primary| {
-                modal_action::dialog_style(ui);
-                ui.set_width(440.0);
-                modal_action::title(
-                    ui,
-                    l.text(if possible {
-                        Key::ServerPreflightPossibleTitle
-                    } else {
-                        Key::ServerPreflightTitle
-                    }),
-                );
                 let mut choice = None;
                 if let Check::Conflict(tcp) | Check::Possible(tcp) = &conflict.result.tcp {
                     ui.label(format!(
@@ -281,6 +315,9 @@ impl Studio {
                         choice = Some(Choice::Console(tab));
                     }
                 }
+                if let Some(report) = plugin_report {
+                    return plugin_warning(ui, primary, l, report, conflict.plugin_page);
+                }
                 if conflict.result.config.is_some()
                     && primary.secondary_button(ui, l.text(Key::ServerPreflightConfig), true)
                 {
@@ -295,19 +332,6 @@ impl Studio {
                 {
                     choice = Some(Choice::WorldConfig);
                 }
-                modal_action::footer(ui, |ui| {
-                    if primary.secondary_button(ui, l.text(Key::TerminalCancel), true) {
-                        choice = Some(Choice::Cancel);
-                    }
-                    if possible
-                        && primary.secondary_button(ui, l.text(Key::ServerPreflightContinue), true)
-                    {
-                        choice = Some(Choice::Continue);
-                    }
-                    if primary.footer_button(ui, l.text(Key::ServerPreflightRetry), true) {
-                        choice = Some(Choice::Retry);
-                    }
-                });
                 choice
             },
         );
@@ -317,6 +341,13 @@ impl Studio {
         let Some(choice) = choice else {
             return;
         };
+        if let Choice::PluginPage(page) = choice {
+            if let Some(conflict) = &mut self.server_preflight.conflict {
+                conflict.plugin_page = page;
+            }
+            context.request_repaint();
+            return;
+        }
         let Some(conflict) = self.server_preflight.conflict.take() else {
             return;
         };
@@ -326,6 +357,7 @@ impl Studio {
                     context,
                     conflict.pending.launch,
                     conflict.result.acknowledged(),
+                    conflict.pending.check_plugins,
                 ) {
                     self.presentation.session_notice(Key::ServerPreflightFailed);
                 }
@@ -336,6 +368,7 @@ impl Studio {
                         context,
                         conflict.pending.launch,
                         approval,
+                        conflict.pending.check_plugins,
                     )
                 {
                     self.presentation.session_notice(Key::ServerPreflightFailed);
@@ -360,6 +393,7 @@ impl Studio {
                 }
             }
             Choice::Cancel => {}
+            Choice::PluginPage(_) => unreachable!("страница не закрывает диалог"),
         }
         context.request_repaint();
     }
@@ -403,6 +437,71 @@ impl Studio {
     }
 }
 
+fn plugin_warning(
+    ui: &mut Ui,
+    primary: &mut modal_action::Primary,
+    l: Localization,
+    report: &PluginIssueReport,
+    page: usize,
+) -> Option<Choice> {
+    ui.label(l.text(Key::ServerPreflightPluginsHelp));
+    if !report.complete {
+        ui.label(l.text(Key::ServerPreflightPluginsIncomplete));
+    }
+    let count = report.issues.len();
+    let pages = count.div_ceil(PLUGIN_ISSUES_PER_PAGE).max(1);
+    let page = page.min(pages - 1);
+    let start = page * PLUGIN_ISSUES_PER_PAGE;
+    let end = (start + PLUGIN_ISSUES_PER_PAGE).min(count);
+    // Даже у патологической сборки число рисуемых строк ограничено.
+    // Кнопки повторной проверки и запуска остаются закреплены за пределами списка.
+    let mut choice = None;
+    if pages > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{}–{} / {count}", start + 1, end));
+            if primary.secondary_button(ui, l.text(Key::ServerPreflightPluginPrevious), page > 0) {
+                choice = Some(Choice::PluginPage(page.saturating_sub(1)));
+            }
+            if primary.secondary_button(
+                ui,
+                l.text(Key::ServerPreflightPluginNext),
+                page + 1 < pages,
+            ) {
+                choice = Some(Choice::PluginPage(page + 1));
+            }
+        });
+    }
+    for issue in &report.issues[start..end] {
+        let description = l.text(match issue.kind {
+            GraphIssueKind::MissingRequired => Key::ServerPreflightPluginMissing,
+            GraphIssueKind::DisabledRequired => Key::ServerPreflightPluginDisabled,
+            GraphIssueKind::AmbiguousRequired => Key::ServerPreflightPluginAmbiguous,
+            GraphIssueKind::UnknownRequired => Key::ServerPreflightPluginUnknown,
+            GraphIssueKind::MissingBootstrapProvider => Key::ServerPreflightPluginBootstrapProvider,
+            GraphIssueKind::LegacyHardCycle => Key::ServerPreflightPluginLegacyCycle,
+            GraphIssueKind::PaperOrderCycle => Key::ServerPreflightPluginOrderCycle,
+            GraphIssueKind::PaperOptionalOrderCycle => Key::ServerPreflightPluginOptionalCycle,
+            GraphIssueKind::HardDependencyCycle => Key::ServerPreflightPluginPresenceCycle,
+        });
+        let phase = issue.phase.map(|phase| {
+            l.text(match phase {
+                PluginLoadPhase::Bootstrap => Key::ServerPreflightPluginBootstrap,
+                PluginLoadPhase::Server => Key::ServerPreflightPluginServer,
+            })
+        });
+        let line = if let Some(phase) = phase {
+            format!(
+                "{} → {}: {description} ({phase})",
+                issue.source, issue.target
+            )
+        } else {
+            format!("{} → {}: {description}", issue.source, issue.target)
+        };
+        ui.label(line);
+    }
+    choice
+}
+
 #[cfg(test)]
 mod tests {
     use msstudio::projects::{Project, ServerCore};
@@ -437,6 +536,7 @@ mod tests {
             launch: launch(),
             previous: None,
             owned_processes: Vec::new(),
+            check_plugins: false,
         });
         assert!(flow.finish(stale).is_none());
         assert_eq!(flow.finish(current).unwrap().id, current);

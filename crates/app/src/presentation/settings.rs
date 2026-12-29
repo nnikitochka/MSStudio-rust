@@ -1,7 +1,10 @@
 //! Настройки приложения: черновик, поиск и подтверждение отделены от UI.
 use std::path::PathBuf;
 
-use super::{Effect, NotificationSource, Presentation};
+use super::{
+    Effect, NotificationSource, Presentation,
+    settings_storage::{StorageSettingsModel, StorageState},
+};
 use crate::domain::appearance::{
     AppearanceScale, AppearanceSettings, ColorPreviewFont, ColorPreviewSettings, InterfaceFont,
     MonoFont,
@@ -9,6 +12,11 @@ use crate::domain::appearance::{
 use crate::extensions::InstalledExtension;
 use crate::localization::{Key, Localization};
 use msstudio_extensions::DisabledExtensions;
+use msstudio_projects::cache_storage::CacheKind;
+use msstudio_projects::{
+    keymap::{ActionId, Binding, Keymap, KeymapIssue, Platform},
+    session::{SettingsSidebarWidth, SettingsWindowPosition, SettingsWindowSize},
+};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -16,6 +24,8 @@ pub enum SettingsPage {
     Appearance,
     ColorPreview,
     Extensions,
+    Keymap,
+    Storage,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +51,11 @@ pub(super) struct SettingsState {
     pub(super) color_preview: ColorPreviewSettings,
     pub(super) extensions: Vec<InstalledExtension>,
     pub(super) disabled_extensions: DisabledExtensions,
+    pub(super) keymap: Keymap,
+    pub(super) window_size: SettingsWindowSize,
+    pub(super) window_position: SettingsWindowPosition,
+    pub(super) sidebar_width: Option<SettingsSidebarWidth>,
+    pub(super) storage: StorageState,
     resource: ColorPreviewResource,
     next_picker: u64,
     dialog: Option<Dialog>,
@@ -50,6 +65,8 @@ struct Dialog {
     draft: AppearanceSettings,
     color_draft: ColorPreviewSettings,
     extension_draft: DisabledExtensions,
+    keymap_draft: Keymap,
+    keymap_issue: Option<KeymapIssue>,
     page: SettingsPage,
     pending_picker: Option<u64>,
     custom_font_error: bool,
@@ -58,6 +75,9 @@ struct Dialog {
 }
 
 pub struct SettingsModel<'a> {
+    pub window_size: SettingsWindowSize,
+    pub window_position: SettingsWindowPosition,
+    pub sidebar_width: Option<SettingsSidebarWidth>,
     pub query: &'a str,
     pub draft: AppearanceSettings,
     pub color_draft: &'a ColorPreviewSettings,
@@ -68,6 +88,11 @@ pub struct SettingsModel<'a> {
     pub matches_extensions: bool,
     pub extensions: &'a [InstalledExtension],
     pub extension_draft: &'a DisabledExtensions,
+    pub keymap_draft: &'a Keymap,
+    pub keymap_issue: Option<KeymapIssue>,
+    pub matches_keymap: bool,
+    pub matches_storage: bool,
+    pub storage: StorageSettingsModel<'a>,
     pub extensions_restart_required: bool,
     pub minecraft_version: Option<&'a str>,
     pub minecraft_font_status: ColorPreviewResourceStatus,
@@ -77,6 +102,11 @@ pub struct SettingsModel<'a> {
 }
 
 pub enum SettingsAction {
+    WindowGeometry {
+        size: SettingsWindowSize,
+        position: SettingsWindowPosition,
+    },
+    ResizeSidebar(SettingsSidebarWidth),
     Search(String),
     SearchFocused,
     ResetSearch,
@@ -85,13 +115,39 @@ pub enum SettingsAction {
     Scale(AppearanceScale),
     EditorScale(AppearanceScale),
     HighlightSelectionOccurrences(bool),
+    GroupNumericLiterals(bool),
+    HoconUsageLenses(bool),
+    CodeVision(bool),
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
-    ExtensionEnabled { id: String, enabled: bool },
+    ExtensionEnabled {
+        id: String,
+        enabled: bool,
+    },
+    KeymapAssign {
+        action: ActionId,
+        binding: Binding,
+        platform: Platform,
+    },
+    KeymapUnbind {
+        action: ActionId,
+        platform: Platform,
+    },
+    KeymapReset {
+        action: ActionId,
+        platform: Platform,
+    },
+    KeymapResetAll,
     ColorPreviewFont(ColorPreviewFont),
     ChooseColorPreviewFont,
     DownloadMinecraftFonts,
+    StorageRefresh,
+    StorageClear(CacheKind),
+    StorageClearAll,
+    StorageConfirmClear,
+    StorageCancelClear,
+    StorageCancelOperation,
     Apply,
     Ok,
     Cancel,
@@ -106,6 +162,9 @@ const APPEARANCE_KEYS: &[Key] = &[
     Key::SettingsScale,
     Key::SettingsEditorScale,
     Key::SettingsHighlightSelectionOccurrences,
+    Key::SettingsGroupNumericLiterals,
+    Key::CodeVisionSettingsToggle,
+    Key::CodeVisionGlobalToggle,
     Key::SettingsThemeValue,
     Key::SettingsLanguageValue,
     Key::SettingsInter,
@@ -126,6 +185,23 @@ const COLOR_PREVIEW_KEYS: &[Key] = &[
     Key::SettingsColorFontChoose,
 ];
 
+const STORAGE_KEYS: &[Key] = &[
+    Key::SettingsStorage,
+    Key::SettingsStorageSounds,
+    Key::SettingsStorageMetadata,
+    Key::SettingsStorageFonts,
+    Key::SettingsStorageJavaCatalog,
+    Key::SettingsStorageLogDurations,
+    Key::SettingsStorageSession,
+    Key::SettingsStorageProjects,
+    Key::SettingsStorageExtensions,
+    Key::SettingsStorageRecovery,
+    Key::SettingsStorageDiagnostics,
+    Key::SettingsStorageManagedJava,
+    Key::SettingsStorageClear,
+    Key::SettingsStorageCacheTotal,
+];
+
 const EXTENSION_KEYS: &[Key] = &[
     Key::SettingsExtensions,
     Key::SettingsExtensionsEnabled,
@@ -140,7 +216,24 @@ fn matches(query: &str, localization: Localization, keys: &[Key]) -> bool {
             .any(|key| localization.text(*key).to_lowercase().contains(query))
 }
 
+fn keymap_result(dialog: &mut Dialog, result: Result<bool, KeymapIssue>) -> Effect {
+    let (changed, issue) = match result {
+        Ok(changed) => (changed, None),
+        Err(issue) => (false, Some(issue)),
+    };
+    if changed || dialog.keymap_issue != issue {
+        dialog.keymap_issue = issue;
+        Effect::Changed
+    } else {
+        Effect::None
+    }
+}
+
 impl Presentation {
+    pub fn keymap(&self) -> &Keymap {
+        &self.settings.keymap
+    }
+
     pub fn appearance(&self) -> AppearanceSettings {
         self.settings.current
     }
@@ -217,6 +310,8 @@ impl Presentation {
             draft: self.settings.current,
             color_draft: self.settings.color_preview.clone(),
             extension_draft: self.settings.disabled_extensions.clone(),
+            keymap_draft: self.settings.keymap.clone(),
+            keymap_issue: None,
             page: SettingsPage::Appearance,
             pending_picker: None,
             custom_font_error: false,
@@ -236,10 +331,15 @@ impl Presentation {
                 entry.id.to_lowercase().contains(&query)
                     || entry.target.to_lowercase().contains(&query)
             });
+        let matches_keymap = matches(&query, self.localization, &[Key::SettingsKeymap])
+            || (!query.is_empty() && "keymap".contains(&query));
+        let matches_storage = matches(&query, self.localization, STORAGE_KEYS);
         let pages = [
             (SettingsPage::Appearance, matches_appearance),
             (SettingsPage::ColorPreview, matches_color_preview),
             (SettingsPage::Extensions, matches_extensions),
+            (SettingsPage::Keymap, matches_keymap),
+            (SettingsPage::Storage, matches_storage),
         ];
         let page = pages
             .iter()
@@ -247,18 +347,27 @@ impl Presentation {
             .or_else(|| pages.iter().find(|(_, visible)| *visible))
             .map(|(page, _)| *page);
         Some(SettingsModel {
+            window_size: self.settings.window_size,
+            window_position: self.settings.window_position,
+            sidebar_width: self.settings.sidebar_width,
             query: &dialog.query,
             draft: dialog.draft,
             color_draft: &dialog.color_draft,
             dirty: dialog.draft != self.settings.current
                 || dialog.color_draft != self.settings.color_preview
-                || dialog.extension_draft != self.settings.disabled_extensions,
+                || dialog.extension_draft != self.settings.disabled_extensions
+                || dialog.keymap_draft != self.settings.keymap,
             page,
             matches_appearance,
             matches_color_preview,
             matches_extensions,
             extensions: &self.settings.extensions,
             extension_draft: &dialog.extension_draft,
+            keymap_draft: &dialog.keymap_draft,
+            keymap_issue: dialog.keymap_issue,
+            matches_keymap,
+            matches_storage,
+            storage: self.settings.storage.model(),
             extensions_restart_required: self
                 .settings
                 .extensions
@@ -293,6 +402,12 @@ impl Presentation {
     }
 
     pub fn dispatch_settings(&mut self, action: SettingsAction) -> Effect {
+        if self.settings.dialog.is_none() {
+            return Effect::None;
+        }
+        if let Some(effect) = self.dispatch_storage(&action) {
+            return effect;
+        }
         let download_version = if matches!(action, SettingsAction::DownloadMinecraftFonts) {
             self.settings_minecraft_version().map(ToOwned::to_owned)
         } else {
@@ -302,6 +417,29 @@ impl Presentation {
             return Effect::None;
         };
         match action {
+            SettingsAction::StorageRefresh
+            | SettingsAction::StorageClear(_)
+            | SettingsAction::StorageClearAll
+            | SettingsAction::StorageConfirmClear
+            | SettingsAction::StorageCancelClear
+            | SettingsAction::StorageCancelOperation => unreachable!("handled by storage"),
+            SettingsAction::WindowGeometry { size, position } => {
+                if self.settings.window_size == size && self.settings.window_position == position {
+                    return Effect::None;
+                }
+                self.settings.window_size = size;
+                self.settings.window_position = position;
+                self.session_changed();
+                Effect::Changed
+            }
+            SettingsAction::ResizeSidebar(width) => {
+                if self.settings.sidebar_width == Some(width) {
+                    return Effect::None;
+                }
+                self.settings.sidebar_width = Some(width);
+                self.session_changed();
+                Effect::Changed
+            }
             SettingsAction::Cancel => {
                 self.settings.dialog = None;
                 Effect::Changed
@@ -312,13 +450,15 @@ impl Presentation {
                     || self.settings.color_preview != dialog.color_draft;
                 let extensions_changed =
                     self.settings.disabled_extensions != dialog.extension_draft;
-                let changed = appearance_changed || extensions_changed;
+                let keymap_changed = self.settings.keymap != dialog.keymap_draft;
+                let changed = appearance_changed || extensions_changed || keymap_changed;
                 if changed {
                     self.settings.current = dialog.draft;
                     self.settings.color_preview.clone_from(&dialog.color_draft);
                     self.settings
                         .disabled_extensions
                         .clone_from(&dialog.extension_draft);
+                    self.settings.keymap.clone_from(&dialog.keymap_draft);
                     self.session_changed();
                 }
                 if close {
@@ -376,12 +516,56 @@ impl Presentation {
                 dialog.draft.highlight_selection_occurrences = enabled;
                 Effect::Changed
             }
+            SettingsAction::CodeVision(enabled) => {
+                if dialog.draft.code_vision == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.code_vision = enabled;
+                Effect::Changed
+            }
+            SettingsAction::HoconUsageLenses(enabled) => {
+                if dialog.draft.hocon_usage_lenses == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.hocon_usage_lenses = enabled;
+                Effect::Changed
+            }
+            SettingsAction::GroupNumericLiterals(enabled) => {
+                if dialog.draft.group_numeric_literals == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.group_numeric_literals = enabled;
+                Effect::Changed
+            }
             SettingsAction::Page(page) => {
                 if dialog.page == page {
                     return Effect::None;
                 }
                 dialog.page = page;
                 Effect::Changed
+            }
+            SettingsAction::KeymapAssign {
+                action,
+                binding,
+                platform,
+            } => {
+                let result = dialog.keymap_draft.assign(action, platform, binding);
+                keymap_result(dialog, result)
+            }
+            SettingsAction::KeymapUnbind { action, platform } => {
+                let changed = dialog.keymap_draft.unbind(action, platform);
+                keymap_result(dialog, Ok(changed))
+            }
+            SettingsAction::KeymapReset { action, platform } => {
+                let result = dialog.keymap_draft.reset(action, platform);
+                keymap_result(dialog, result)
+            }
+            SettingsAction::KeymapResetAll => {
+                let changed = !dialog.keymap_draft.is_default();
+                if changed {
+                    dialog.keymap_draft = Keymap::default();
+                }
+                keymap_result(dialog, Ok(changed))
             }
             SettingsAction::ExtensionEnabled { id, enabled } => {
                 if !self.settings.extensions.iter().any(|entry| entry.id == id) {
@@ -476,6 +660,26 @@ mod tests {
     use crate::presentation::Action;
 
     #[test]
+    fn hiding_usage_lenses_is_persistent_and_can_be_reversed_in_appearance() {
+        let mut state = Presentation::new(Localization::russian());
+        assert!(state.appearance().hocon_usage_lenses);
+        assert_eq!(
+            state.dispatch(Action::HideHoconUsageLenses),
+            Effect::AppearanceChanged
+        );
+        assert!(!state.appearance().hocon_usage_lenses);
+        assert_eq!(state.dispatch(Action::HideHoconUsageLenses), Effect::None);
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::HoconUsageLenses(true));
+        assert!(!state.appearance().hocon_usage_lenses);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Ok),
+            Effect::AppearanceChanged
+        );
+        assert!(state.appearance().hocon_usage_lenses);
+    }
+
+    #[test]
     fn extension_settings_cancel_apply_and_show_pending_restart() {
         let mut state = Presentation::default();
         state.settings.extensions = vec![InstalledExtension {
@@ -538,6 +742,56 @@ mod tests {
     }
 
     #[test]
+    fn settings_geometry_is_saved_independently_of_the_cancelled_draft() {
+        let mut state = Presentation::demo(Localization::russian());
+        let size = SettingsWindowSize::from_points([1024, 600]).unwrap();
+        let position = SettingsWindowPosition::from_basis_points([Some(7000), Some(2000)]).unwrap();
+        let sidebar = SettingsSidebarWidth::from_points(262).unwrap();
+        state.dispatch(Action::OpenSettings);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::WindowGeometry { size, position }),
+            Effect::Changed
+        );
+        assert_ne!(state.session_revision(), revision);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::WindowGeometry { size, position }),
+            Effect::None
+        );
+        assert_eq!(state.session_revision(), revision);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ResizeSidebar(sidebar)),
+            Effect::Changed
+        );
+        assert_ne!(state.session_revision(), revision);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::ResizeSidebar(sidebar)),
+            Effect::None
+        );
+        let model = state.settings_model().unwrap();
+        assert_eq!(model.window_size, size);
+        assert_eq!(model.window_position, position);
+        assert_eq!(model.sidebar_width, Some(sidebar));
+        assert!(!model.dirty);
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Keymap));
+        assert_eq!(state.settings_model().unwrap().window_size, size);
+        state.dispatch_settings(SettingsAction::InterfaceFont(InterfaceFont::UbuntuLight));
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert_eq!(state.session_revision(), revision);
+        assert_eq!(state.appearance().interface_font, InterfaceFont::Inter);
+
+        let snapshot = state.session_snapshot(Default::default());
+        let mut restored = Presentation::demo(Localization::russian());
+        restored.load_session(snapshot);
+        let snapshot = restored.session_snapshot(Default::default());
+        assert_eq!(snapshot.settings_window_size, size);
+        assert_eq!(snapshot.settings_window_position, position);
+        assert_eq!(snapshot.settings_sidebar_width, Some(sidebar));
+    }
+
+    #[test]
     fn settings_draft_search_apply_cancel_and_session_roundtrip() {
         let mut state = Presentation::demo(Localization::russian());
         let initial = state.appearance();
@@ -563,6 +817,9 @@ mod tests {
         state.dispatch_settings(SettingsAction::Scale(AppearanceScale::Percent125));
         state.dispatch_settings(SettingsAction::MonoFont(MonoFont::Hack));
         state.dispatch_settings(SettingsAction::EditorScale(AppearanceScale::Percent150));
+        assert!(initial.group_numeric_literals);
+        state.dispatch_settings(SettingsAction::GroupNumericLiterals(false));
+        assert!(state.appearance().group_numeric_literals);
         assert_eq!(
             state.dispatch_settings(SettingsAction::Apply),
             Effect::AppearanceChanged
@@ -570,6 +827,7 @@ mod tests {
         assert!(!state.settings_model().unwrap().dirty);
         assert_eq!(state.appearance().mono_font, MonoFont::Hack);
         assert_eq!(state.appearance().editor_scale, AppearanceScale::Percent150);
+        assert!(!state.appearance().group_numeric_literals);
         let snapshot = state.session_snapshot(Default::default());
         let encoded = serde_json::to_string(&snapshot).unwrap();
         let decoded: crate::domain::session::SessionState = serde_json::from_str(&encoded).unwrap();
@@ -642,6 +900,63 @@ mod tests {
         let mut restored = Presentation::new(Localization::russian());
         restored.load_session(snapshot);
         assert_eq!(restored.color_preview_settings(), &expected);
+    }
+
+    #[test]
+    fn keymap_applies_only_the_settings_draft_and_survives_session_restore() {
+        use msstudio_projects::keymap::{KeyCode, Modifiers, Stroke};
+
+        let mut state = Presentation::demo(Localization::russian());
+        let action = ActionId::ExpandSelection;
+        let platform = Platform::Other;
+        let binding = Binding::Stroke(Stroke {
+            key: KeyCode::F8,
+            modifiers: Modifiers::CTRL,
+        });
+        let initial = state.session_revision();
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::Page(SettingsPage::Keymap));
+        state.dispatch_settings(SettingsAction::KeymapAssign {
+            action,
+            platform,
+            binding,
+        });
+        let draft = state.settings_model().unwrap();
+        assert_eq!(draft.page, Some(SettingsPage::Keymap));
+        assert!(draft.dirty);
+        assert_eq!(draft.keymap_draft.bindings(action, platform), &[binding]);
+        assert_eq!(
+            state.keymap().bindings(action, platform),
+            action.defaults(platform)
+        );
+        assert_eq!(state.session_revision(), initial);
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert_eq!(
+            state.keymap().bindings(action, platform),
+            action.defaults(platform)
+        );
+
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::KeymapAssign {
+            action,
+            platform,
+            binding,
+        });
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Apply),
+            Effect::Changed
+        );
+        assert!(!state.settings_model().unwrap().dirty);
+        assert_eq!(state.keymap().bindings(action, platform), &[binding]);
+        assert_ne!(state.session_revision(), initial);
+        state.dispatch_settings(SettingsAction::KeymapUnbind { action, platform });
+        state.dispatch_settings(SettingsAction::Cancel);
+        assert_eq!(state.keymap().bindings(action, platform), &[binding]);
+
+        let snapshot = state.session_snapshot(Default::default());
+        let mut restored = Presentation::new(Localization::russian());
+        restored.load_session(snapshot);
+        assert_eq!(restored.keymap().bindings(action, platform), &[binding]);
     }
 
     #[test]

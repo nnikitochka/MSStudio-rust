@@ -1,8 +1,9 @@
 mod content;
 
 use eframe::egui::{
-    Align2, Area, Color32, Event, FontId, Frame, Id, Key, Layout, Modal, Modifiers, Order, Pos2,
-    Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, style::ScrollAnimation, vec2,
+    Align2, Area, Color32, Event, FontId, Frame, Galley, Id, Key, Layout, Modal, Modifiers, Order,
+    Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, style::ScrollAnimation,
+    vec2,
 };
 
 use crate::{
@@ -25,15 +26,48 @@ const FIELD: f32 = 36.;
 const ROW: f32 = 24.;
 const SECTION: f32 = 22.;
 const FOOTER: f32 = 32.;
+const SUMMARY: f32 = 24.;
+const FOOTER_INSET_X: f32 = 12.;
+const FOOTER_INSET_Y: f32 = 5.;
 const INSET: f32 = 4.;
 const SAFE_AREA: f32 = 8.;
 
-fn popup_position(window: Rect, width: f32) -> Pos2 {
+fn popup_position(window: Rect, width: f32, minimum_height: f32) -> Pos2 {
+    let top = window.top() + SAFE_AREA;
+    let last_top = (window.bottom() - SAFE_AREA - minimum_height).max(top);
     pos2(
         window.center().x - width * 0.5,
-        (window.top() + window.height() * 0.25 - (HEADER + FIELD) * 0.5)
-            .max(window.top() + SAFE_AREA),
+        (window.top() + window.height() * 0.25 - (HEADER + FIELD) * 0.5).clamp(top, last_top),
     )
+}
+
+struct FooterLine {
+    galley: std::sync::Arc<Galley>,
+    height: f32,
+    ink: Color32,
+}
+
+impl FooterLine {
+    fn new(ui: &Ui, value: String, width: f32, minimum_height: f32, ink: Color32) -> Self {
+        let galley = ui.painter().layout(
+            value,
+            FontId::proportional(metrics::SMALL_SIZE),
+            ink,
+            (width - 2. * FOOTER_INSET_X).max(1.),
+        );
+        Self {
+            height: minimum_height.max(galley.size().y.ceil() + 2. * FOOTER_INSET_Y),
+            galley,
+            ink,
+        }
+    }
+
+    fn paint(self, ui: &Ui, rect: Rect) {
+        let position = rect.left_center() + vec2(FOOTER_INSET_X, -self.galley.size().y * 0.5);
+        ui.painter()
+            .with_clip_rect(rect)
+            .galley(position, self.galley, self.ink);
+    }
 }
 
 impl Studio {
@@ -48,16 +82,39 @@ impl Studio {
         let input_id = popup_id.with("input");
         let scroll_id = popup_id.with("selected");
         let width = WIDTH.min((window.width() - 2. * SAFE_AREA).max(0.));
-        let position = popup_position(window, width);
-        let summary_height = model
-            .content_summary
-            .map_or(0., |_| content::SUMMARY_HEIGHT);
-        let footer = FOOTER + summary_height;
+        let summary = model.content_summary.map(|summary| {
+            FooterLine::new(
+                ui,
+                content::summary_text(summary, self.localization),
+                width,
+                SUMMARY,
+                color(if summary.partial() {
+                    self.palette.warning
+                } else {
+                    self.palette.muted
+                }),
+            )
+        });
+        let shortcuts = FooterLine::new(
+            ui,
+            self.localization.text(model.footer).into(),
+            width,
+            FOOTER,
+            color(self.palette.muted),
+        );
+        let shortcuts_height = shortcuts.height;
+        let footer = shortcuts_height + summary.as_ref().map_or(0., |line| line.height);
         let row_height = if model.tab == SearchTab::Text {
             content::ROW_HEIGHT
         } else {
             ROW
         };
+        // Резервируем измеренную высоту статуса до расчёта области результатов.
+        let position = popup_position(
+            window,
+            width,
+            HEADER + FIELD + 2. * INSET + row_height + footer,
+        );
         let remaining = window.bottom() - position.y - SAFE_AREA - HEADER - FIELD - footer;
         let mut actions = Vec::new();
 
@@ -84,7 +141,7 @@ impl Studio {
             .show(ui.ctx(), |ui| {
                 let heading = model.heading.map_or(0., |_| SECTION);
                 let body = (model.rows.len().max(1) as f32 * row_height + heading + 2. * INSET)
-                    .min(remaining.clamp(row_height, 600.));
+                    .min(remaining.clamp(0., 600.));
                 let (bounds, _) = ui.allocate_exact_size(
                     vec2(width, HEADER + FIELD + body + footer),
                     Sense::hover(),
@@ -98,30 +155,19 @@ impl Studio {
                     bounds.left_top() + vec2(INSET, HEADER + FIELD + INSET),
                     vec2(width - 2. * INSET, body - 2. * INSET),
                 );
-                self.search_results(ui, list, &model, follow_selection, &mut actions);
-                if let Some(summary) = model.content_summary {
-                    text(
-                        ui.painter(),
-                        bounds.left_bottom() + vec2(12., -FOOTER - summary_height * 0.5),
-                        Align2::LEFT_CENTER,
-                        &content::summary_text(summary, self.localization),
-                        metrics::SMALL_SIZE,
-                        if summary.partial() {
-                            self.palette.warning
-                        } else {
-                            self.palette.muted
-                        },
+                if list.is_positive() {
+                    self.search_results(ui, list, &model, follow_selection, &mut actions);
+                }
+                let shortcut_rect = bounds.with_min_y(bounds.bottom() - shortcuts_height);
+                if let Some(summary) = summary {
+                    summary.paint(
+                        ui,
+                        bounds
+                            .with_max_y(shortcut_rect.top())
+                            .with_min_y(bounds.bottom() - footer),
                     );
                 }
-
-                text(
-                    ui.painter(),
-                    bounds.left_bottom() + vec2(12., -FOOTER * 0.5),
-                    Align2::LEFT_CENTER,
-                    self.localization.text(model.footer),
-                    metrics::SMALL_SIZE,
-                    self.palette.muted,
-                );
+                shortcuts.paint(ui, shortcut_rect);
             });
         if popup.backdrop_response.clicked()
             || !ui.input(|input| input.focused)
@@ -380,8 +426,17 @@ impl Studio {
         }
 
         let name_position = pos2(rect.left() + 31., y);
-        let right = if row.content.is_some() || !row.shortcut.is_empty() {
+        let shortcut = row
+            .shortcut
+            .map(|id| super::keymap::label(ui.ctx(), id))
+            .unwrap_or_default();
+        let shortcut_width = text_width(ui.painter(), &shortcut, metrics::SMALL_SIZE);
+        let show_shortcut =
+            !shortcut.is_empty() && shortcut_width + 16. <= (rect.right() - name_position.x) * 0.6;
+        let right = if row.content.is_some() {
             rect.right() - 88.
+        } else if show_shortcut {
+            rect.right() - (shortcut_width + 18.).max(88.)
         } else {
             rect.right() - 8.
         };
@@ -421,17 +476,21 @@ impl Studio {
                 found.column
             ))
         } else {
-            if !row.shortcut.is_empty() {
+            if show_shortcut {
                 text(
                     ui.painter(),
                     rect.right_center() - vec2(10., 0.),
                     Align2::RIGHT_CENTER,
-                    row.shortcut,
+                    &shortcut,
                     metrics::SMALL_SIZE,
                     palette.muted,
                 );
             }
-            response
+            if !shortcut.is_empty() && !show_shortcut {
+                response.on_hover_text(format!("{} ({shortcut})", row.name))
+            } else {
+                response
+            }
         }
     }
 }
@@ -463,4 +522,42 @@ fn search_keys(ui: &Ui) -> Vec<SearchAction> {
         });
     });
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        localization::Localization, presentation::ContentSummary,
+        ui::test_support::HeadlessContextExt,
+    };
+
+    #[test]
+    fn partial_summary_wraps_inside_small_search_popup_without_eliding_reasons() {
+        let window = Rect::from_min_size(pos2(0., 0.), vec2(680. / 1.5, 420. / 1.5));
+        let width = WIDTH.min(window.width() - 2. * SAFE_AREA);
+        let _ = eframe::egui::Context::default().run_headless_ui(
+            eframe::egui::RawInput::default(),
+            |ui| {
+                let l = Localization::russian();
+                let summary = ContentSummary {
+                    found: 200,
+                    skipped_files: 1,
+                    incomplete_roots: 1,
+                    limited: true,
+                };
+                let expected = content::summary_text(summary, l);
+                let footer = FooterLine::new(ui, expected.clone(), width, SUMMARY, Color32::BLUE);
+                assert!(footer.galley.rows.len() > 1);
+                assert!(!footer.galley.elided);
+                assert_eq!(footer.galley.text(), expected);
+                assert!(footer.galley.size().x <= width - 2. * FOOTER_INSET_X + 1.);
+                assert!(footer.height >= footer.galley.size().y + 2. * FOOTER_INSET_Y);
+                let minimum =
+                    HEADER + FIELD + 2. * INSET + content::ROW_HEIGHT + FOOTER + footer.height;
+                let pos = popup_position(window, width, minimum);
+                assert!(pos.y + minimum <= window.bottom() - SAFE_AREA + f32::EPSILON);
+            },
+        );
+    }
 }

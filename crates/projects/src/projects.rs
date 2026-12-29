@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::project_files::{ProjectTree, safe_open};
 
-mod artifact_stamp;
+pub(crate) mod artifact_stamp;
 mod artifact_zip;
 mod deletion;
 mod directory_watch;
@@ -18,15 +18,19 @@ mod edit;
 mod edit_tests;
 mod file_copy;
 mod file_entry;
+pub mod hocon_index;
 mod images;
 mod import;
+mod java_discovery;
 mod large_text;
 mod logger_profile;
 mod logs;
+pub(crate) use logs::{DURATION_CACHE_FILE, DURATION_CACHE_LIMIT, DURATION_CACHE_LOCK};
 mod materials;
 mod movement;
 mod naming;
 mod nbt;
+mod paperclip;
 mod recovery;
 mod repository;
 mod root_management;
@@ -36,7 +40,7 @@ mod server_core;
 mod server_launch;
 mod server_plugins;
 mod server_preflight;
-mod stored_path;
+pub(crate) mod stored_path;
 #[cfg(test)]
 mod tests;
 mod trash;
@@ -46,10 +50,14 @@ mod undo;
 pub use deletion::{
     DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
 };
-pub use directory_watch::{DirectoryWatcher, WatchDirectory, WatchEvent, WatchScope};
+pub use directory_watch::{DirectoryWatcher, HoconChanges, WatchDirectory, WatchEvent, WatchScope};
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use file_entry::same_name as same_entry_name;
 pub use import::{ImportConflicts, ImportMode};
+pub use java_discovery::{
+    JavaCandidate, JavaRelease, discover_java, resolve_alias_java, sort_java_candidates,
+    validate_alias_java, validate_local_java,
+};
 pub use logger_profile::{
     LoggerColor, LoggerProfile, LoggerProfileSource, Severity, SeverityStyle, SeverityTarget,
 };
@@ -58,7 +66,9 @@ pub use logs::{
     LogIdentity, LogListing, LogPage, LogScope, LogSearchResult, LogSeverityCounts, LogWindow,
     LogsRepository, MAX_QUERY_CHARS, OpenLog,
 };
-pub use materials::{MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind};
+pub use materials::{
+    CatalogKind, MaterialCatalog, MaterialError, MaterialSource, MaterialSourceKind,
+};
 pub use movement::{FileMovement, MoveFailure, MoveRequest, MovedFile, PreparedMove};
 pub use naming::{
     EntryKind, NameChange, NameEditing, NameFailure, NameInput, NameIntent, NameRequest,
@@ -69,9 +79,8 @@ pub use recovery::{FULL_EDIT_SUPPORTED, RecoveryDraft, RecoveryRepository};
 pub use repository::ProjectRepository;
 pub use root_management::RootMaintenance;
 pub use run_settings::{
-    HeapSize, JavaCandidate, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS,
-    MEMORY_STEP_MB, MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings, discover_java,
-    validate_local_java,
+    HeapSize, JavaRuntime, MAX_MEMORY_MB, MAX_RUN_ROW_BYTES, MAX_RUN_ROWS, MEMORY_STEP_MB,
+    MIN_MEMORY_MB, MemoryUnit, RunSettingsError, ServerRunSettings,
 };
 pub use server_artifacts::{BuildArtifacts, PluginJar};
 pub(crate) use server_artifacts::{CACHE_DIR as BUILD_CACHE_DIR, is_build_cache_name};
@@ -229,6 +238,12 @@ impl ServerRoot {
     /// Снимок последней проверки; простой список проектов не запускает её.
     pub fn artifacts(&self) -> Option<&BuildArtifacts> {
         self.artifacts.as_deref()
+    }
+
+    pub fn confirmed_artifacts_arc(&self) -> Option<Arc<BuildArtifacts>> {
+        (!self.artifacts_stale)
+            .then(|| self.artifacts.clone())
+            .flatten()
     }
 
     pub fn confirmed_artifacts(&self) -> Option<&BuildArtifacts> {
@@ -396,8 +411,16 @@ impl Project {
     }
 
     pub fn scan_root(&self, id: &ServerRootId) -> Result<ProjectTree, ProjectError> {
+        self.scan_root_cancellable(id, &|| false)
+    }
+
+    fn scan_root_cancellable(
+        &self,
+        id: &ServerRootId,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ProjectTree, ProjectError> {
         let root = self.root(id)?;
-        Ok(ProjectTree::scan_registered_root(root.path())?)
+        Ok(ProjectTree::scan_registered_root(root.path(), cancelled)?)
     }
 
     /// Открывает текст UTF-8 в зарегистрированной серверной папке.
@@ -409,6 +432,34 @@ impl Project {
     /// Возвращает также фактически прочитанные байты, даже при ошибке текста:
     /// вызывающий сможет ограничить весь объём чтения без обхода reader.
     pub fn read_text_metered(&self, id: &ProjectFileId) -> (Result<String, ProjectError>, usize) {
+        self.read_text_with_budget(id, MAX_FILE_BYTES)
+    }
+
+    /// Ограничивает фактическое чтение остатком бюджета вызывающего. Как и обычный
+    /// документ, возвращает исходный UTF-8 без преобразования BOM и переводов строк.
+    pub fn read_text_limited(
+        &self,
+        id: &ProjectFileId,
+        limit: usize,
+    ) -> Result<String, ProjectError> {
+        self.read_text_limited_metered(id, limit).0
+    }
+
+    /// Для общего бюджета нескольких зависимостей учитывает и отвергнутые
+    /// не-UTF-8/двоичные данные, уже прочитанные до проверки формата.
+    pub fn read_text_limited_metered(
+        &self,
+        id: &ProjectFileId,
+        limit: usize,
+    ) -> (Result<String, ProjectError>, usize) {
+        self.read_text_with_budget(id, MAX_FILE_BYTES.min(limit as u64))
+    }
+
+    fn read_text_with_budget(
+        &self,
+        id: &ProjectFileId,
+        limit: u64,
+    ) -> (Result<String, ProjectError>, usize) {
         let mut bytes = Vec::new();
         let read = (|| {
             let root = self.root(&id.root_id)?;
@@ -417,12 +468,12 @@ impl Project {
                 return Err(ProjectError::InvalidFilePath);
             }
             let file = safe_open::open_regular_file(root.path(), relative)?;
-            if file.metadata()?.len() > MAX_FILE_BYTES {
+            if file.metadata()?.len() > limit {
                 return Err(ProjectError::FileTooLarge);
             }
             // Размер мог измениться между проверкой и чтением.
-            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_FILE_BYTES {
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
                 return Err(ProjectError::FileTooLarge);
             }
             Ok(())

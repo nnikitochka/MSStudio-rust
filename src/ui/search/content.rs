@@ -13,7 +13,6 @@ use crate::{
 use super::super::widgets::{color, text};
 
 pub(super) const ROW_HEIGHT: f32 = 44.;
-pub(super) const SUMMARY_HEIGHT: f32 = 24.;
 
 pub(super) fn paint_match(ui: &Ui, rect: Rect, row: &ContentRow, palette: &Palette) {
     // Координаты в строке отображаются отдельно от пути, поэтому очень длинный

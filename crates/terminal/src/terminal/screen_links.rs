@@ -163,16 +163,53 @@ fn push(
 }
 
 impl Screen {
+    /// Visible pieces of one exact link from this snapshot, split by physical
+    /// row and hidden cells. A link from a previous snapshot is never drawn.
+    pub fn visible_link_segments(
+        &self,
+        link: &TerminalLink,
+    ) -> impl Iterator<Item = Range<usize>> + '_ {
+        let span = self
+            .links
+            .binary_search_by_key(&link.cells.start, |item| item.cells.start)
+            .ok()
+            .map(|index| &self.links[index])
+            .filter(|item| std::ptr::eq(*item, link))
+            .map_or(0..0, |item| item.cells.clone());
+        let end = span.end.min(self.cells.len());
+        let cols = self.columns;
+        let mut i = span.start;
+        std::iter::from_fn(move || {
+            while i < end && !self.link_cell_visible(i) {
+                i += 1;
+            }
+            if i >= end || cols == 0 {
+                return None;
+            }
+            let start = i;
+            let row_end = end.min(i.saturating_add(cols - i % cols));
+            i += 1;
+            while i < row_end && self.link_cell_visible(i) {
+                i += 1;
+            }
+            Some(start..i)
+        })
+    }
+
+    fn link_cell_visible(&self, i: usize) -> bool {
+        self.cells.get(i).is_some_and(|cell| {
+            !cell
+                .flags
+                .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
+        })
+    }
+
     pub fn link_at(&self, row: usize, col: usize) -> Option<&TerminalLink> {
         if row >= self.rows || col >= self.columns {
             return None;
         }
         let i = row * self.columns + col;
-        let cell = self.cells.get(i)?;
-        if cell
-            .flags
-            .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
+        if !self.link_cell_visible(i) {
             return None;
         }
         let index = self.links.partition_point(|link| link.cells.end <= i);
@@ -209,6 +246,31 @@ mod tests {
         assert_eq!(frame.link_at(wide / 16, wide % 16), Some(link));
         assert_eq!(frame.link_at((wide + 1) / 16, (wide + 1) % 16), Some(link));
         assert!(frame.link_at(0, 0).is_none());
+    }
+
+    #[test]
+    fn hovering_one_osc_span_underlines_visible_cells_across_rows_only() {
+        let mut term = Term::new(Default::default(), &Size::new(4, 3, 8, 19), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]8;;https://unit.test/a\x07ab\x1b[8mc\x1b[28mde\x1b]8;;\x07",
+        );
+        let palette = TerminalPalette::from_rgb(0, 0, 0, 0);
+        let current = snapshot(&term, &palette);
+        let link = current.link_at(0, 0).expect("OSC span");
+        assert!(current.link_at(0, 2).is_none());
+        assert_eq!(
+            current.visible_link_segments(link).collect::<Vec<_>>(),
+            [0..2, 3..4, 4..5]
+        );
+        let different_snapshot = snapshot(&term, &palette);
+        assert!(
+            different_snapshot
+                .visible_link_segments(link)
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

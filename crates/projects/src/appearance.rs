@@ -72,6 +72,12 @@ pub struct AppearanceSettings {
     pub editor_scale: AppearanceScale,
     #[serde(skip_serializing_if = "is_true")]
     pub highlight_selection_occurrences: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub group_numeric_literals: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub hocon_usage_lenses: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub code_vision: bool,
 }
 
 fn is_true(value: &bool) -> bool {
@@ -86,6 +92,9 @@ impl Default for AppearanceSettings {
             scale: AppearanceScale::default(),
             editor_scale: AppearanceScale::default(),
             highlight_selection_occurrences: true,
+            group_numeric_literals: true,
+            hocon_usage_lenses: true,
+            code_vision: true,
         }
     }
 }

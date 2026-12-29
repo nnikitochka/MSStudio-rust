@@ -490,3 +490,86 @@ fn canceled_timed_steps_are_rejected_even_after_worker_takes_batch() {
     );
     assert_eq!(term.grid().display_offset(), 0);
 }
+
+#[test]
+fn clipboard_copies_wrapped_wide_glyph_instead_of_the_previous_row() {
+    // At right edge of first physical row, before CJK glyph moves to row 1.
+    let shared = Shared::new(Size::new(4, 3, 8, 19), palette(), || {});
+    let mut term = shared.term.lock().unwrap();
+    let mut parser: Processor = Processor::new();
+    parser.advance(&mut *term, "abc界\u{301}".as_bytes());
+    let start = Point::new(Line(0), Column(3));
+    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+    selection.update(start, Side::Right);
+    term.selection = Some(selection);
+    assert_eq!(
+        term.selection_to_string_limited(5).unwrap().as_deref(),
+        Some("界\u{301}")
+    );
+    assert!(term.selection_to_string_limited(4).is_err());
+}
+
+#[test]
+fn clipboard_budget_counts_retained_utf8_not_trimmed_block_whitespace() {
+    let shared = Shared::new(Size::new(8, 3, 8, 19), palette(), || {});
+    let mut term = shared.term.lock().unwrap();
+    let mut parser: Processor = Processor::new();
+    parser.advance(&mut *term, "a  X\r\nб".as_bytes());
+    for (kind, column, expected) in [
+        (SelectionType::Block, 2, "a\nб"),
+        (SelectionType::Simple, 7, "a  X\nб"),
+        (SelectionType::Lines, 7, "a  X\nб\n"),
+    ] {
+        let mut selection = Selection::new(kind, Point::new(Line(0), Column(0)), Side::Left);
+        selection.update(Point::new(Line(1), Column(column)), Side::Right);
+        term.selection = Some(selection);
+        assert!(
+            term.selection_to_string_limited(expected.len() - 1)
+                .is_err()
+        );
+        assert_eq!(
+            term.selection_to_string_limited(expected.len())
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn terminal_copy_rejects_full_scrollback_and_keeps_it_navigable() {
+    let shared = Shared::new(Size::new(300, 8, 8, 19), palette(), || {});
+    let session = Session {
+        shared,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        signal: None,
+        worker: None,
+    };
+    {
+        let mut term = session.shared.term.lock().unwrap();
+        let mut parser: Processor = Processor::new();
+        let row = format!("{}\r\n", "я".repeat(299));
+        for _ in 0..3008 {
+            parser.advance(&mut *term, row.as_bytes());
+        }
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(term.topmost_line(), Column(0)),
+            Side::Left,
+        );
+        selection.update(Point::new(term.bottommost_line(), Column(299)), Side::Right);
+        term.selection = Some(selection);
+    }
+    assert_eq!(session.selection(), SelectionText::TooLarge);
+    let mut term = session.shared.term.lock().unwrap();
+    assert_eq!(term.grid().history_size(), 3000);
+    let mut selection = Selection::new(
+        SelectionType::Simple,
+        Point::new(term.topmost_line(), Column(0)),
+        Side::Left,
+    );
+    selection.update(Point::new(term.topmost_line(), Column(2)), Side::Right);
+    term.selection = Some(selection);
+    drop(term);
+    assert_eq!(session.selection(), SelectionText::Text("яяя".to_owned()));
+}

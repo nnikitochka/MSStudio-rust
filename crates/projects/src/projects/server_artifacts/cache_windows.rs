@@ -4,132 +4,31 @@ use std::{
     ffi::{OsStr, c_void},
     fs::File,
     io::{self, Read, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     ptr::null_mut,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use windows_sys::Win32::{
-    Foundation::{GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, LocalFree},
-    Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
-        },
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, INHERIT_ONLY_ACE,
-        IsValidAcl, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
-        TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
-        WinLocalSystemSid,
+    Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree},
+    Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     },
-    Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_READ},
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    Storage::FileSystem::{DELETE, FILE_SHARE_READ},
 };
 
-use super::{CACHE_DIR, CACHE_FILE, MAX_CACHE_BYTES};
+use super::{CACHE_DIR, CacheSlot, FileStamp};
 use crate::project_files::safe_open::windows::{
     FileOptions, PinnedDir, file_identity, remove_file, rename_file,
 };
 
-const LOCK: &str = "artifacts.lock";
-const ALLOW_ACE: u8 = 0;
-const DENY_ACE: u8 = 1;
-const READ_EXECUTE: u32 = GENERIC_READ | GENERIC_EXECUTE | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-
-fn denied() -> io::Error {
-    io::ErrorKind::PermissionDenied.into()
-}
+use crate::project_files::safe_open::windows_permissions::private_permissions;
 
 struct Descriptor(*mut c_void);
 impl Drop for Descriptor {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0) };
     }
-}
-
-/// The owner must be this process' account or a privileged OS administrator.
-/// No other account may have write/delete/ACL-change access. Unknown ACE
-/// types fail closed rather than overlooking a permission grant.
-fn private_permissions(file: &File) -> io::Result<()> {
-    let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    // TOKEN_USER + maximum SID fit well inside this aligned, fixed buffer.
-    let mut storage = [0usize; 32];
-    let mut length = 0;
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            std::mem::size_of_val(&storage) as u32,
-            &mut length,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if (length as usize) < std::mem::size_of::<TOKEN_USER>() {
-        return Err(denied());
-    }
-    let user = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let trusted = |sid: PSID| unsafe {
-        !sid.is_null()
-            && IsValidSid(sid) != 0
-            && (EqualSid(sid, user) != 0
-                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
-    };
-
-    let mut descriptor = Descriptor(null_mut());
-    let mut owner = null_mut();
-    let mut dacl: *mut ACL = null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut descriptor.0,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    if !trusted(owner) || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
-        return Err(denied());
-    }
-    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
-        let mut ace = null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return Err(denied());
-        }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 || header.AceType == DENY_ACE {
-            continue;
-        }
-        if header.AceType != ALLOW_ACE
-            || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
-        {
-            return Err(denied());
-        }
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let sid = (&raw const allowed.SidStart).cast_mut().cast::<c_void>();
-        if allowed.Mask & !READ_EXECUTE != 0
-            && !trusted(sid)
-            // OWNER RIGHTS can grant to the actual owner only, verified above.
-            && unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid) } == 0
-        {
-            return Err(denied());
-        }
-    }
-    Ok(())
 }
 
 /// A new metadata directory must not inherit broad write permissions from a
@@ -186,43 +85,60 @@ fn checked_file(file: File) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_at(directory: &PinnedDir) -> io::Result<Option<Vec<u8>>> {
+fn read_at(directory: &PinnedDir, slot: CacheSlot<'_>) -> io::Result<Option<Vec<u8>>> {
     // Deny sharing for writers and renames while comparing the old data.
     let file = match directory.open_file(
-        OsStr::new(CACHE_FILE),
+        OsStr::new(slot.name),
         FileOptions::new().read(true).share_mode(FILE_SHARE_READ),
     ) {
         Ok(file) => checked_file(file)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if file.metadata()?.len() > MAX_CACHE_BYTES as u64 {
+    if file.metadata()?.len() > slot.limit as u64 {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CACHE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_CACHE_BYTES {
+    file.take(slot.limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > slot.limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok(Some(bytes))
 }
 
-pub(super) fn read(root: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(in crate::projects) fn read_slot(
+    root: &Path,
+    slot: CacheSlot<'_>,
+) -> io::Result<Option<Vec<u8>>> {
     let root = PinnedDir::open(root)?;
+    if let Some(expected) = slot.expected_root
+        && crate::project_files::file_identity::FileIdentity::from_file(root.handle())? != expected
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let Some(directory) = open_cache(&root, false)? else {
         return Ok(None);
     };
-    read_at(&directory)
+    read_at(&directory, slot)
 }
 
-pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() > MAX_CACHE_BYTES {
+pub(in crate::projects) fn write_slot(
+    root: &Path,
+    slot: CacheSlot<'_>,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+) -> io::Result<Option<FileStamp>> {
+    if bytes.len() > slot.limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     let root = PinnedDir::open(root)?;
+    if let Some(expected) = slot.expected_root
+        && crate::project_files::file_identity::FileIdentity::from_file(root.handle())? != expected
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let directory = open_cache(&root, true)?.ok_or(io::ErrorKind::NotFound)?;
-    let lock_name = OsStr::new(LOCK);
+    let lock_name = OsStr::new(slot.lock);
     let mut lock_options = FileOptions::new();
     lock_options.read(true).write(true).share_mode(0);
     let lock = checked_file(match directory.open_file(lock_name, &mut lock_options) {
@@ -242,15 +158,15 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
     // competing opens, including concurrent lock-file replacement.
     lock.try_lock()
         .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-    if read_at(&directory)?.as_deref() != expected {
-        return Ok(());
+    if read_at(&directory, slot)?.as_deref() != expected {
+        return Ok(None);
     }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let file = (0..32)
         .find_map(|_| {
             let name = format!(
-                ".artifacts-{}-{}.tmp",
+                ".cache-{}-{}.tmp",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
             );
@@ -277,27 +193,29 @@ pub(super) fn write(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::R
         }
         (&file).write_all(bytes)?;
         file.sync_all()?;
-        if read_at(&directory)?.as_deref() != expected {
+        if read_at(&directory, slot)?.as_deref() != expected {
             return Ok(false);
         }
         // PinnedDir holds all ancestors against substitution. Only replace
         // a checked regular cache file, never an unexpectedly created entry.
-        rename_file(
-            &file,
-            &directory,
-            OsStr::new(CACHE_FILE),
-            expected.is_some(),
-        )?;
+        rename_file(&file, &directory, OsStr::new(slot.name), expected.is_some())?;
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
         let _ = remove_file(&file);
     }
-    result.map(|_| ())
+    match result? {
+        true => slot
+            .expected_root
+            .map(|_| FileStamp::for_file(&file))
+            .transpose(),
+        false => Ok(None),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{read_cache as read, write_cache as write};
     use super::*;
     use crate::projects::tests::TestArea;
 

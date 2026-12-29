@@ -422,3 +422,15 @@ fn even_a_complete_terminal_string_cannot_remove_a_log_record_separator() {
         assert_eq!(map.visible_at(map.source_at(offset)), offset);
     }
 }
+
+#[test]
+fn actual_formatting_is_distinct_from_escaping_and_visible_spans() {
+    for input in ["&f", "&r", "<red>", "plain&f"] {
+        let parsed = parse(input, FormatPolicy::CONFIG);
+        assert!(parsed.formatted, "{input:?}");
+        assert!(parsed.spans.is_empty(), "{input:?}");
+    }
+    for input in ["plain", "", r"\&f", "<unknown>"] {
+        assert!(!parse(input, FormatPolicy::CONFIG).formatted, "{input:?}");
+    }
+}

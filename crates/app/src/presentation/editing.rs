@@ -23,7 +23,7 @@ impl Presentation {
     /// Только токен владельца: быстрый ввод не удерживает снимок текста
     /// перед правкой и не строит старую модель кадра.
     pub fn editor_input_target(&self) -> Option<(super::EditorBatch, bool)> {
-        if self.log_active()
+        if self.virtual_editor_active()
             || self.focus != FocusTarget::Editor
             || self.maximized_panel.is_some()
             || self.show_menu
@@ -52,6 +52,7 @@ impl Presentation {
     ) -> super::EditorFeedback {
         if self.project_busy()
             || self.project_is_modal()
+            || self.virtual_editor_active()
             || self.show_menu
             || self.search.is_some()
             || self.switcher.is_some()
@@ -60,6 +61,9 @@ impl Presentation {
         }
         let id = input.id;
         let feedback = self.workspace.apply_editor_batch(input, now);
+        if feedback.text_changed {
+            self.hocon_buffer_changed(id);
+        }
         if feedback.reveal_caret {
             self.reveal_caret = Some(id);
         }
@@ -84,7 +88,7 @@ impl Presentation {
             && !self.show_menu
             && self.search.is_none()
             && self.switcher.is_none()
-            && !self.log_active()
+            && !self.virtual_editor_active()
             && self.focus == FocusTarget::Editor
     }
 
@@ -163,9 +167,14 @@ impl Presentation {
             Action::Window(WindowAction::Close) => open.to_vec(),
             Action::CloseFile(file) => vec![file],
             Action::CloseFocusedContent
-                if self.focus == FocusTarget::Editor && !self.log_active() =>
+                if self.focus == FocusTarget::Editor && !self.virtual_editor_active() =>
             {
                 self.workspace.active_file().into_iter().collect()
+            }
+            Action::PluginBoard(root, super::PluginBoardAction::CloseGroup(group))
+                if self.plugin_board_root() == Some(root) && group != TabGroup::Right =>
+            {
+                open.to_vec()
             }
             Action::CloseFileGroup(file, group) => {
                 let index = open.iter().position(|&id| id == file)?;
@@ -246,6 +255,9 @@ impl Presentation {
             }],
         };
         let feedback = self.workspace.apply_editor_batch(input, now);
+        if feedback.text_changed {
+            self.hocon_buffer_changed(id);
+        }
         if feedback.text_changed {
             self.set_focus(FocusTarget::Editor);
         }

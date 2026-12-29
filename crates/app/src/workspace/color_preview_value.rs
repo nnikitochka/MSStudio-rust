@@ -2,12 +2,15 @@
 use std::ops::Range;
 
 use crate::domain::{
-    hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
-    properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
-    yaml::YamlHighlightKind as Y,
+    hocon::{HoconDiagnosticKind as HD, HoconHighlightKind as H},
+    json::{JsonDiagnosticKind as JD, JsonHighlightKind as J},
+    properties::{PropertiesDiagnosticKind as PD, PropertiesHighlightKind as P},
+    toml::{TomlDiagnosticKind as TD, TomlHighlightKind as T},
+    yaml::{YamlDiagnosticKind as YD, YamlHighlightKind as Y},
 };
 
 use super::{PreviewText, SyntaxAnalysis};
+pub use msstudio_languages::ListMember;
 use msstudio_languages::color_preview::{
     MAX_VALUE_BYTES, is_simple_quoted as quoted, may_contain_markup,
 };
@@ -15,8 +18,8 @@ pub use msstudio_languages::color_preview::{
     SourceBoundary, ValueKind, decode, decode_literal_with_offsets, decode_with_offsets,
 };
 
+#[cfg(test)]
 const MAX_CONTEXT_BYTES: usize = 512;
-const MAX_RANGES: usize = 32;
 const MAX_SPANS: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,7 +28,7 @@ pub struct ValueRange {
     pub kind: ValueKind,
 }
 
-trait Span {
+pub(super) trait Span {
     type Kind: Copy;
     fn range(&self) -> &Range<usize>;
     fn kind(&self) -> Self::Kind;
@@ -67,33 +70,6 @@ fn covers<S: Span>(spans: &[S], range: &Range<usize>, valid: impl Fn(S::Kind) ->
     false
 }
 
-fn role_at<S: Span>(spans: &[S], byte: usize) -> Option<S::Kind> {
-    spans
-        .get(spans.partition_point(|span| span.range().end <= byte))
-        .filter(|span| span.range().contains(&byte))
-        .map(Span::kind)
-}
-
-fn before(source: &str, position: usize, across_lines: bool) -> Option<(usize, u8)> {
-    let start = position.saturating_sub(MAX_CONTEXT_BYTES);
-    source.as_bytes()[start..position]
-        .iter()
-        .rposition(|byte| {
-            !matches!(byte, b' ' | b'\t') && !(across_lines && matches!(byte, b'\n' | b'\r'))
-        })
-        .map(|offset| (start + offset, source.as_bytes()[start + offset]))
-}
-
-fn after(source: &str, position: usize, across_lines: bool) -> Option<(usize, u8)> {
-    let end = position.saturating_add(MAX_CONTEXT_BYTES).min(source.len());
-    source.as_bytes()[position..end]
-        .iter()
-        .position(|byte| {
-            !matches!(byte, b' ' | b'\t') && !(across_lines && matches!(byte, b'\n' | b'\r'))
-        })
-        .map(|offset| (position + offset, source.as_bytes()[position + offset]))
-}
-
 fn single_line<'a>(source: &'a str, range: &Range<usize>) -> Option<&'a str> {
     if range.is_empty() || range.len() > MAX_VALUE_BYTES {
         return None;
@@ -102,89 +78,9 @@ fn single_line<'a>(source: &'a str, range: &Range<usize>) -> Option<&'a str> {
     (!raw.contains(['\n', '\r'])).then_some(raw)
 }
 
-/// TOML красит quoted_key как String. Разрешаем только доказуемое значение
-/// после '=' либо строку внутри массива, сам диапазон которого после '='.
-fn toml_value(
-    source: &str,
-    range: &Range<usize>,
-    spans: &[crate::domain::toml::TomlHighlight],
-    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
-) -> bool {
-    match after(source, range.end, false) {
-        Some((_, b'.' | b'=')) => return false,
-        None if source.len() - range.end > MAX_CONTEXT_BYTES => return false,
-        _ => {}
-    }
-    let assigned = |start| {
-        before(source, start, false).is_some_and(|(byte, symbol)| {
-            symbol == b'=' && role_at(spans, byte) == Some(T::Punctuation)
-        })
-    };
-    assigned(range.start)
-        || ancestors.take(MAX_RANGES).any(|(outer, _)| {
-            outer.start < range.start
-                && outer.end >= range.end
-                && source.as_bytes().get(outer.start) == Some(&b'[')
-                && source.as_bytes().get(outer.end.saturating_sub(1)) == Some(&b']')
-                && role_at(spans, outer.start) == Some(T::Punctuation)
-                && assigned(outer.start)
-        })
-}
-
-/// Явные/сложные YAML-ключи намеренно не входят в область preview даже
-/// тогда, когда референсный highlighter красит их как обычный scalar.
-fn yaml_value(
-    source: &str,
-    range: &Range<usize>,
-    spans: &[crate::domain::yaml::YamlHighlight],
-    ancestors: impl Iterator<Item = (Range<usize>, bool)>,
-) -> bool {
-    let punctuation =
-        |(offset, ch): (usize, u8)| (role_at(spans, offset) == Some(Y::Punctuation)).then_some(ch);
-    if !before(source, range.start, false)
-        .and_then(punctuation)
-        .is_some_and(|ch| matches!(ch, b':' | b'-' | b'[' | b','))
-    {
-        return false;
-    }
-    for (index, (outer, _)) in ancestors.take(MAX_RANGES + 1).enumerate() {
-        // Нельзя подтвердить отсутствие сложного ключа, если оставшаяся
-        // цепочка предков или внешний контекст не поместились в бюджет.
-        if index == MAX_RANGES {
-            return false;
-        }
-        let left = before(source, outer.start, true);
-        let right = after(source, outer.end, true);
-        if left.is_none() && outer.start > MAX_CONTEXT_BYTES
-            || right.is_none() && source.len() - outer.end > MAX_CONTEXT_BYTES
-            || left.and_then(punctuation) == Some(b'?')
-            || right.and_then(punctuation) == Some(b':')
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn hocon_value(
-    source: &str,
-    range: &Range<usize>,
-    spans: &[crate::domain::hocon::HoconHighlight],
-) -> bool {
-    let starts_value = before(source, range.start, false).is_some_and(|(offset, ch)| {
-        matches!(ch, b'=' | b':' | b'[' | b',') && role_at(spans, offset) == Some(H::Punctuation)
-    });
-    let ends_value = match after(source, range.end, false) {
-        None => source.len() - range.end <= MAX_CONTEXT_BYTES,
-        Some((_, b'\r' | b'\n' | b'}' | b']' | b',' | b'#')) => true,
-        Some((index, b'/')) => source.as_bytes().get(index + 1) == Some(&b'/'),
-        _ => false,
-    };
-    starts_value && ends_value
-}
-
-/// Только текущий полный структурный снимок без ошибок. В частности, визуальная
-/// проекция старой подсветки при незаконченной проверке не даёт разрешения на hover.
+/// Только текущий снимок, подтвердивший границы и роль литерала.
+/// Допускаются независимые доказанные значения вне локальной ошибки;
+/// проекция старой подсветки разрешения на форматирование не даёт.
 pub fn at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
     let value = literal_at(document, byte)?;
     may_contain_markup(&document.text[value.range.clone()]).then_some(value)
@@ -201,12 +97,12 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
         Some(ValueRange { range, kind })
     };
     match analysis {
-        SyntaxAnalysis::Json(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            let (range, _) = a
-                .selection_ranges(byte)
-                .take(MAX_RANGES)
-                .find(|(_, quoted)| *quoted)?;
-            if !quoted(single_line(source, &range)?)
+        SyntaxAnalysis::Json(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, JD::ResourceLimit | JD::Unavailable))
+                || !quoted(single_line(source, &range)?)
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, J::String | J::Escape)
                 })
@@ -215,28 +111,53 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             }
             make(range, ValueKind::Json)
         }
-        SyntaxAnalysis::Toml(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            let (range, _) = a
-                .selection_ranges(byte)
-                .take(MAX_RANGES)
-                .find(|(_, quoted)| *quoted)?;
-            if !quoted(single_line(source, &range)?)
+        SyntaxAnalysis::Toml(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, TD::ResourceLimit | TD::Unavailable))
+                || !quoted(single_line(source, &range)?)
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, T::String | T::Escape)
                 })
-                || !toml_value(source, &range, &a.highlights, a.selection_ranges(byte))
             {
                 return None;
             }
             make(range, ValueKind::Toml)
         }
-        SyntaxAnalysis::Yaml(a) if a.has_structure() && a.diagnostics.is_empty() => {
+        SyntaxAnalysis::Yaml(a) => {
             let spans = &a.highlights;
             let span = spans.get(spans.partition_point(|span| span.range.end <= byte))?;
             if !span.range.contains(&byte) || !matches!(span.kind, Y::Plain | Y::Quoted) {
                 return None;
             }
-            let range = span.range.clone();
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, YD::ResourceLimit | YD::Unavailable))
+            {
+                return None;
+            }
+            if matches!(source.as_bytes().get(range.start), Some(b'|' | b'>')) {
+                // Проверяем одну строку внутри доказанного блокового скаляра.
+                // Индикатор, отступы и исходные переводы строк не часть проекции.
+                let line = document.line_range(document.line_index(byte));
+                if line.start <= range.start || line.end > range.end || span.kind != Y::Plain {
+                    return None;
+                }
+                let row = source.get(line.clone())?;
+                let body = line.end - row.trim_start_matches(' ').len()..line.end;
+                if !body.contains(&byte)
+                    || span.range.start > body.start
+                    || span.range.end < body.end
+                {
+                    return None;
+                }
+                return make(body, ValueKind::YamlBlockRow);
+            }
+            if range != span.range {
+                return None;
+            }
             let raw = single_line(source, &range)?;
             if (span.kind == Y::Quoted && !quoted(raw))
                 || (span.kind == Y::Plain
@@ -245,25 +166,14 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
                         || ["true", "false", "null"]
                             .iter()
                             .any(|kind| raw.eq_ignore_ascii_case(kind))))
-                || !a
-                    .selection_ranges(byte)
-                    .take(MAX_RANGES)
-                    .any(|(outer, is_quoted)| {
-                        outer == range && (span.kind != Y::Quoted || is_quoted)
-                    })
-                || !yaml_value(source, &range, spans, a.selection_ranges(byte))
             {
                 return None;
             }
             make(range, ValueKind::Yaml)
         }
-        SyntaxAnalysis::Properties(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            let mut ancestors = a.selection_ranges(byte).take(MAX_RANGES);
-            let (range, _) = ancestors.next()?;
-            single_line(source, &range)?;
-            // У value независимый диапазон внутри записи; у ключа, даже
-            // целиком состоящего из escape, начало записи то же самое.
-            if !ancestors.any(|(outer, _)| outer.start < range.start)
+        SyntaxAnalysis::Properties(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics.iter().any(|d| d.kind == PD::ResourceLimit)
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, P::Value | P::Escape)
                 })
@@ -272,21 +182,46 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
             }
             make(range, ValueKind::Properties)
         }
-        SyntaxAnalysis::Hocon(a) if a.has_structure() && a.diagnostics.is_empty() => {
-            // Include-аргумент не имеет структурного quoted-value диапазона,
-            // подстановки и конкатенации не являются автономным литералом.
-            let (range, is_quoted) = a.selection_ranges(byte).take(MAX_RANGES).next()?;
-            let raw = single_line(source, &range)?;
-            if is_quoted != quoted(raw)
+        SyntaxAnalysis::Hocon(a) => {
+            let range = a.literal_at(byte)?;
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, HD::ResourceLimit | HD::Unavailable))
                 || !covers(&a.highlights, &range, |kind| {
                     matches!(kind, H::String | H::Escape)
                 })
-                || !hocon_value(source, &range, &a.highlights)
             {
+                return None;
+            }
+            let raw = single_line(source, &range)?;
+            if raw.starts_with('"') && !quoted(raw) {
                 return None;
             }
             make(range, ValueKind::Hocon)
         }
+        _ => None,
+    }
+}
+
+/// Идентификатор списка принадлежит только текущему синтаксическому
+/// снимку. Визуальный перенос старой строки не подтверждает её родителя.
+pub fn literal_list_member(document: &PreviewText, literal: &Range<usize>) -> Option<ListMember> {
+    match document.analysis()? {
+        SyntaxAnalysis::Yaml(analysis) => analysis.literal_list_member(literal),
+        SyntaxAnalysis::Hocon(analysis) => analysis.literal_list_member(literal),
+        SyntaxAnalysis::Json(analysis) => analysis.literal_list_member(literal),
+        SyntaxAnalysis::Toml(analysis) => analysis.literal_list_member(literal),
+        _ => None,
+    }
+}
+
+/// Границы доказанного списка нужны только для видимой группы.
+pub fn literal_list_at(document: &PreviewText, byte: usize) -> Option<Range<usize>> {
+    match document.analysis()? {
+        SyntaxAnalysis::Yaml(analysis) => analysis.literal_list_at(byte),
+        SyntaxAnalysis::Hocon(analysis) => analysis.literal_list_at(byte),
+        SyntaxAnalysis::Json(analysis) => analysis.literal_list_at(byte),
+        SyntaxAnalysis::Toml(analysis) => analysis.literal_list_at(byte),
         _ => None,
     }
 }
@@ -314,8 +249,15 @@ pub fn line_values(
             .take_while(|s| s.range().start < line.end)
             .take(128)
         {
-            let byte = span.range().start.max(line.start);
-            if byte < covered || !valid(span.kind()) {
+            let byte = if span.range().start < line.start {
+                // Один span YAML может охватывать весь блок. На следующей строке
+                // запрашиваем первый символ содержимого, а не отступ.
+                let text = &document.text[line.clone()];
+                line.end - text.trim_start_matches(' ').len()
+            } else {
+                span.range().start
+            };
+            if byte >= line.end || byte < covered || !valid(span.kind()) {
                 continue;
             }
             let candidate = if include_plain {
@@ -408,6 +350,129 @@ mod tests {
             at(document, point(document, needle)).is_none(),
             "false candidate at {needle:?}"
         );
+    }
+
+    #[test]
+    fn list_membership_uses_real_direct_siblings_in_supported_arrays() {
+        let cases = [
+            (
+                "list.yml",
+                "list: [\n  '&aFirst', 'plain',\n  '&bSecond',\n  ['&cNested'],\n  '&dLast'\n]\nother: '&eField'\n",
+            ),
+            (
+                "list.conf",
+                "list = [\n  \"&aFirst\", \"plain\",\n  \"&bSecond\",\n  [\"&cNested\"],\n  \"&dLast\"\n]\nother = \"&eField\"\n",
+            ),
+            (
+                "list.toml",
+                "list = [\n  '&aFirst', 'plain',\n  '&bSecond',\n  ['&cNested'],\n  '&dLast'\n]\nother = '&eField'\n",
+            ),
+            (
+                "list.json",
+                "{\"list\": [\n  \"&aFirst\", \"plain\",\n  \"&bSecond\",\n  [\"&cNested\"],\n  \"&dLast\"\n],\"other\": \"&eField\"}\n",
+            ),
+        ];
+        for (path, source) in cases {
+            let d = doc(path, source);
+            let member = |needle| {
+                let value =
+                    literal_at(&d, point(&d, needle)).unwrap_or_else(|| panic!("{path}: {needle}"));
+                literal_list_member(&d, &value.range)
+            };
+            let first = member("&aFirst").unwrap_or_else(|| panic!("{path}: first"));
+            let plain = member("plain").unwrap_or_else(|| panic!("{path}: plain"));
+            let second = member("&bSecond").unwrap_or_else(|| panic!("{path}: second"));
+            let nested = member("&cNested").unwrap_or_else(|| panic!("{path}: nested"));
+            let last = member("&dLast").unwrap_or_else(|| panic!("{path}: last"));
+            assert_eq!(first.list_start, second.list_start, "{path}");
+            assert_eq!(second.list_start, last.list_start, "{path}");
+            assert_ne!(second.list_start, nested.list_start, "{path}");
+            assert_eq!(first.next_item_start, Some(plain.item_start), "{path}");
+            assert_eq!(plain.next_item_start, Some(second.item_start), "{path}");
+            assert_ne!(second.next_item_start, Some(last.item_start), "{path}");
+            assert_eq!(last.next_item_start, None, "{path}");
+            assert!(member("&eField").is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn list_membership_keeps_yaml_blocks_separate_and_rejects_stale_analysis() {
+        let d = doc(
+            "list.yml",
+            "list:\n  - '&aFirst'\n  - '&bSecond'\n  - name: '&cField'\n  - |\n    &dBlock\n  - - '&eNested'\n    - '&fMore'\n  - '&1Last'\n",
+        );
+        let member = |needle| {
+            let value = literal_at(&d, point(&d, needle)).unwrap();
+            literal_list_member(&d, &value.range)
+        };
+        let first = member("&aFirst").unwrap();
+        let second = member("&bSecond").unwrap();
+        let nested = member("&eNested").unwrap();
+        let more = member("&fMore").unwrap();
+        assert_eq!(first.next_item_start, Some(second.item_start));
+        assert_eq!(nested.next_item_start, Some(more.item_start));
+        assert_ne!(first.list_start, nested.list_start);
+        assert!(member("&cField").is_none());
+        assert!(member("&dBlock").is_none());
+        assert_eq!(first.list_start, member("&1Last").unwrap().list_start);
+        let value = literal_at(&d, point(&d, "&aFirst")).unwrap();
+        let projected = d.projected_for_test(Arc::from(d.text.replace("&aFirst", "&aOther")));
+        assert!(literal_list_member(&projected, &value.range).is_none());
+    }
+
+    #[test]
+    fn text_list_membership_crosses_comments_and_keeps_empty_items() {
+        for (path, text) in [
+            (
+                "list.yml",
+                "l:\n  - '&aЦвет' # inline\n  # within\n  - ''\n  - 'plain'\nother: 'stop'\n",
+            ),
+            (
+                "list.conf",
+                "l = [\n  \"&aЦвет\", # inline\n  # within\n  \"\",\n  \"plain\"\n]\nother = \"stop\"\n",
+            ),
+        ] {
+            let d = doc(path, text);
+            let member = |line| {
+                let values = line_values(&d, d.line_range(line), true);
+                let [value] = values.as_slice() else {
+                    panic!("ожидался один литерал {path}:{line}");
+                };
+                literal_list_member(&d, &value.range)
+            };
+            let first = member(1).unwrap();
+            let empty = member(3).unwrap();
+            let plain = member(4).unwrap();
+            assert_eq!(first.list_start, plain.list_start, "{path}");
+            assert_eq!(first.next_item_start, Some(empty.item_start), "{path}");
+            assert_eq!(empty.next_item_start, Some(plain.item_start), "{path}");
+            assert_eq!(plain.next_item_start, None, "{path}");
+            let comment = literal_list_at(&d, point(&d, "within")).unwrap();
+            assert_eq!(
+                comment,
+                first.list_start as usize..first.list_end as usize,
+                "{path}"
+            );
+            assert!(member(d.line_index(point(&d, "stop"))).is_none());
+        }
+    }
+
+    #[test]
+    fn list_membership_does_not_promote_an_unclosed_hocon_array() {
+        let d = doc(
+            "list.conf",
+            "ready = [\"&aFirst\", \"&bSecond\"]\nunfinished = [\n  \"&cThird\",\n  \"&dFourth\",\n",
+        );
+        let member = |needle| {
+            let value = literal_at(&d, point(&d, needle)).unwrap();
+            literal_list_member(&d, &value.range)
+        };
+        assert_eq!(
+            member("&aFirst").unwrap().next_item_start,
+            Some(member("&bSecond").unwrap().item_start)
+        );
+        assert!(member("&cThird").is_none());
+        assert!(member("&dFourth").is_none());
     }
 
     #[test]
@@ -505,6 +570,113 @@ other = "&aHello"
     }
 
     #[test]
+    fn yaml_block_rows_follow_proven_value_boundaries_and_keep_raw_quotes() {
+        for indicator in ["|", ">", "|-", ">+", "|2-", ">-2"] {
+            let source = format!(
+                "notice: {indicator} # &cHeader\r\n  &6[☮]&e Радар %radar_limit%\r\n    \"&aA\\nЖ\"\r\n\r\n  plain value\r\nnext: '&bInline'\r\n# &dComment\r\n"
+            );
+            let d = doc("block.yml", &source);
+            rejected(&d, "&cHeader");
+            rejected(&d, "&dComment");
+            for (row, raw) in [(1, "&6[☮]&e Радар %radar_limit%"), (2, "\"&aA\\nЖ\"")] {
+                let found = line_values(&d, d.line_range(row), false);
+                assert_eq!(found.len(), 1, "{indicator} row {row}: {found:?}");
+                let val = &found[0];
+                assert_eq!(val.kind, ValueKind::YamlBlockRow);
+                assert_eq!(&source[val.range.clone()], raw);
+                let decoded = decode_literal_with_offsets(val.kind, raw).unwrap();
+                assert_eq!(decoded.text, raw);
+                assert_eq!(decoded.interior, 0..raw.len());
+                for (i, (byte, _)) in raw.char_indices().enumerate() {
+                    let pos = decoded.source_at(byte).unwrap();
+                    assert_eq!((usize::from(pos.byte), usize::from(pos.column)), (byte, i));
+                }
+            }
+            assert!(line_values(&d, d.line_range(3), true).is_empty());
+            assert!(line_values(&d, d.line_range(4), false).is_empty());
+            assert_eq!(line_values(&d, d.line_range(4), true).len(), 1);
+            value(&d, "&bInline", "'&bInline'", "&bInline");
+        }
+        let d = doc(
+            "block.yml",
+            "? |\n  &aKey\n: value\nlist:\n  - |\n    &bItem\n# &cComment\n",
+        );
+        rejected(&d, "&aKey");
+        value(&d, "&bItem", "&bItem", "&bItem");
+        rejected(&d, "&cComment");
+    }
+
+    #[test]
+    fn yaml_retains_only_proven_literals_on_both_sides_of_local_recovery() {
+        let cases = [
+            ("bad: \"&cBad", "bad: \"&cBad\""),
+            ("bad: ['&cBad', 2", "bad: ['&cBad', 2]"),
+        ];
+        for (invalid, fixed) in cases {
+            let source = format!(
+                "before: '&aBefore'\nlocal:\n  one: '&dOne'\n  {invalid}\n  two: '&eTwo'\nnext: '&bAfter'\nplain: Just text\n"
+            );
+            let d = doc("x.yml", &source);
+            let Some(SyntaxAnalysis::Yaml(analysis)) = d.analysis() else {
+                panic!("YAML expected");
+            };
+            assert!(!analysis.has_structure());
+            assert!(analysis.diagnostics.iter().any(|d| d.kind == YD::Syntax));
+            for (row, markup) in [(0, "&aBefore"), (2, "&dOne"), (4, "&eTwo"), (5, "&bAfter")] {
+                value(&d, markup, &format!("'{markup}'"), markup);
+                assert_eq!(line_values(&d, d.line_range(row), false).len(), 1);
+            }
+            rejected(&d, "&cBad");
+            assert!(line_values(&d, d.line_range(3), true).is_empty());
+            assert!(line_values(&d, d.line_range(6), false).is_empty());
+            let plain = line_values(&d, d.line_range(6), true);
+            assert_eq!(plain.len(), 1);
+            assert_eq!(&d.text[plain[0].range.clone()], "Just text");
+
+            let repaired = doc("x.yml", &source.replace(invalid, fixed));
+            assert!(repaired.analysis().is_some_and(|analysis| {
+                matches!(analysis, SyntaxAnalysis::Yaml(a) if a.has_structure() && a.diagnostics.is_empty())
+            }));
+            assert!(at(&repaired, point(&repaired, "&cBad")).is_some());
+
+            // Ожидающая анализа новая ревизия не наследует доказательство.
+            let projected = d.projected_for_test(Arc::from(source.replace("&aBefore", "&6Before")));
+            rejected(&projected, "&6Before");
+            rejected(&projected, "&bAfter");
+            assert!(line_values(&projected, projected.line_range(6), true).is_empty());
+        }
+    }
+
+    #[test]
+    fn yaml_does_not_promote_content_of_an_error_root_or_complex_key() {
+        let broken = doc(
+            "x.yml",
+            "before: '&aBefore'\nlocal:\n  bad: \"&cBad\" trailing\nnext: '&bAfter'\n",
+        );
+        let Some(SyntaxAnalysis::Yaml(analysis)) = broken.analysis() else {
+            panic!("YAML expected");
+        };
+        assert!(!analysis.has_structure());
+        assert!(!analysis.diagnostics.is_empty());
+        // Эта грамматика возвращает ERROR для всего корня. Нельзя
+        // интерпретировать похожие на значения дочерние recovery-узлы.
+        assert!(
+            (0..broken.line_count())
+                .all(|i| { line_values(&broken, broken.line_range(i), true).is_empty() })
+        );
+
+        let valid = doc(
+            "x.yml",
+            "? {name: '&cNestedKey'}\n: value\nlist: ['&dArrayKey': '&aValue']\ntag: !!str '&bTagged'\nanchor: &foo '&eAnchored'\n",
+        );
+        value(&valid, "&aValue", "'&aValue'", "&aValue");
+        for needle in ["&cNestedKey", "&dArrayKey", "&bTagged", "&eAnchored"] {
+            rejected(&valid, needle);
+            assert!(literal_at(&valid, point(&valid, needle)).is_none());
+        }
+    }
+
+    #[test]
     fn toml_quoted_keys_look_like_strings_but_only_values_are_candidates() {
         let d = doc(
             "x.toml",
@@ -556,6 +728,107 @@ other = "&aHello"
     }
 
     #[test]
+    fn json_and_toml_keep_independent_values_around_local_error() {
+        let d = doc(
+            "x.json",
+            r#"{"before":{"color":"&aBefore"},"broken": ,"after":{"color":"&cAfter"},"&dKey":"plain"}"#,
+        );
+        let Some(SyntaxAnalysis::Json(analysis)) = d.analysis() else {
+            panic!("JSON expected")
+        };
+        assert!(!analysis.has_structure());
+        assert!(!analysis.diagnostics.is_empty());
+        value(&d, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&d, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&d, "&dKey");
+        let bad_escape = doc(
+            "x.json",
+            r#"{"before":"&aBefore","bad":"&b\q","second":"&d\uZZZZ","after":"&cAfter"}"#,
+        );
+        value(&bad_escape, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&bad_escape, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&bad_escape, "&b");
+        rejected(&bad_escape, "&d");
+
+        let d = doc(
+            "x.toml",
+            "[before]\ncolor = '&aBefore'\n[broken]\noops = ]\n[after]\ncolor = '&cAfter'\n'&dKey' = 'plain'\n",
+        );
+        let Some(SyntaxAnalysis::Toml(analysis)) = d.analysis() else {
+            panic!("TOML expected")
+        };
+        assert!(!analysis.has_structure());
+        assert!(!analysis.diagnostics.is_empty());
+        value(&d, "&aBefore", "'&aBefore'", "&aBefore");
+        value(&d, "&cAfter", "'&cAfter'", "&cAfter");
+        rejected(&d, "&dKey");
+        let projected = d.projected_for_test(Arc::from(d.text.replace("&aBefore", "&6Edited")));
+        rejected(&projected, "&6Edited");
+        rejected(&projected, "&cAfter");
+    }
+
+    #[test]
+    fn properties_distinguishes_all_invalid_logical_records_from_good_values() {
+        let d = doc(
+            "x.properties",
+            "before=&aBefore\nbad=&b\\u00ZZ\n\\u00ZZ=&dInvalidKey\nafter=&cAfter\ncontinued=&eFirst\\\n  continuation\n",
+        );
+        let Some(SyntaxAnalysis::Properties(a)) = d.analysis() else {
+            panic!("Properties expected")
+        };
+        assert_eq!(a.diagnostics.len(), 1);
+        value(&d, "&aBefore", "&aBefore", "&aBefore");
+        value(&d, "&cAfter", "&cAfter", "&cAfter");
+        for needle in ["&b", "&dInvalidKey", "&eFirst"] {
+            rejected(&d, needle);
+        }
+    }
+
+    #[test]
+    fn hocon_retains_values_through_known_local_errors_but_not_unknown_suffix() {
+        let d = doc(
+            "x.conf",
+            "before {color = \"&aBefore\"}\nbad = ]\nother = \"&b\\q\"\nsecond = \"&d\\uZZZZ\"\nafter {color = \"&cAfter\"}\n",
+        );
+        let Some(SyntaxAnalysis::Hocon(a)) = d.analysis() else {
+            panic!("HOCON expected")
+        };
+        assert!(!a.has_structure());
+        assert_eq!(a.diagnostics.len(), 1);
+        value(&d, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&d, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&d, "&b");
+        rejected(&d, "&d");
+        let fatal = doc(
+            "x.conf",
+            "before {color = \"&aBefore\"}\nbad = [\n  \"&bUnclosed\",\n  }\nafter {color = \"&cUnknown\"}\n",
+        );
+        value(&fatal, "&aBefore", "\"&aBefore\"", "&aBefore");
+        rejected(&fatal, "&cUnknown");
+    }
+
+    #[test]
+    fn invalid_key_escapes_do_not_certify_their_field_values() {
+        let json = doc(
+            "x.json",
+            r#"{"before":"&aBefore","bad\uZZZZ":"&bNo","also\uQQQQ":"&dNo","after":"&cAfter"}"#,
+        );
+        value(&json, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&json, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&json, "&bNo");
+        rejected(&json, "&dNo");
+
+        let hocon = doc(
+            "x.conf",
+            "before = \"&aBefore\"\n\"bad\\q\" = \"&bNo\"\n\"also\\q\" = \"&dNo\"\nafter = \"&cAfter\"\n",
+        );
+        value(&hocon, "&aBefore", "\"&aBefore\"", "&aBefore");
+        value(&hocon, "&cAfter", "\"&cAfter\"", "&cAfter");
+        rejected(&hocon, "&bNo");
+        rejected(&hocon, "&dNo");
+    }
+
+    #[test]
     fn lost_context_is_not_proof_of_value_role() {
         let long_key = doc(
             "x.toml",
@@ -586,7 +859,10 @@ other = "&aHello"
         let stale = d.projected_for_test(Arc::from(r#"{"v":"&bHi"}"#));
         rejected(&stale, "&bHi");
         let invalid = doc("x.json", r#"{"v":"&aHi",}"#);
-        rejected(&invalid, "&aHi");
+        // Завершённая пара не теряет роль из-за лишней запятой после неё.
+        value(&invalid, "&aHi", "\"&aHi\"", "&aHi");
+        let broken_value = doc("x.json", r#"{"v":"&aHi\q"}"#);
+        rejected(&broken_value, "&aHi");
         let script = doc("x.sh", "echo '&aHi'");
         rejected(&script, "&aHi");
         let long = doc(

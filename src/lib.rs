@@ -15,6 +15,8 @@ pub use msstudio_languages::yaml;
 pub use msstudio_projects::appearance;
 pub use msstudio_projects::config_search;
 pub use msstudio_projects::image_preview;
+pub use msstudio_projects::java_download;
+pub use msstudio_projects::keymap;
 pub use msstudio_projects::minecraft_fonts;
 pub use msstudio_projects::project_files;
 pub use msstudio_projects::projects;

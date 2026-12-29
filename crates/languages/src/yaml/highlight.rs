@@ -1,5 +1,6 @@
 //! Tree-sitter разбирает цельный документ, включая многострочные узлы.
 
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -36,10 +37,12 @@ const IDEA_HIGHLIGHTS_QUERY: &str = r#"
 /// Грамматика и запрос общие для всех документов. Сам парсер не хранит текст.
 static GRAMMAR: OnceLock<Option<Grammar>> = OnceLock::new();
 
+type Highlighted = (Vec<YamlHighlight>, Structure, Vec<Range<usize>>);
+
 pub(super) fn highlight(
     source: &str,
     deadline: Instant,
-) -> Result<(Vec<YamlHighlight>, Structure), YamlDiagnosticKind> {
+) -> Result<Highlighted, YamlDiagnosticKind> {
     let grammar = GRAMMAR
         .get_or_init(|| {
             Grammar::new(
@@ -51,25 +54,33 @@ pub(super) fn highlight(
         .as_ref()
         .ok_or(YamlDiagnosticKind::Unavailable)?;
 
-    let (raw, structure) = grammar.captures(source, deadline, |capture_name, node, source| {
-        let mut kind = highlight_kind(capture_name, node, source)?;
-        let mut range = node.byte_range();
-        // IDEA lexes the terminal colon of a %TAG prefix as a separator:
-        // '%' and ':' stay neutral, the intervening text is SCALAR_KEY.
-        // Preserve this observed coloring without affecting validation.
-        if node.kind() == "tag_directive"
-            && let Some(prefix) = source
-                .get(range.clone())
-                .and_then(|text| text.strip_prefix('%'))
-            && let Some(key) = prefix.trim_end_matches([' ', '\t']).strip_suffix(':')
-        {
-            range.start += 1;
-            range.end = range.start + key.trim_end_matches([' ', '\t']).len();
-            kind = YamlHighlightKind::Key;
-        }
-        Some(YamlHighlight { range, kind })
-    })?;
-    Ok((disjoint_ranges(&raw, priority)?, structure))
+    let mut numbers = Vec::new();
+    let (raw, structure) =
+        grammar.captures(source, deadline, &[], |capture_name, node, source| {
+            let mut kind = highlight_kind(capture_name, node, source)?;
+            let mut range = node.byte_range();
+            if kind == YamlHighlightKind::Number
+                && numbers.len() < crate::syntax::MAX_HIGHLIGHTS
+                && let Some(number) = super::literal_value::numeric_range(node, source)
+            {
+                numbers.push(number);
+            }
+            // IDEA lexes the terminal colon of a %TAG prefix as a separator:
+            // '%' and ':' stay neutral, the intervening text is SCALAR_KEY.
+            // Preserve this observed coloring without affecting validation.
+            if node.kind() == "tag_directive"
+                && let Some(prefix) = source
+                    .get(range.clone())
+                    .and_then(|text| text.strip_prefix('%'))
+                && let Some(key) = prefix.trim_end_matches([' ', '\t']).strip_suffix(':')
+            {
+                range.start += 1;
+                range.end = range.start + key.trim_end_matches([' ', '\t']).len();
+                kind = YamlHighlightKind::Key;
+            }
+            Some(YamlHighlight { range, kind })
+        })?;
+    Ok((disjoint_ranges(&raw, priority)?, structure, numbers))
 }
 
 fn highlight_kind(capture: &str, node: Node<'_>, source: &str) -> Option<YamlHighlightKind> {
@@ -109,12 +120,23 @@ fn is_numeric_scalar(node: Node<'_>, source: &str) -> bool {
                 .is_some_and(is_decimal_literal))
 }
 
-fn is_mapping_key(node: Node<'_>) -> bool {
-    let Some(flow) = node.parent().filter(|parent| parent.kind() == "flow_node") else {
-        return false;
-    };
-    flow.parent()
-        .is_some_and(|pair| pair.child_by_field_name("key") == Some(flow))
+fn is_mapping_key(mut node: Node<'_>) -> bool {
+    // Поле key может содержать целую коллекцию. Числа внутри её значений
+    // тоже составляют ключ внешней пары, а не значения конфигурации.
+    for _ in 0..128 {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if matches!(parent.kind(), "block_mapping_pair" | "flow_pair")
+            && parent.child_by_field_name("key") == Some(node)
+            || parent.kind() == "flow_mapping" && node.kind() == "flow_node"
+        {
+            return true;
+        }
+        node = parent;
+    }
+    // За пределами проверяемой глубины не подтверждаем числовую роль.
+    true
 }
 
 fn explicitly_string(node: Node<'_>, source: &str) -> bool {

@@ -4,7 +4,8 @@
 use crate::domain::{
     projects::ProjectId,
     session::{
-        MAX_PROJECTS, PanelState, ProjectSessionState, SessionPanel, SessionState, WindowState,
+        DialogWindowKind, DialogWindowState, DialogWindows, MAX_PROJECTS, PanelState,
+        ProjectSessionState, SessionPanel, SessionState, WindowState,
     },
 };
 
@@ -28,6 +29,7 @@ pub(super) struct Session {
     last_project: Option<ProjectId>,
     startup_restore: bool,
     pending_layout: Option<PanelState>,
+    dialog_windows: DialogWindows,
     revision: u64,
 }
 
@@ -76,6 +78,10 @@ impl Action {
                 | Self::CloseFile(_)
                 | Self::CloseFocusedContent
                 | Self::CloseFileGroup(_, _)
+                | Self::PluginBoard(
+                    _,
+                    super::PluginBoardAction::Close | super::PluginBoardAction::CloseGroup(_)
+                )
                 | Self::NextFile
                 | Self::PreviousFile
                 | Self::ConfirmSwitcher
@@ -85,6 +91,51 @@ impl Action {
 }
 
 impl Presentation {
+    pub fn dialog_window_geometry(&self, kind: DialogWindowKind) -> DialogWindowState {
+        if kind == DialogWindowKind::Settings {
+            return DialogWindowState {
+                size: self.settings.window_size,
+                position: self.settings.window_position,
+            };
+        }
+        self.session.dialog_windows.get(kind)
+    }
+
+    /// Геометрия не является черновиком запуска или результатом операции
+    /// с проектом: сохраняем её даже при загрузке, независимо от ОК/Отмена.
+    pub fn set_dialog_window_geometry(
+        &mut self,
+        kind: DialogWindowKind,
+        geometry: DialogWindowState,
+    ) -> Effect {
+        if !self.session.dialog_windows.set(kind, geometry) {
+            return Effect::None;
+        }
+        self.session_changed();
+        Effect::Changed
+    }
+
+    pub fn visible_dialog_window_kind(&self) -> Option<DialogWindowKind> {
+        if self.settings_open() {
+            (!self.settings.storage.confirming()).then_some(DialogWindowKind::Settings)
+        } else if let Some(dialog) = &self.projects.run_settings {
+            Some(if dialog.download_open() {
+                DialogWindowKind::JavaDownload
+            } else {
+                DialogWindowKind::RunSettings
+            })
+        } else if self.projects.materials.is_some() {
+            Some(DialogWindowKind::Materials)
+        } else if self
+            .project_manager_model()
+            .is_some_and(|model| !model.add_root_only && model.root_dialog.is_none())
+        {
+            Some(DialogWindowKind::Projects)
+        } else {
+            None
+        }
+    }
+
     pub fn session_revision(&self) -> u64 {
         self.session.revision
     }
@@ -113,6 +164,14 @@ impl Presentation {
                     .restore_panels
                     .is_some_and(|(visible, _)| visible[PanelId::Configuration.index()]),
             },
+            resources: crate::domain::session::SidePanelState {
+                visible: self.panel_visible(PanelId::Resources),
+                width: self.sizes.resources_width,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Resources.index()]),
+            },
+            resource_tab: self.resource_tab(),
             plugins: crate::domain::session::SidePanelState {
                 visible: self.visible[3],
                 width: self.sizes.plugins_width,
@@ -156,6 +215,8 @@ impl Presentation {
 
     pub(super) fn apply_panel_session(&mut self, state: &PanelState) {
         debug_assert!(state.side_sizes_are_widths);
+        // Восстановление видимости не разрешает предзагрузку звука.
+        self.resources.reset_browser();
         if self.panel_visible(PanelId::Notifications) {
             self.notifications.mark_all_read();
         }
@@ -165,13 +226,14 @@ impl Presentation {
                 && !state.problems.visible
                 && !state.server.visible
                 && !state.colors.visible,
-            state.logs.visible && !state.configuration.visible,
+            state.logs.visible && !state.configuration.visible && !state.resources.visible,
             state.plugins.visible,
             false,
             state.problems.visible && !state.server.visible && !state.colors.visible,
             state.server.visible && !state.colors.visible,
-            state.configuration.visible,
+            state.configuration.visible && !state.resources.visible,
             state.colors.visible,
+            state.resources.visible,
         ];
         self.sizes = PanelSizes {
             notifications_width: self.sizes.notifications_width,
@@ -187,6 +249,8 @@ impl Presentation {
         self.sizes.resize(PanelId::Logs, state.logs.width);
         self.sizes
             .resize(PanelId::Configuration, state.configuration.width);
+        self.sizes.resize(PanelId::Resources, state.resources.width);
+        self.restore_resource_tab(state.resource_tab);
         self.maximized_panel = state
             .maximized
             .and_then(from_saved_panel)
@@ -207,15 +271,18 @@ impl Presentation {
                     && !state.problems.restore_visible
                     && !state.server.restore_visible
                     && !state.colors.restore_visible,
-                state.logs.restore_visible && !state.configuration.restore_visible,
+                state.logs.restore_visible
+                    && !state.configuration.restore_visible
+                    && !state.resources.restore_visible,
                 state.plugins.restore_visible,
                 false,
                 state.problems.restore_visible
                     && !state.server.restore_visible
                     && !state.colors.restore_visible,
                 state.server.restore_visible && !state.colors.restore_visible,
-                state.configuration.restore_visible,
+                state.configuration.restore_visible && !state.resources.restore_visible,
                 state.colors.restore_visible,
+                state.resources.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -246,7 +313,8 @@ impl Presentation {
             .iter()
             .map(project_snapshot_cost)
             .sum();
-        while cost + self.color_presets.stored_cost() > HISTORY_BUDGET
+        while cost + self.color_presets.stored_cost() + self.settings.keymap.stored_cost()
+            > HISTORY_BUDGET
             && self.session.projects.len() > 1
         {
             cost = cost.saturating_sub(project_snapshot_cost(&self.session.projects.remove(0)));
@@ -286,10 +354,16 @@ impl Presentation {
         }
         self.settings.current = state.appearance;
         self.settings.color_preview = state.color_preview;
+        self.settings.keymap = state.keymap;
+        self.settings.window_size = state.settings_window_size;
+        self.settings.window_position = state.settings_window_position;
+        self.settings.sidebar_width = state.settings_sidebar_width;
+        self.session.dialog_windows = state.dialog_windows;
         self.settings.disabled_extensions = state.disabled_extensions;
         self.settings.extensions = crate::extensions::catalog();
         self.server_console_ratio = state.server_console_ratio;
         self.color_presets = state.color_presets;
+        self.restore_resource_favorites(state.resource_favorites);
         self.colors = None;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
@@ -322,9 +396,15 @@ impl Presentation {
         SessionState {
             appearance: self.settings.current,
             color_preview: self.settings.color_preview.clone(),
+            keymap: self.settings.keymap.clone(),
+            settings_window_size: self.settings.window_size,
+            settings_window_position: self.settings.window_position,
+            settings_sidebar_width: self.settings.sidebar_width,
+            dialog_windows: self.session.dialog_windows.clone(),
             disabled_extensions: self.settings.disabled_extensions.clone(),
             server_console_ratio: self.server_console_ratio,
             color_presets: self.color_presets.clone(),
+            resource_favorites: self.resource_favorites().to_vec(),
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),
             panels: self.panel_session(),
@@ -370,6 +450,7 @@ fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
         PanelId::Terminal => SessionPanel::Terminal,
         PanelId::Logs => SessionPanel::Logs,
         PanelId::Configuration => SessionPanel::Configuration,
+        PanelId::Resources => SessionPanel::Resources,
         PanelId::Plugins => SessionPanel::Plugins,
         PanelId::Problems => SessionPanel::Problems,
         PanelId::Server => SessionPanel::Server,
@@ -383,6 +464,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Terminal => Some(PanelId::Terminal),
         SessionPanel::Logs => Some(PanelId::Logs),
         SessionPanel::Configuration => Some(PanelId::Configuration),
+        SessionPanel::Resources => Some(PanelId::Resources),
         SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Problems => Some(PanelId::Problems),
         SessionPanel::Server => Some(PanelId::Server),
@@ -394,6 +476,44 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_windows_revise_global_session_only_on_committed_change() {
+        use crate::domain::session::{DialogWindowPosition, DialogWindowSize};
+        let mut state = Presentation::default();
+        let kind = DialogWindowKind::RunSettings;
+        let size = DialogWindowSize::from_points([820, 520]).unwrap();
+        let position = DialogWindowPosition::from_basis_points([Some(7000), None]).unwrap();
+        let geometry = DialogWindowState { size, position };
+        let revision = state.session_revision();
+        assert_eq!(
+            state.set_dialog_window_geometry(kind, geometry),
+            Effect::Changed
+        );
+        assert_ne!(state.session_revision(), revision);
+        let revision = state.session_revision();
+        assert_eq!(
+            state.set_dialog_window_geometry(kind, geometry),
+            Effect::None
+        );
+        assert_eq!(state.session_revision(), revision);
+        assert_eq!(
+            state.dialog_window_geometry(DialogWindowKind::Settings),
+            DialogWindowKind::Settings.default_geometry()
+        );
+        assert_eq!(
+            state.dialog_window_geometry(DialogWindowKind::Projects),
+            DialogWindowKind::Projects.default_geometry()
+        );
+        let snapshot = state.session_snapshot(Default::default());
+        let mut restored = Presentation::default();
+        restored.load_session(snapshot);
+        assert_eq!(restored.dialog_window_geometry(kind), geometry);
+        assert_eq!(
+            restored.dialog_window_geometry(DialogWindowKind::Materials),
+            DialogWindowKind::Materials.default_geometry()
+        );
+    }
 
     #[test]
     fn server_bottom_panel_has_independent_height_focus_and_restore() {
@@ -430,6 +550,54 @@ mod tests {
             ),
             (2700, 3900, 5100)
         );
+    }
+
+    #[test]
+    fn resource_panel_keeps_width_tab_and_favorites_across_hide_and_restore() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Configuration, 377));
+        state.dispatch(Action::ResizePanel(PanelId::Logs, 285));
+        state.dispatch(Action::ActivatePanel(PanelId::Resources));
+        state.dispatch(Action::ResizePanel(PanelId::Resources, 428));
+        state.restore_resource_tab(crate::domain::session::ResourceTab::Favorites);
+        state.restore_resource_favorites(vec!["minecraft:entity.generic.eat".into()]);
+        let model = state.model();
+        assert!(model.resources.is_some());
+        assert!(
+            model.configuration.is_none() && model.logs.is_none() && model.notifications.is_none()
+        );
+        assert_eq!(model.focus, FocusTarget::Panel(PanelId::Resources));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Resources));
+        state.dispatch(Action::ToggleAllPanels);
+        let saved = state.panel_session();
+        assert!(saved.resources.restore_visible && !saved.resources.visible);
+        assert_eq!(
+            saved.resource_tab,
+            crate::domain::session::ResourceTab::Favorites
+        );
+        assert_eq!(
+            state
+                .session_snapshot(WindowState::default())
+                .resource_favorites,
+            vec![String::from("minecraft:entity.generic.eat")]
+        );
+        let mut restored = Presentation::default();
+        restored.apply_panel_session(&saved);
+        restored.dispatch(Action::ToggleAllPanels);
+        let model = restored.model();
+        assert!(model.resources.is_some());
+        assert_eq!(model.maximized_panel, Some(PanelId::Resources));
+        assert_eq!(model.sizes.resources_width, 428);
+        assert_eq!(
+            restored.resource_tab(),
+            crate::domain::session::ResourceTab::Favorites
+        );
+        restored.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        assert!(restored.model().resources.is_none());
+        assert_eq!(restored.model().sizes.configuration_width, 377);
+        restored.dispatch(Action::ActivatePanel(PanelId::Resources));
+        assert_eq!(restored.model().sizes.resources_width, 428);
+        assert_eq!(restored.model().sizes.logs_width, 285);
     }
 
     #[test]

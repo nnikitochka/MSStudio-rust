@@ -54,9 +54,15 @@ fn example(project: &Project) -> SessionState {
     let other = ProjectFileId::new(server, "plugins/Plugin/config.yml".into());
     SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
+        keymap: Default::default(),
+        settings_window_size: Default::default(),
+        settings_window_position: Default::default(),
+        settings_sidebar_width: None,
+        dialog_windows: Default::default(),
         color_preview: crate::appearance::ColorPreviewSettings::default(),
         server_console_ratio: ServerConsoleRatio::default(),
         disabled_extensions: Default::default(),
+        resource_favorites: Vec::new(),
         color_presets: Default::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
@@ -105,6 +111,8 @@ fn example(project: &Project) -> SessionState {
             details_size: 190,
             logs: Default::default(),
             configuration: Default::default(),
+            resources: Default::default(),
+            resource_tab: Default::default(),
             plugins: Default::default(),
             problems: Default::default(),
             server: Default::default(),
@@ -516,6 +524,57 @@ fn configuration_session_is_optional_and_normalizes_right_panel_conflicts() {
 }
 
 #[test]
+fn resources_right_island_restores_only_owner_and_keeps_old_profiles() {
+    let mut old = serde_json::to_value(SessionState::default()).unwrap();
+    let object = old["panels"].as_object_mut().unwrap();
+    object.remove("resources");
+    object.remove("resource_tab");
+    old.as_object_mut().unwrap().remove("resource_favorites");
+    let old: SessionState = serde_json::from_value(old).unwrap();
+    assert_eq!(old.panels.resources, SidePanelState::default());
+    assert_eq!(old.panels.resource_tab, ResourceTab::Sounds);
+    assert!(old.resource_favorites.is_empty());
+
+    let mut state = old;
+    state.panels.resources = SidePanelState {
+        visible: true,
+        width: 437,
+        restore_visible: true,
+    };
+    state.panels.configuration = SidePanelState {
+        visible: true,
+        width: 321,
+        restore_visible: true,
+    };
+    state.panels.logs = SidePanelState {
+        visible: true,
+        width: 295,
+        restore_visible: true,
+    };
+    state.panels.focus = Some(SessionPanel::Resources);
+    state.panels.maximized = Some(SessionPanel::Resources);
+    state.panels.resource_tab = ResourceTab::Favorites;
+    state.panels.restore = Some(([false, false, false], Some(SessionPanel::Resources)));
+    state.resource_favorites = vec![
+        "minecraft:entity.generic.eat".into(),
+        "minecraft:entity.generic.drink".into(),
+    ];
+    assert!(state.retire_file_details());
+    assert!(state.panels.resources.visible && state.panels.resources.restore_visible);
+    assert!(!state.panels.logs.visible && !state.panels.configuration.visible);
+    assert!(!state.panels.logs.restore_visible && !state.panels.configuration.restore_visible);
+    assert_eq!(state.panels.resources.width, 437);
+    assert_eq!(state.panels.configuration.width, 321);
+    assert_eq!(state.panels.logs.width, 295);
+    assert!(state.validate().is_ok());
+    let restored: SessionState =
+        serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    assert_eq!(restored, state);
+    state.panels.resources.width = MAX_SIDE_WIDTH + 1;
+    assert!(!state.panels.valid_sizes());
+}
+
+#[test]
 fn old_session_without_problems_restores_terminal_and_default_hidden_problems() {
     let mut json = serde_json::to_value(SessionState::default()).unwrap();
     json["panels"].as_object_mut().unwrap().remove("problems");
@@ -609,4 +668,117 @@ fn extension_choices_are_persisted_by_id_and_old_profiles_default_enabled() {
         .unwrap();
     repo.save(&read).unwrap();
     assert!(repo.load().unwrap().disabled_extensions.is_empty());
+}
+
+#[test]
+fn settings_window_size_uses_global_session_and_old_default() {
+    let sandbox = TestArea::new();
+    let repo = SessionRepository::new(sandbox.0.join("settings-size"));
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains("settings_window_size")
+    );
+    assert_eq!(
+        repo.load().unwrap().settings_window_size.points(),
+        [700, 370]
+    );
+
+    state.settings_window_size = SettingsWindowSize::from_points([1040, 620]).unwrap();
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    let invalid = fs::read_to_string(&path).unwrap().replace("1040", "0");
+    fs::write(path, invalid).unwrap();
+    assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+}
+
+#[test]
+fn settings_position_and_sidebar_are_optional_validated_global_preferences() {
+    let area = TestArea::new();
+    let repo = SessionRepository::new(area.0.join("settings-geometry"));
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    let old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for field in ["settings_window_position", "settings_sidebar_width"] {
+        assert!(old["state"].get(field).is_none());
+    }
+    assert_eq!(repo.load().unwrap(), state);
+    state.settings_window_position =
+        SettingsWindowPosition::from_basis_points([Some(9200), None]).unwrap();
+    state.settings_sidebar_width = SettingsSidebarWidth::from_points(289);
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, invalid) in [
+        ("settings_window_position", serde_json::json!([10001, null])),
+        ("settings_sidebar_width", serde_json::json!(87)),
+        ("settings_sidebar_width", serde_json::json!(32769)),
+    ] {
+        let mut bad = valid.clone();
+        bad["state"][field] = invalid;
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+    }
+}
+
+#[test]
+fn full_dialog_geometries_are_global_independent_and_legacy_safe() {
+    let area = TestArea::new();
+    let repo = SessionRepository::new(area.0.join("dialog-windows"));
+    let mut state = SessionState::default();
+    repo.save(&state).unwrap();
+    let path = repo.storage_path().join("session.json");
+    let old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(old["state"].get("dialog_windows").is_none());
+    assert_eq!(repo.load().unwrap(), state);
+    let kind = DialogWindowKind::RunSettings;
+    let geometry = DialogWindowState {
+        size: SettingsWindowSize::from_points([810, 475]).unwrap(),
+        position: SettingsWindowPosition::from_basis_points([Some(7120), None]).unwrap(),
+    };
+    assert!(state.dialog_windows.set(kind, geometry));
+    assert!(!state.dialog_windows.set(kind, geometry));
+    assert!(
+        !state
+            .dialog_windows
+            .set(DialogWindowKind::Settings, geometry)
+    );
+    assert_eq!(
+        state.dialog_windows.get(DialogWindowKind::Materials),
+        DialogWindowKind::Materials.default_geometry()
+    );
+    let child = DialogWindowKind::JavaDownload;
+    let child_geometry = DialogWindowState {
+        size: SettingsWindowSize::from_points([510, 318]).unwrap(),
+        position: SettingsWindowPosition::from_basis_points([None, Some(3250)]).unwrap(),
+    };
+    assert!(state.dialog_windows.set(child, child_geometry));
+    assert_eq!(state.dialog_windows.get(kind), geometry);
+    repo.save(&state).unwrap();
+    assert_eq!(repo.load().unwrap(), state);
+    assert_eq!(
+        repo.load().unwrap().dialog_windows.get(child),
+        child_geometry
+    );
+    let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for invalid in [
+        serde_json::json!({"run_settings": {"size": [100, 100]}}),
+        serde_json::json!({"projects": {"size": [600, 400], "position": [10001, null]}}),
+        serde_json::json!({"settings": {"size": [700, 370]}}),
+    ] {
+        let mut bad = valid.clone();
+        bad["state"]["dialog_windows"] = invalid;
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+    }
+    assert!(state.dialog_windows.set(kind, kind.default_geometry()));
+    assert_eq!(state.dialog_windows.get(child), child_geometry);
+    assert!(state.dialog_windows.set(child, child.default_geometry()));
+    repo.save(&state).unwrap();
+    let reset: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(reset["state"].get("dialog_windows").is_none());
 }

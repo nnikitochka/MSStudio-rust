@@ -21,7 +21,27 @@ use crate::syntax::{DiagnosticReason, MAX_HIGHLIGHTS};
 pub(super) fn scan(source: &str, deadline: Instant) -> Result<PropertiesAnalysis, ResourceLimit> {
     let mut scanner = Scanner::default();
     scan_source(source, deadline, &mut scanner)?;
-    let mut structure = crate::syntax::Structure::from_ranges(scanner.ranges);
+    super::mark_numeric_values(source, &mut scanner.result.highlights);
+    if scanner.result.diagnostics.is_empty() {
+        let spans = &scanner.result.highlights;
+        let numbers: Vec<_> = scanner
+            .literals
+            .iter()
+            .filter(|range| {
+                spans
+                    .get(spans.partition_point(|span| span.range.end <= range.start))
+                    .is_some_and(|span| span.kind == Number && span.range == **range)
+            })
+            .cloned()
+            .collect();
+        scanner.result.set_numeric_values(numbers);
+    }
+
+    let mut structure = crate::syntax::Structure::from_inspected_ranges(
+        scanner.ranges,
+        scanner.result.diagnostics.is_empty(),
+    );
+    structure.mark_literals(scanner.literals);
     structure.set_escapes(
         scanner
             .result
@@ -73,6 +93,29 @@ pub(super) fn scalar_ranges<'a>(
     keys: &'a [&'a str],
     deadline: Instant,
 ) -> Result<Vec<Option<Range<usize>>>, ResourceLimit> {
+    scalar_ranges_matching(source, keys, false, deadline)
+}
+
+/// Та же грамматика логических строк и защита от перекрытия ключа,
+/// только специальный контракт material сопоставляет ASCII-регистр.
+pub(super) fn material_range(
+    source: &str,
+    deadline: Instant,
+) -> Result<Option<Range<usize>>, ResourceLimit> {
+    Ok(
+        scalar_ranges_matching(source, &["material"], true, deadline)?
+            .into_iter()
+            .next()
+            .flatten(),
+    )
+}
+
+fn scalar_ranges_matching<'a>(
+    source: &'a str,
+    keys: &'a [&'a str],
+    ignore_ascii_case: bool,
+    deadline: Instant,
+) -> Result<Vec<Option<Range<usize>>>, ResourceLimit> {
     let mut scanner = Scanner {
         requested: Some(Requested {
             source,
@@ -80,6 +123,7 @@ pub(super) fn scalar_ranges<'a>(
             seen: vec![false; keys.len()],
             values: vec![None; keys.len()],
             unknown_key: false,
+            ignore_ascii_case,
         }),
         ..Scanner::default()
     };
@@ -97,6 +141,7 @@ struct Requested<'a> {
     seen: Vec<bool>,
     values: Vec<Option<Range<usize>>>,
     unknown_key: bool,
+    ignore_ascii_case: bool,
 }
 
 impl Requested<'_> {
@@ -106,13 +151,32 @@ impl Requested<'_> {
             self.unknown_key = true;
             return;
         };
-        // Не угадываем эффективный ключ при escape/continuation: он
-        // может перекрывать любой из запрошенных обычных ключей.
-        if key.contains(['\\', '\r', '\n']) {
+        // Продолженный ключ может перекрыть любую обычную запись.
+        // Старый API scalar_ranges также сохраняет узкую семантику
+        // простых ключей. Для material декодируем только однострочные.
+        if key.contains(['\r', '\n']) || !self.ignore_ascii_case && key.contains('\\') {
             self.unknown_key = true;
             return;
         }
-        let Some(index) = self.keys.iter().position(|&expected| expected == key) else {
+        let mut matched = None;
+        for (index, expected) in self.keys.iter().enumerate() {
+            if self.ignore_ascii_case {
+                match folded_key_is(key, expected) {
+                    Some(true) => matched = Some(index),
+                    Some(false) => continue,
+                    None => {
+                        self.unknown_key = true;
+                        return;
+                    }
+                }
+            } else if key == *expected {
+                matched = Some(index);
+            } else {
+                continue;
+            }
+            break;
+        }
+        let Some(index) = matched else {
             return;
         };
         if std::mem::replace(&mut self.seen[index], true) {
@@ -134,6 +198,34 @@ impl Requested<'_> {
                     .is_some_and(|text| !text.contains(['\\', '\r', '\n']))
             });
     }
+}
+
+/// java.util.Properties.load трактует неизвестный escape как сам символ,
+/// а \uXXXX как один UTF-16 code unit. Не выделяем строку: сравниваем
+/// только известное ASCII-имя, scanner независимо проверяет escape.
+fn folded_key_is(raw: &str, expected: &str) -> Option<bool> {
+    let mut chars = raw.chars();
+    for letter in expected.chars() {
+        let ch = match chars.next() {
+            Some('\\') => match chars.next()? {
+                'u' => {
+                    let mut code = 0;
+                    for _ in 0..4 {
+                        code = code * 16 + chars.next()?.to_digit(16)?;
+                    }
+                    char::from_u32(code)?
+                }
+                't' | 'n' | 'r' | 'f' => return Some(false),
+                escaped => escaped,
+            },
+            Some(ch) => ch,
+            None => return Some(false),
+        };
+        if !ch.eq_ignore_ascii_case(&letter) {
+            return Some(false);
+        }
+    }
+    Some(chars.next().is_none())
 }
 
 pub(super) struct ResourceLimit;
@@ -171,6 +263,7 @@ struct Scanner<'a> {
     result: PropertiesAnalysis,
     entry: Option<Entry>,
     ranges: Vec<(Range<usize>, bool)>,
+    literals: Vec<Range<usize>>,
     folds: FoldBuilder,
     custom: CustomRegions,
 }
@@ -181,6 +274,7 @@ struct Entry {
     value_start: Option<usize>,
     explicit_separator: bool,
     continued: bool,
+    invalid: bool,
 }
 
 impl Scanner<'_> {
@@ -199,6 +293,16 @@ impl Scanner<'_> {
             );
             if let Some(start) = entry.value_start {
                 Structure::record(&mut self.ranges, start..end, false);
+                // Ошибка escape принадлежит логической записи даже тогда,
+                // когда UI уже показывает более раннюю диагностику.
+                if !entry.invalid
+                    && !entry.continued
+                    && start < end
+                    && end - start <= crate::color_preview::MAX_VALUE_BYTES
+                    && self.literals.len() < MAX_HIGHLIGHTS
+                {
+                    self.literals.push(start..end);
+                }
             }
         }
     }
@@ -232,6 +336,7 @@ impl Scanner<'_> {
                 value_start: None,
                 explicit_separator: false,
                 continued: false,
+                invalid: false,
             });
         }
         let continued = source.as_bytes()[content_start..line.end]
@@ -387,6 +492,9 @@ impl Scanner<'_> {
         let Some(reason) = reason else {
             return self.span(range, Escape);
         };
+        if let Some(entry) = &mut self.entry {
+            entry.invalid = true;
+        }
         // Как и Java Reader, сообщаем первую синтаксическую ошибку. Остальные
         // ошибочные escape-токены видны в подсветке, не перегружая UI диагностикой.
         if self.result.diagnostics.is_empty() {

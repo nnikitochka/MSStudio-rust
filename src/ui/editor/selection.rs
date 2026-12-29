@@ -86,7 +86,11 @@ fn add_row(mesh: &mut Mesh, rect: Rect, corners: Corners, color: Color32, feathe
         let left = rect.left() + bend(corners.upper_left, depth) + bend(corners.lower_left, bottom);
         let right =
             rect.right() - bend(corners.upper_right, depth) - bend(corners.lower_right, bottom);
-        let y = rect.top() + depth;
+        let y = if depth == rect.height() {
+            rect.bottom()
+        } else {
+            rect.top() + depth
+        };
         let index = mesh.vertices.len() as u32;
         let inner = feather.min((right - left).max(0.) / 2.);
         for (x, color) in [

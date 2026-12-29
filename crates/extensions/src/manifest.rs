@@ -1,5 +1,9 @@
-use std::path::{Component, Path};
+use std::{
+    borrow::Cow,
+    path::{Component, Path},
+};
 
+use saphyr::Scalar;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -17,32 +21,181 @@ pub struct Manifest {
     rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     key_completions: Vec<KeyCompletion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    value_completions: Vec<ValueCompletion>,
 }
 
-/// Декларативный источник подсказок имён ключей YAML mapping.
+/// Один подтверждённый каталог; одинаковый wire для ключей и значений.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum KeyCompletionSource {
+pub enum CatalogSource {
     BukkitMaterials,
+    MinecraftSounds,
+    BukkitSounds,
+    BukkitParticles,
+    BukkitPotionEffects,
+}
+
+/// Прежнее имя API чтения ключевых подсказок.
+pub type KeyCompletionSource = CatalogSource;
+
+fn present_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyCompletion {
     path: Vec<String>,
-    source: KeyCompletionSource,
-    #[serde(default)]
-    lowercase: bool,
+    source: CatalogSource,
+    #[serde(
+        default,
+        deserialize_with = "present_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    lowercase: Option<bool>,
 }
 
 impl KeyCompletion {
     /// Регистр материала по умолчанию, пока в префиксе нет ASCII-букв.
     pub fn lowercase(&self) -> bool {
-        self.lowercase
+        self.lowercase.unwrap_or(false)
     }
 
-    pub fn source(&self) -> KeyCompletionSource {
+    pub fn source(&self) -> CatalogSource {
         self.source
+    }
+
+    fn valid(&self) -> bool {
+        self.source == CatalogSource::BukkitMaterials || self.lowercase.is_none()
+    }
+}
+
+/// Статические и динамические записи взаимоисключающие. Поля каждой
+/// формы обязательны, посторонние и смешанные записи отклоняются.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum ValueCompletion {
+    Static(StaticValueCompletion),
+    Catalog(KeyCompletion),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StaticValueCompletion {
+    path: Vec<String>,
+    values: Vec<ScalarSuggestion>,
+}
+
+impl ValueCompletion {
+    fn path(&self) -> &[String] {
+        match self {
+            Self::Static(completion) => &completion.path,
+            Self::Catalog(completion) => &completion.path,
+        }
+    }
+}
+
+pub enum ValueSuggestions<'a> {
+    Static(Vec<&'a ScalarSuggestion>),
+    Catalog {
+        source: CatalogSource,
+        lowercase: bool,
+        filter: CatalogValueFilter<'a>,
+    },
+}
+
+/// Все фактические правила этого пути подбираются один раз на запрос,
+/// затем проверяются имена обоих регистров без повторного обхода схемы.
+pub struct CatalogValueFilter<'a> {
+    rules: Vec<&'a Rule>,
+}
+
+impl CatalogValueFilter<'_> {
+    pub fn accepts(&self, name: &str) -> bool {
+        let scalar = Scalar::String(Cow::Borrowed(name));
+        self.rules
+            .iter()
+            .all(|rule| crate::validation::scalar_violation(&scalar, &rule.constraint).is_none())
+    }
+}
+
+/// Канонический YAML-токен String для проверенного имени каталога.
+/// Простые идентификаторы остаются без кавычек, но резервные слова/
+/// числа не превращаются в Boolean/Null/Number. Для значений SDK тип
+/// сохраняем одинарными кавычками независимо от написания.
+pub fn catalog_string_literal(name: &str, value: bool) -> String {
+    if !value
+        && (crate::canonical_resource_id(name)
+            || name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        && matches!(
+            Scalar::parse_from_cow(Cow::Borrowed(name)),
+            Scalar::String(_)
+        )
+    {
+        return name.to_owned();
+    }
+    format!("'{}'", name.replace('\'', "''"))
+}
+
+/// Только типизированные скаляры JSON; никаких исполняемых источников.
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum ScalarSuggestion {
+    Boolean(bool),
+    Number(serde_json::Number),
+    String(String),
+}
+
+impl ScalarSuggestion {
+    fn scalar(&self) -> Option<Scalar<'_>> {
+        match self {
+            Self::Boolean(value) => Some(Scalar::Boolean(*value)),
+            Self::String(value) if value.len() <= 256 && !value.chars().any(char::is_control) => {
+                Some(Scalar::String(Cow::Borrowed(value)))
+            }
+            Self::Number(value) => {
+                if let Some(integer) = value.as_i64() {
+                    Some(Scalar::Integer(integer))
+                } else if value.is_f64() {
+                    let number = value.as_f64()?;
+                    if !number.is_finite() {
+                        return None;
+                    }
+                    Some(Scalar::FloatingPoint(number.into()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn satisfies(&self, constraint: &Constraint) -> bool {
+        self.scalar().is_some_and(|scalar| {
+            crate::validation::scalar_violation(&scalar, constraint).is_none()
+        })
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            Self::Boolean(value) => value.to_string(),
+            Self::Number(value) => value.to_string(),
+            Self::String(value) => value.clone(),
+        }
+    }
+
+    /// Кавычки у строк всегда сохраняют тип, включая "true", числа и
+    /// пробелы. Одинарные кавычки YAML экранируются удвоением.
+    pub fn yaml_literal(&self) -> String {
+        match self {
+            Self::String(value) => catalog_string_literal(value, true),
+            _ => self.display(),
+        }
     }
 }
 
@@ -51,6 +204,8 @@ impl KeyCompletion {
 pub struct Rule {
     pub(crate) path: Vec<String>,
     pub(crate) constraint: Constraint,
+    #[serde(default, skip_serializing_if = "crate::required::is_false")]
+    pub(crate) required: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -111,6 +266,9 @@ impl Manifest {
             {
                 return Err("invalid_rule_path");
             }
+            if !crate::required::valid_rule(rule, &manifest.rules) {
+                return Err("invalid_required_rule");
+            }
             match &rule.constraint {
                 Constraint::Integer { min, max } if min > max => return Err("invalid_bound"),
                 Constraint::Number { min, max }
@@ -134,12 +292,50 @@ impl Manifest {
             return Err("invalid_key_completions");
         }
         for (index, completion) in manifest.key_completions.iter().enumerate() {
-            if !valid_config_path(&completion.path)
+            if !completion.valid()
+                || !valid_config_path(&completion.path)
                 || manifest.key_completions[..index]
                     .iter()
                     .any(|old| old.path == completion.path)
             {
                 return Err("invalid_key_completion_path");
+            }
+        }
+        if manifest.value_completions.len() > MAX_RULES {
+            return Err("invalid_value_completions");
+        }
+        for (index, completion) in manifest.value_completions.iter().enumerate() {
+            let Some(rule) = manifest
+                .rules
+                .iter()
+                .find(|rule| rule.path == completion.path())
+            else {
+                return Err("invalid_value_completion_path");
+            };
+            if manifest.value_completions[..index]
+                .iter()
+                .any(|old| old.path() == completion.path())
+            {
+                return Err("duplicate_value_completion_path");
+            }
+            match completion {
+                ValueCompletion::Static(completion) => {
+                    if completion.values.is_empty() || completion.values.len() > 128 {
+                        return Err("invalid_value_completions");
+                    }
+                    for (index, value) in completion.values.iter().enumerate() {
+                        if !value.satisfies(&rule.constraint)
+                            || completion.values[..index].contains(value)
+                        {
+                            return Err("invalid_value_completion_scalar");
+                        }
+                    }
+                }
+                ValueCompletion::Catalog(completion) => {
+                    if !completion.valid() || !matches!(rule.constraint, Constraint::String) {
+                        return Err("invalid_value_completion_catalog");
+                    }
+                }
             }
         }
         Ok(manifest)
@@ -160,15 +356,78 @@ impl Manifest {
     pub fn key_completion(&self, mapping_path: &[String]) -> Option<&KeyCompletion> {
         self.key_completions
             .iter()
-            .filter(|rule| {
-                rule.path.len() == mapping_path.len()
-                    && rule
-                        .path
-                        .iter()
-                        .zip(mapping_path)
-                        .all(|(expected, actual)| expected == "*" || expected == actual)
-            })
+            .filter(|rule| path_matches(&rule.path, mapping_path))
             .min_by_key(|rule| rule.path.iter().filter(|part| *part == "*").count())
+    }
+
+    /// Именованные дочерние поля существующей карты. Wildcard у родителя
+    /// связывает конкретный путь; wildcard вместо имени не является
+    /// предложением. Порядок объявления сохраняется без дубликатов.
+    pub fn declared_keys(&self, mapping_path: &[String]) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::HashSet::new();
+        self.rules.iter().filter_map(move |rule| {
+            let (name, parent) = rule.path.split_last()?;
+            (name != "*" && path_matches(parent, mapping_path) && seen.insert(name.as_str()))
+                .then_some(name.as_str())
+        })
+    }
+
+    pub fn has_value_completions(&self) -> bool {
+        !self.value_completions.is_empty()
+    }
+
+    pub fn has_catalog_sources(&self) -> bool {
+        !self.key_completions.is_empty()
+            || self
+                .value_completions
+                .iter()
+                .any(|rule| matches!(rule, ValueCompletion::Catalog(_)))
+    }
+
+    pub fn has_catalog_source(&self, source: CatalogSource) -> bool {
+        self.key_completions
+            .iter()
+            .any(|rule| rule.source == source)
+            || self
+                .value_completions
+                .iter()
+                .any(|rule| matches!(rule, ValueCompletion::Catalog(rule) if rule.source == source))
+    }
+
+    /// Самая конкретная явно объявленная подсказка. Валидация применяет
+    /// ВСЕ совпавшие правила: предлагаемые значения должны пройти каждое.
+    pub fn value_completion(&self, path: &[String]) -> Option<ValueSuggestions<'_>> {
+        let completion = self
+            .value_completions
+            .iter()
+            .filter(|rule| path_matches(rule.path(), path))
+            .min_by_key(|rule| rule.path().iter().filter(|part| *part == "*").count())?;
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|rule| path_matches(&rule.path, path))
+            .collect();
+        Some(match completion {
+            ValueCompletion::Static(completion) => ValueSuggestions::Static(
+                completion
+                    .values
+                    .iter()
+                    .filter(|value| rules.iter().all(|rule| value.satisfies(&rule.constraint)))
+                    .collect(),
+            ),
+            ValueCompletion::Catalog(completion) => ValueSuggestions::Catalog {
+                source: completion.source,
+                lowercase: completion.lowercase(),
+                filter: CatalogValueFilter { rules },
+            },
+        })
+    }
+
+    pub fn value_suggestions(&self, path: &[String]) -> Option<Vec<&ScalarSuggestion>> {
+        match self.value_completion(path)? {
+            ValueSuggestions::Static(values) => Some(values),
+            ValueSuggestions::Catalog { .. } => None,
+        }
     }
 
     pub fn matches(&self, relative: &Path) -> bool {
@@ -180,6 +439,14 @@ impl Manifest {
             })
             .eq(self.file.iter().map(|part| Some(part.as_str())))
     }
+}
+
+fn path_matches(expected: &[String], actual: &[String]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(expected, actual)| expected == "*" || expected == actual)
 }
 
 fn valid_config_path(path: &[String]) -> bool {
@@ -404,3 +671,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod value_tests;
+
+#[cfg(test)]
+mod catalog_tests;

@@ -13,7 +13,7 @@ use msstudio::{
 
 use crate::{
     localization::Key,
-    presentation::diagnostic_error_key,
+    presentation::diagnostic_error_text,
     theme::{EditorPalette, metrics},
     workspace::{
         PreviewText, SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxFormat,
@@ -138,6 +138,7 @@ fn hocon_text_format(kind: HoconHighlightKind, palette: &EditorPalette) -> TextF
         Keyword | Escape | InvalidEscape | Include => palette.keyword,
         Comment => palette.comment,
         Substitution => palette.yaml_reference,
+        UnresolvedSubstitution => palette.error,
         Punctuation => palette.text,
     };
     TextFormat {
@@ -336,7 +337,7 @@ impl Studio {
         &self,
         format: SyntaxFormat,
         kind: SyntaxDiagnosticKind,
-        reason: Option<msstudio::DiagnosticReason>,
+        reason: Option<&msstudio::DiagnosticReason>,
         line: usize,
         column: usize,
     ) -> String {
@@ -354,8 +355,7 @@ impl Studio {
             .replace("{column}", &column.to_string())
             .replace(
                 "{message}",
-                self.localization
-                    .text(diagnostic_error_key(format, kind, reason)),
+                diagnostic_error_text(self.localization, format, kind, reason).as_ref(),
             )
     }
 

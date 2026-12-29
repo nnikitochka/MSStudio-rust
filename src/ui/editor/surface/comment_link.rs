@@ -1,4 +1,4 @@
-//! Клик над авторитетной ссылкой (Ctrl при редактировании). Только ревизия и
+//! Клик над авторитетной ссылкой (Ctrl при редактировании и для объявления). Ревизия и
 //! диапазон; открытие передаётся модели вместе с остальными проверками.
 
 use std::ops::Range;
@@ -16,6 +16,7 @@ struct Press {
     revision: Revision,
     range: Range<usize>,
     at: Pos2,
+    semantic_stamp: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -52,7 +53,8 @@ impl LinkGesture {
         revision: Revision,
         pointer: &[PointerHit],
         distance: f32,
-        needs_ctrl: bool,
+        needs_ctrl: impl Fn(&Range<usize>) -> bool,
+        stamp: impl Fn(&Range<usize>) -> Option<u64>,
     ) -> Option<Outcome> {
         let frame = ui.ctx().cumulative_frame_nr();
         if self.released_frame == Some(frame) {
@@ -65,6 +67,7 @@ impl LinkGesture {
         {
             return None;
         }
+        let platform = crate::ui::keymap::platform(ui.ctx());
         ui.input_mut(|input| {
             let mut press = None;
             let mut release = None;
@@ -78,7 +81,13 @@ impl LinkGesture {
                 } = event
                 {
                     let slot = if *pressed { &mut press } else { &mut release };
-                    ambiguous |= slot.replace((index, *pos, modifiers.ctrl)).is_some();
+                    ambiguous |= slot
+                        .replace((
+                            index,
+                            *pos,
+                            crate::ui::keymap::navigation_modifier(platform, *modifiers),
+                        ))
+                        .is_some();
                 }
             }
             ambiguous |= press
@@ -120,12 +129,12 @@ impl LinkGesture {
             };
             if let Some((_, at, ctrl)) = press {
                 self.cancel();
-                let range = (!needs_ctrl || ctrl)
-                    .then(|| link_at(at, PointerKind::Press))
-                    .flatten()?;
+                let range =
+                    link_at(at, PointerKind::Press).filter(|range| ctrl || !needs_ctrl(range))?;
                 self.press = Some(Press {
                     revision,
                     range: range.clone(),
+                    semantic_stamp: stamp(range),
                     at,
                 });
             }
@@ -145,7 +154,8 @@ impl LinkGesture {
                 return Some(Outcome::Owned);
             }
             if let Some((_, at, ctrl)) = release {
-                let same_click = (!needs_ctrl || ctrl)
+                let same_click = held.semantic_stamp == stamp(&held.range)
+                    && (ctrl || !needs_ctrl(&held.range))
                     && at.distance(held.at) <= distance
                     && link_at(at, PointerKind::Release) == Some(&held.range);
                 let held = self.press.take().expect("active link press");

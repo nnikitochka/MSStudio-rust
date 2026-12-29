@@ -108,10 +108,31 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
         let mut runtime = Runtime {
             target_version: Some("26.2".into()),
             checked: true,
+            // Фикстура имитирует уже проверенный и опубликованный архив.
+            status: Status::Ready,
             bundle: Some(Arc::clone(&live)),
             ..Default::default()
         };
         runtime.sync(&ctx, &mut state);
+        // Виртуальная вкладка не форматирует скрытый файл, но не
+        // освобождает общий готовый шрифт при возвращении к тому же файлу.
+        let graph_root = project.roots()[1].id();
+        assert_eq!(
+            state.dispatch(Action::OpenPluginDependencies(graph_root)),
+            Effect::Changed
+        );
+        assert!(state.color_preview_target().is_none());
+        assert_eq!(state.editor_minecraft_version(), Some("26.2"));
+        runtime.sync(&ctx, &mut state);
+        assert!(Arc::ptr_eq(runtime.bundle.as_ref().unwrap(), &live));
+        assert_eq!(state.dispatch(Action::OpenFile(file)), Effect::Changed);
+        state.dispatch(Action::PluginBoard(
+            graph_root,
+            crate::presentation::PluginBoardAction::Close,
+        ));
+        runtime.sync(&ctx, &mut state);
+        assert!(Arc::ptr_eq(runtime.bundle.as_ref().unwrap(), &live));
+        assert!(state.color_preview_target().is_some());
         let generation = runtime.revision;
         let document = state.model().editor.document.unwrap();
         super::super::begin(&ctx, &document, false);
@@ -120,12 +141,13 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
         let mut row = prepare_row(&batch.document, 0, false);
         assert_eq!(row.values.len(), 1, "{name}");
         let prepared = row.values.pop().unwrap();
-        publish(
+        publish_rows(
             &ctx,
             &batch,
             vec![(
                 0,
                 Row {
+                    list: None,
                     raw: row.raw,
                     values: vec![Value {
                         range: prepared.range,

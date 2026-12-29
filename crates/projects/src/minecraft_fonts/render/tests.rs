@@ -57,6 +57,7 @@ fn plain(text: &str) -> StyledText<'_> {
     StyledText {
         text: Cow::Borrowed(text),
         spans: Vec::new(),
+        formatted: false,
         limited: false,
     }
 }
@@ -133,6 +134,7 @@ fn layout_bounds_and_decorations_apply_without_changing_original_text() {
                 ..Style::default()
             },
         }],
+        formatted: true,
         limited: false,
     };
     let result = rasterize_preview(&bundle(vec![bitmap()]), &source, [100, 150, 200]).unwrap();

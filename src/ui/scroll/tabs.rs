@@ -1,16 +1,22 @@
-//! Верхняя плавающая полоса файловых вкладок, независимо от полос остальных панелей.
+//! Однострочная лента вкладок с отдельной верхней плавающей полосой.
+
+use std::{fmt::Debug, hash::Hash};
 
 use eframe::egui::{
-    Color32, Id, PointerButton, Rect, Role, ScrollArea, Sense, Ui, WidgetInfo,
-    scroll_area::{ScrollAreaOutput, ScrollBarVisibility},
+    Align, Color32, Id, Layout, Margin, PointerButton, Rect, Role, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, WidgetInfo,
+    scroll_area::{ScrollAreaOutput, ScrollBarVisibility, State},
     style::ScrollAnimation,
     util::IdTypeMap,
     vec2,
 };
 
-use crate::theme::{ISLAND_DARK, metrics};
+use crate::theme::{ISLAND_DARK, Palette, metrics};
 
-use super::hover::HoverFade;
+use super::{super::widgets::color, hover::HoverFade};
+
+mod labels;
+pub(in crate::ui) use labels::{LabelStrip, label_header};
 
 const TRACK_REPEAT_DELAY: f64 = 0.300;
 const TRACK_REPEAT_PERIOD: f64 = 0.060;
@@ -83,23 +89,107 @@ impl Bar {
     }
 }
 
-fn state_id(epoch: u64) -> Id {
-    Id::unique(("editor-tabs-bar", epoch))
+fn track_id(viewport: Id) -> Id {
+    viewport.with("top-scrollbar")
 }
 
-pub(in crate::ui) fn clear(data: &mut IdTypeMap, epoch: u64) {
-    data.remove::<Interaction>(state_id(epoch));
+pub(in crate::ui) fn clear(data: &mut IdTypeMap, role: &'static str, owner: impl Hash + Debug) {
+    let viewport = super::state_id(role, owner);
+    data.remove::<State>(viewport);
+    data.remove::<Interaction>(track_id(viewport));
 }
 
 pub(in crate::ui) fn show<R>(
     ui: &mut Ui,
+    role: &'static str,
+    owner: impl Hash + Debug + Copy,
+    header: Rect,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> ScrollAreaOutput<R> {
+    let (mut child, area) = super::section(
+        ui,
+        role,
+        owner,
+        header,
+        Layout::left_to_right(Align::Min),
+        ScrollArea::horizontal()
+            .auto_shrink([false, false])
+            .content_margin(Margin {
+                top: metrics::TAB_SCROLLBAR_TOP_INSET,
+                ..Margin::ZERO
+            }),
+        None,
+    );
+    // Колесо без Shift прокручивает только эту горизонтальную ленту.
+    child.style_mut().always_scroll_the_only_direction = true;
+    let id = track_id(super::state_id(role, owner));
+    show_viewport(&mut child, area, ui, header, id, |ui| {
+        ui.add_space(metrics::TAB_FIRST_OFFSET);
+        ui.spacing_mut().item_spacing.x = metrics::TAB_SPACING;
+        contents(ui)
+    })
+}
+
+pub(in crate::ui) fn card(rect: Rect) -> Rect {
+    rect.shrink2(vec2(metrics::TAB_CARD_INSET, metrics::TAB_LABEL_PADDING_Y))
+}
+
+pub(in crate::ui) fn paint_card(
+    ui: &Ui,
+    palette: &Palette,
+    card: Rect,
+    selected: bool,
+    active: bool,
+    hovered: bool,
+) {
+    let fill = match (selected, active, hovered) {
+        (true, true, _) => Some(palette.tab),
+        (_, _, true) => Some(palette.tab_hover),
+        (true, false, false) => Some(palette.inactive_tab),
+        (false, _, false) => None,
+    };
+    if let Some(fill) = fill {
+        ui.painter()
+            .rect_filled(card, metrics::TAB_CARD_RADIUS, color(fill));
+    }
+    if selected {
+        let border = if active {
+            palette.tab_border
+        } else {
+            palette.inactive_tab_border
+        };
+        ui.painter().rect_stroke(
+            card,
+            metrics::TAB_CARD_RADIUS,
+            Stroke::new(1.0, color(border)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+pub(in crate::ui) fn label_color(
+    palette: &Palette,
+    selected: bool,
+    active: bool,
+    hovered: bool,
+) -> Color32 {
+    color(if !selected && !hovered {
+        palette.tab_dimmed_text
+    } else if selected && !active {
+        palette.on_accent
+    } else {
+        palette.primary
+    })
+}
+
+fn show_viewport<R>(
+    ui: &mut Ui,
     area: ScrollArea,
     overlay: &Ui,
     header: Rect,
-    epoch: u64,
+    id: Id,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> ScrollAreaOutput<R> {
-    let id = state_id(epoch);
     let mut paint = None;
     // Штатный ScrollArea остаётся источником смещения, колеса, trackpad и раскрытия вкладки.
     // Нижняя полоса отключена вместе с её зоной ввода. Верхняя передаёт только дельту.
@@ -248,7 +338,7 @@ pub(in crate::ui) fn show<R>(
                 }
                 ui.ctx().data_mut(|data| data.insert_temp(id, state));
             } else {
-                ui.ctx().data_mut(|data| clear(data, epoch));
+                ui.ctx().data_mut(|data| data.remove::<Interaction>(id));
             }
             result
         });

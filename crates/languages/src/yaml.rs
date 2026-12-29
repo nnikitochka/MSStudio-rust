@@ -1,16 +1,20 @@
 //! Анализ текста YAML без доступа к файлам, UI и хранилищу проекта.
 
 mod completion;
+mod cst;
 mod highlight;
+pub(crate) mod literal_value;
 mod reason;
+mod scalars;
 mod validate;
 
 pub use completion::{
-    YamlKeyCompletionContext, YamlMaterialValueContext, key_completion_context,
-    material_value_context,
+    YamlKeyCompletionContext, YamlMaterialValueContext, YamlValueCompletionContext,
+    key_completion_context, material_value_context, resource_value_completion_prefix,
+    schema_key_completion_prefix, value_completion_context, value_completion_prefix,
 };
-pub use completion::{YamlScalarValue, scalar_values};
 pub use reason::YamlDiagnosticReason;
+pub use scalars::{YamlScalarValue, scalar_values};
 
 use std::time::Instant;
 
@@ -83,9 +87,17 @@ pub fn analyze_with_extension(
     }
 
     match highlight::highlight(source, Instant::now() + PHASE_BUDGET) {
-        Ok((highlights, structure)) => {
+        Ok((highlights, structure, numbers)) => {
             result.highlights = highlights;
             result.structure = structure;
+            if !result.diagnostics.iter().any(|d| {
+                matches!(
+                    d.kind,
+                    YamlDiagnosticKind::ResourceLimit | YamlDiagnosticKind::Unavailable
+                )
+            }) {
+                result.set_numeric_values(numbers);
+            }
         }
         Err(kind) if !result.diagnostics.iter().any(|d| d.kind == kind) => {
             result.diagnostics.push(global_diagnostic(kind));

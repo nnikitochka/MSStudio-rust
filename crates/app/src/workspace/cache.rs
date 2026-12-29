@@ -128,6 +128,14 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn cancel_deferred_load(&mut self, id: FileId) {
+        if let Some(tab) = self.cache.deferred.get_mut(&id)
+            && tab.state == DeferredState::Loading
+        {
+            tab.state = DeferredState::Pending;
+        }
+    }
+
     pub(crate) fn fail_deferred_load(&mut self, id: FileId, error: DeferredError) {
         if let Some(tab) = self.cache.deferred.get_mut(&id) {
             tab.state = DeferredState::Failed(error);

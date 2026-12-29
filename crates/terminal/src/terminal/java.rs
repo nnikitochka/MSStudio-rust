@@ -4,7 +4,7 @@ use std::{env, fs::File, os::fd::OwnedFd, path::Path, process::Command};
 use rustix::fs::{self, AtFlags, Mode, OFlags, Stat};
 
 use super::{Failure, unix::executable};
-use crate::projects::{JavaRuntime, ServerLaunch};
+use crate::projects::{JavaRuntime, ServerLaunch, resolve_alias_java};
 
 pub(super) fn command(
     target: &ServerLaunch,
@@ -22,7 +22,10 @@ pub(super) fn command(
             }
             path.clone()
         }
-        _ => env::var_os("PATH")
+        Some(JavaRuntime::Alias(path)) => {
+            resolve_alias_java(path, root).map_err(|_| Failure::Java)?
+        }
+        None | Some(JavaRuntime::Path) => env::var_os("PATH")
             .into_iter()
             .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
             .filter(|directory| directory.is_absolute() && !directory.starts_with(root))

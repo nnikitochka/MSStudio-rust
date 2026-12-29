@@ -3,13 +3,15 @@
 mod braces;
 pub(crate) use braces::BraceIndex;
 mod numeric;
+pub use numeric::decimal_integer_range;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
 use projection::VisualEvidence;
 mod folds;
 pub(crate) use folds::FoldLanguage;
+mod literal;
 mod selection;
-pub(crate) use selection::Structure;
+pub(crate) use selection::{LiteralEvidence, Structure};
 
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range};
@@ -22,6 +24,16 @@ use tree_sitter::{
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub(crate) const PHASE_BUDGET: Duration = Duration::from_millis(250);
 pub(crate) const MAX_HIGHLIGHTS: usize = 16_384;
+
+/// Доказанные границы прямого элемента списка и его следующего соседа.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListMember {
+    pub list_start: u32,
+    pub list_end: u32,
+    pub first_item_start: u32,
+    pub item_start: u32,
+    pub next_item_start: Option<u32>,
+}
 
 /// Диапазоны всегда считаются в байтах UTF-8 исходного снимка.
 #[derive(Debug)]
@@ -48,8 +60,8 @@ impl<H, D> Default for Analysis<H, D> {
 }
 
 impl<H, D> Analysis<H, D> {
-    /// Точные fold ranges только полного семантического снимка. Проекция
-    /// подсветки создаётся с пустой структурой и не добавляет folding evidence.
+    /// Точные диапазоны сворачивания, включая независимо подтверждённые
+    /// участки неполного документа. Проекция подсветки не создаёт таких диапазонов.
     pub fn folds(&self) -> &crate::folding::FoldIndex {
         self.structure.folds()
     }
@@ -74,9 +86,87 @@ impl<H, D> Analysis<H, D> {
         }
     }
 
+    /// Убираем области, пересекающие известную синтаксическую ошибку.
+    /// Диапазоны всех лексически ошибочных токенов дополняют первую
+    /// диагностику. Семантические ошибки здесь не являются препятствием.
+    pub(crate) fn exclude_folds_at_ranges(
+        &mut self,
+        source: &str,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+    ) {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && range.start < last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        let index = self.structure.folds().retaining(source, |range| {
+            let first = merged.partition_point(|bad| {
+                bad.end < range.start || (bad.end == range.start && !bad.is_empty())
+            });
+            !merged.get(first).is_some_and(|bad| {
+                if bad.is_empty() {
+                    range.start <= bad.start && bad.start <= range.end
+                } else {
+                    bad.start < range.end
+                }
+            })
+        });
+        self.structure.set_folds(index);
+    }
+
+    pub(crate) fn exclude_diagnosed_folds(&mut self, source: &str, syntax: impl Fn(&D) -> bool) {
+        let ranges: Vec<_> = self
+            .diagnostics
+            .iter()
+            .filter(|d| syntax(&d.kind))
+            .map(|d| d.range.clone())
+            .collect();
+        self.exclude_folds_at_ranges(source, ranges);
+    }
+
     /// Диапазоны узлов вокруг каретки, от внутреннего к внешнему.
     pub fn selection_ranges(&self, offset: usize) -> impl Iterator<Item = (Range<usize>, bool)> {
         self.structure.at(offset)
+    }
+
+    /// Независимое доказательство роли строкового значения. Не подтверждает
+    /// корректность всего документа и не открывает структурные операции.
+    pub fn literal_at(&self, offset: usize) -> Option<Range<usize>> {
+        self.structure.literal_at(offset).filter(|range| {
+            !self.diagnostics.iter().any(|diagnostic| {
+                if diagnostic.range.is_empty() {
+                    range.contains(&diagnostic.range.start)
+                } else {
+                    range.start < diagnostic.range.end && diagnostic.range.start < range.end
+                }
+            })
+        })
+    }
+
+    /// Ближайший список и реальный следующий сосед непосредственного литерала.
+    pub fn literal_list_member(&self, range: &Range<usize>) -> Option<ListMember> {
+        self.structure.literal_list_member(range)
+    }
+
+    /// Внутренний доказанный список, содержащий исходную позицию.
+    pub fn literal_list_at(&self, byte: usize) -> Option<Range<usize>> {
+        self.structure.literal_list_at(byte)
+    }
+
+    /// Подтверждённые границы скаляров для визуальных направляющих,
+    /// в том числе в корректной части документа с локальной ошибкой.
+    pub fn visual_scalar_ranges(&self) -> impl Iterator<Item = Range<usize>> {
+        self.structure.visual_scalar_ranges()
     }
 
     /// Полная структура доступна только для полностью разобранного снимка.
@@ -100,6 +190,20 @@ impl<H, D> Analysis<H, D> {
         self.braces.adjacent(caret)
     }
 
+    /// Точный диапазон числа, роль которого доказана существующим разбором.
+    /// Проекция нейтральной правки переносит только это визуальное доказательство.
+    pub fn has_numeric_value(&self, range: &Range<usize>) -> bool {
+        let values = &self.visual_evidence.numbers;
+        let index = values.partition_point(|value| (value.start as usize) < range.start);
+        values.get(index).is_some_and(|value| {
+            value.start as usize == range.start && value.end as usize == range.end
+        })
+    }
+
+    pub(crate) fn set_numeric_values(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+        self.visual_evidence.numbers = confirmed_numbers(ranges, &self.diagnostics);
+    }
+
     /// Только визуальные ошибки; данные проекции не становятся результатом
     /// нового анализа и не должны использоваться для семантических действий.
     pub fn display_diagnostics(&self) -> &[Diagnostic<D>] {
@@ -120,7 +224,43 @@ impl<H, D> Analysis<H, D> {
     }
 }
 
+fn confirmed_numbers<D>(
+    ranges: impl IntoIterator<Item = Range<usize>>,
+    diagnostics: &[Diagnostic<D>],
+) -> Vec<Range<u32>> {
+    let mut values: Vec<_> = ranges
+        .into_iter()
+        .take(MAX_HIGHLIGHTS)
+        .filter(|range| {
+            !range.is_empty()
+                && range.end <= MAX_SOURCE_BYTES
+                && !diagnostics.iter().any(|d| {
+                    if d.range.is_empty() {
+                        range.contains(&d.range.start)
+                    } else {
+                        range.start < d.range.end && d.range.start < range.end
+                    }
+                })
+        })
+        .map(|range| range.start as u32..range.end as u32)
+        .collect();
+    values.sort_unstable_by_key(|range| (range.start, range.end));
+    values.dedup();
+    values
+}
+
 impl<H: Copy + Eq, D> Analysis<H, D> {
+    /// Вызывать только после полной строгой проверки грамматики, если цвет
+    /// Number в данном формате сам означает самостоятельное значение.
+    pub(crate) fn set_numeric_highlights(&mut self, number: H) {
+        let ranges = self
+            .highlights
+            .iter()
+            .filter(|span| span.kind == number)
+            .map(|span| span.range.clone());
+        self.visual_evidence.numbers = confirmed_numbers(ranges, &self.diagnostics);
+    }
+
     pub(crate) fn index_braces(&mut self, source: &str, punctuation: H) {
         self.braces = BraceIndex::build(
             self.highlights
@@ -145,8 +285,9 @@ pub struct Highlight<K> {
 }
 
 /// Подтверждённая причина конкретного диагностического события. Не хранит
-/// строки входного текста или произвольные сообщения сторонних парсеров.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// произвольные сообщения сторонних парсеров. Required-поле содержит
+/// только ограниченный экранированный идентификатор конкретного пути.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiagnosticReason {
     Extension(msstudio_extensions::Reason),
     Yaml(crate::yaml::YamlDiagnosticReason),
@@ -197,11 +338,12 @@ impl Grammar {
         &self,
         source: &str,
         deadline: Instant,
+        invalid_literals: &[Range<usize>],
         map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
     ) -> Result<(Vec<Highlight<K>>, Structure), HighlightError> {
         self.captures_with_tree(source, deadline, map, |root, _| {
             Ok(self.folding.map_or_else(Structure::default, |language| {
-                Structure::from_tree(root, source, deadline, language)
+                Structure::from_tree(root, source, deadline, language, invalid_literals)
             }))
         })
     }
@@ -215,20 +357,8 @@ impl Grammar {
         mut map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
         inspect: impl FnOnce(Node<'_>, &mut Vec<Highlight<K>>) -> Result<T, HighlightError>,
     ) -> Result<(Vec<Highlight<K>>, T), HighlightError> {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&self.language)
-            .map_err(|_| HighlightError::Unavailable)?;
-        let mut progress = |_: &tree_sitter::ParseState| check_deadline(deadline);
-        let options = ParseOptions::new().progress_callback(&mut progress);
         let bytes = source.as_bytes();
-        let tree = parser
-            .parse_with_options(
-                &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
-                None,
-                Some(options),
-            )
-            .ok_or(HighlightError::ResourceLimit)?;
+        let tree = parse_tree(&self.language, source, deadline)?;
 
         let mut cursor = QueryCursor::new();
         cursor.set_match_limit(1024);
@@ -258,6 +388,29 @@ impl Grammar {
         let metadata = inspect(tree.root_node(), &mut raw)?;
         Ok((raw, metadata))
     }
+}
+
+/// Ограниченный разбор общего CST, в том числе для явного Ctrl+Space.
+pub(crate) fn parse_tree(
+    language: &Language,
+    source: &str,
+    deadline: Instant,
+) -> Result<tree_sitter::Tree, HighlightError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(language)
+        .map_err(|_| HighlightError::Unavailable)?;
+    let mut progress = |_: &tree_sitter::ParseState| check_deadline(deadline);
+    let options = ParseOptions::new().progress_callback(&mut progress);
+    let bytes = source.as_bytes();
+    parser
+        .parse_with_options(
+            &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+            None,
+            Some(options),
+        )
+        .filter(|_| Instant::now() < deadline)
+        .ok_or(HighlightError::ResourceLimit)
 }
 
 fn check_deadline(deadline: Instant) -> ControlFlow<()> {

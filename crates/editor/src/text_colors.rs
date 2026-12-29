@@ -91,6 +91,9 @@ pub struct StyledText<'a> {
     /// Sorted, nonoverlapping explicit runs in visible text. A default style
     /// here is intentional (e.g. after reset), unlike an unformatted gap.
     pub spans: Vec<Span>,
+    /// Распознан хотя бы один настоящий управляющий код стиля, даже если
+    /// он не оставил ни одного отображаемого символа.
+    pub formatted: bool,
     /// Styling was limited by bounds, but visible content was not truncated.
     pub limited: bool,
 }
@@ -181,6 +184,7 @@ struct Builder {
     paints: Vec<Paint>,
     count: usize,
     limited: bool,
+    formatted: bool,
 }
 
 impl Builder {
@@ -264,6 +268,7 @@ impl Builder {
             return StyledText {
                 text: Cow::Borrowed(source),
                 spans: Vec::new(),
+                formatted: self.formatted,
                 limited: self.limited,
             };
         };
@@ -294,6 +299,7 @@ impl Builder {
         StyledText {
             text: Cow::Owned(output),
             spans,
+            formatted: self.formatted,
             limited: self.limited,
         }
     }
@@ -595,6 +601,10 @@ fn parse_impl<'a>(
             continue;
         }
 
+        builder.formatted |= matches!(
+            &token,
+            Token::Legacy(_) | Token::Sgr(_) | Token::Reset | Token::Close(_) | Token::Open { .. }
+        );
         builder.begin(source, start);
         builder.emit(&source[start..at], state);
         let visible_start = map

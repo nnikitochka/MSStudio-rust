@@ -13,15 +13,17 @@ use eframe::egui::{
     text_edit::TextEditState,
     util::IdTypeMap,
 };
+use msstudio::keymap::ActionId;
 
 use crate::{
     localization::{Key, Localization},
     presentation::EditorDocument,
     theme::Palette,
+    ui::keymap,
     workspace::{MAX_EDIT_BYTES, TextSource},
 };
 
-use super::{keyboard_commands::primary_modifier, surface::widget_id};
+use super::surface::widget_id;
 
 use query::QUERY_LIMIT;
 
@@ -245,29 +247,31 @@ fn initial_caret(doc: &EditorDocument) -> (usize, Option<&str>) {
 }
 
 fn open_shortcut(ui: &Ui, replace_shortcut: bool) -> Option<Mode> {
-    let os = ui.ctx().os();
+    let bindings = keymap::active(ui.ctx());
     let mut mode = None;
     ui.input_mut(|input| {
+        let mut next_text = None;
         input.events.retain(|event| {
-            if let Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                modifiers: m,
-                ..
-            } = event
-                && primary_modifier(os, *m)
-                && !m.shift
+            if next_text
+                .take()
+                .is_some_and(|key| keymap::paired_text(key, event))
             {
-                mode = match key {
-                    KeyboardKey::F => Some(Mode::Find),
-                    KeyboardKey::R if replace_shortcut => Some(Mode::Replace),
-                    _ => return true,
-                };
-                false
-            } else {
-                true
+                return false;
             }
+            let candidate = if bindings.matches(ActionId::Find, event) {
+                Mode::Find
+            } else if replace_shortcut && bindings.matches(ActionId::Replace, event) {
+                Mode::Replace
+            } else {
+                return true;
+            };
+            if let Event::Key { key, repeat, .. } = event {
+                next_text = Some(*key);
+                if !repeat {
+                    mode = Some(candidate);
+                }
+            }
+            false
         });
     });
     mode
@@ -332,6 +336,7 @@ fn keyboard(ui: &Ui, widget: Id, query: Id, replacement: Id, composing: bool) ->
     };
     let query_focus = ui.memory(|mem| mem.has_focus(query));
     let replace_focus = ui.memory(|mem| mem.has_focus(replacement));
+    let bindings = keymap::active(ui.ctx());
     let mut result = Intent::default();
     ui.input_mut(|input| {
         let changes_text = |event: &Event| matches!(
@@ -350,14 +355,31 @@ fn keyboard(ui: &Ui, widget: Id, query: Id, replacement: Id, composing: bool) ->
             // отдать промежуточный текст. Требуем повторного явного действия.
             allow_replace = !before || !after;
         }
+        let mut next_text = None;
         input.events.retain(|event| {
+        if next_text.take().is_some_and(|key| keymap::paired_text(key, event)) {
+            return false;
+        }
+        let step = if !composing && bindings.matches(ActionId::FindNext, event) {
+            Some(false)
+        } else if !composing && bindings.matches(ActionId::FindPrevious, event) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(back) = step {
+            if let Event::Key { key, .. } = event {
+                next_text = Some(*key);
+            }
+            result.move_back = Some(back);
+            return false;
+        }
         if let Event::Key { key, pressed: true, repeat, modifiers: m, .. } = event
             && !m.alt && !m.ctrl && !m.command
         {
             match key {
                 KeyboardKey::Tab if tab.is_some() => result.focus = tab,
                 KeyboardKey::Escape if m.is_none() && !composing => result.close = true,
-                KeyboardKey::F3 => result.move_back = Some(m.shift),
                 KeyboardKey::Enter if query_focus && !composing => result.move_back = Some(m.shift),
                 KeyboardKey::ArrowUp | KeyboardKey::ArrowDown if query_focus && m.is_none() && !composing => {
                     result.move_back = Some(*key == KeyboardKey::ArrowUp);
@@ -425,6 +447,7 @@ pub(super) fn render(
         project_epoch: Some(doc.epoch),
         source: &doc.document.text,
         editor_active,
+        document_editable: doc.document_editable,
         editable: doc.editable,
         edit_limit: doc.document.editor_limit(),
         replace_shortcut: true,
@@ -442,6 +465,7 @@ struct FindTarget<'a> {
     project_epoch: Option<u64>,
     source: &'a TextSource,
     editor_active: bool,
+    document_editable: bool,
     editable: bool,
     edit_limit: usize,
     replace_shortcut: bool,
@@ -465,6 +489,7 @@ fn render_target<'a>(
         project_epoch,
         source,
         editor_active,
+        document_editable,
         editable,
         edit_limit,
         replace_shortcut,
@@ -495,14 +520,14 @@ fn render_target<'a>(
 
     // Не вычисляем координаты каретки, пока запрос и снимок неизменны.
     let mut caret = None;
-    if !editable && state.mode == Some(Mode::Replace) {
+    if !document_editable && state.mode == Some(Mode::Replace) {
         state.mode = Some(Mode::Find);
     }
     if let Some(mode) = open {
         if let Some(epoch) = project_epoch {
             state.options = occurrence_options(ui.ctx(), epoch);
         }
-        state.mode = Some(if mode == Mode::Replace && !editable {
+        state.mode = Some(if mode == Mode::Replace && !document_editable {
             Mode::Find
         } else {
             mode
@@ -574,6 +599,7 @@ fn render_target<'a>(
                 widget,
                 language,
                 theme,
+                document_editable,
                 editable,
                 composing,
                 loaded_scope,
@@ -781,6 +807,7 @@ pub(in crate::ui) fn render_log(
         project_epoch: None,
         source: &source,
         editor_active,
+        document_editable: false,
         editable: false,
         edit_limit: MAX_EDIT_BYTES,
         replace_shortcut: false,

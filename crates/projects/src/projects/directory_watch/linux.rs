@@ -2,7 +2,7 @@
 use super::{
     WatchDirectory,
     native::Signal,
-    source::{CLOSE_WRITE, NAMES, Role, Source},
+    source::{CLOSE_WRITE, NAMES, Role, Source, hocon_path},
 };
 use crate::project_files::{file_identity::FileIdentity, safe_open};
 use crate::projects::BUILD_CACHE_DIR;
@@ -12,6 +12,7 @@ use rustix::{
     process::{Resource, getrlimit},
 };
 use std::{
+    collections::BTreeMap,
     io,
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -96,6 +97,7 @@ pub(super) struct Watches {
     _structure: Source,
     content: Option<Rc<Source>>,
     content_identity: Option<ContentIdentity>,
+    hocon_parents: BTreeMap<PathBuf, FileIdentity>,
     pub available: bool,
     pub retryable: bool,
     pub artifacts: bool,
@@ -106,10 +108,11 @@ struct Structure {
     available: bool,
     retryable: bool,
     retry_failure: bool,
+    hocon_parents: BTreeMap<PathBuf, FileIdentity>,
 }
 impl Structure {
     fn add(&mut self, fd: &OwnedFd, role: Role, relative: Option<PathBuf>) -> io::Result<()> {
-        if self.aliases.count >= MAX_STRUCTURE_WATCHES {
+        if self.aliases.count + self.hocon_parents.len() >= MAX_STRUCTURE_WATCHES {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         self.aliases.add(&mut self.source, fd, role, relative)
@@ -134,6 +137,9 @@ impl Structure {
         depth: usize,
     ) -> io::Result<()> {
         let mut reader = Dir::read_from(dir)?;
+        // В корне и plugins уже наблюдаем содержимое для архивов.
+        let mut parent_registered =
+            relative.as_os_str().is_empty() || relative == Path::new("plugins");
         while let Some(entry) = reader.read() {
             if !self.source.current() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -157,6 +163,18 @@ impl Structure {
                 },
                 kind => kind,
             };
+            if kind == FileType::RegularFile
+                && !parent_registered
+                && hocon_path(Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())))
+            {
+                if self.aliases.count + self.hocon_parents.len() >= MAX_STRUCTURE_WATCHES {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                self.hocon_parents
+                    .insert(relative.to_owned(), FileIdentity::from_fd(dir)?);
+                self.source.hocon_parent(relative);
+                parent_registered = true;
+            }
             if kind != FileType::Directory {
                 continue;
             }
@@ -214,6 +232,7 @@ impl Structure {
             _structure: self.source,
             content,
             content_identity: ids,
+            hocon_parents: self.hocon_parents,
             available: self.available,
             retryable: self.retryable && self.retry_failure,
             artifacts,
@@ -221,6 +240,13 @@ impl Structure {
     }
 }
 impl Watches {
+    pub fn retains_content(&self, previous: &Self) -> bool {
+        self.content
+            .as_ref()
+            .zip(previous.content.as_ref())
+            .is_some_and(|(new, old)| Rc::ptr_eq(new, old))
+    }
+
     pub fn rename_requires_rearm(&self, path: &Path, candidates: &[PathBuf]) -> bool {
         let Ok(root) = safe_open::open_registered_root(path) else {
             return true;
@@ -277,6 +303,7 @@ impl Watches {
             available: true,
             retryable: true,
             retry_failure: false,
+            hocon_parents: BTreeMap::new(),
         };
         let mut parts = path.components();
         if parts.next() != Some(Component::RootDir) {
@@ -351,11 +378,13 @@ impl Watches {
         };
         let child_id = child.as_ref().map(FileIdentity::from_fd).transpose()?;
         let ids = (root_id, child_id);
-        let reusable = !force_artifacts
+        let archives_unchanged = !force_artifacts
             && kind == WatchDirectory::Build
             && old.is_some_and(|old| {
                 old.available && old.content_identity == Some(ids) && old.content.is_some()
             });
+        let reusable =
+            archives_unchanged && old.is_some_and(|o| o.hocon_parents == structure.hocon_parents);
         let content = if reusable {
             old.and_then(|old| old.content.clone())
         } else {
@@ -363,10 +392,15 @@ impl Watches {
             let mut aliases = Aliases::new();
             let content_result = if kind == WatchDirectory::Build {
                 aliases
-                    .add(&mut source, &dir, Role::RootContent, None)
+                    .add(&mut source, &dir, Role::RootContent, Some(PathBuf::new()))
                     .and_then(|_| {
                         child.as_ref().map_or(Ok(()), |child| {
-                            aliases.add(&mut source, child, Role::PluginContent, None)
+                            aliases.add(
+                                &mut source,
+                                child,
+                                Role::PluginContent,
+                                Some("plugins".into()),
+                            )
                         })
                     })
             } else {
@@ -381,6 +415,33 @@ impl Watches {
             if let Err(error) = content_result {
                 structure.incomplete(&error);
             }
+            if kind == WatchDirectory::Build {
+                // Регистрация — в том же content source, что и JAR. Не ставим
+                // широкую маску на каталоги миров или на всю сборку.
+                let extra = (|| {
+                    for (relative, identity) in &structure.hocon_parents {
+                        let location = path.join(relative);
+                        let fd = safe_open::open_registered_root(&location)?;
+                        if FileIdentity::from_fd(&fd)? != *identity {
+                            return Err(retry());
+                        }
+                        aliases.add(
+                            &mut source,
+                            &fd,
+                            Role::HoconContent,
+                            Some(relative.clone()),
+                        )?;
+                        check(&location, *identity)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = extra {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        return Err(error);
+                    }
+                    structure.incomplete(&error);
+                }
+            }
             Some(Rc::new(source))
         };
         for (path, id) in &chain {
@@ -392,7 +453,7 @@ impl Watches {
             (None, Err(_)) => {}
             _ => return Err(retry()),
         }
-        Ok(structure.finish(content, Some(ids), !reusable))
+        Ok(structure.finish(content, Some(ids), !archives_unchanged))
     }
 }
 

@@ -16,10 +16,8 @@ use crate::{
     theme::{Palette, metrics},
 };
 
-pub(super) const fn minimum_width() -> f32 {
-    metrics::RUN_WIDGET_TRAILING
-        + 3. * metrics::TOOLBAR_BUTTON_SIZE
-        + metrics::RUN_WIDGET_SELECTOR_MIN
+pub(super) const fn actions_width() -> f32 {
+    3. * metrics::TOOLBAR_BUTTON_SIZE
 }
 
 impl Studio {
@@ -34,14 +32,15 @@ impl Studio {
     ) -> f32 {
         let middle = bounds.center().y;
         let width = metrics::TOOLBAR_BUTTON_SIZE;
-        let mut right = bounds.right() - metrics::RUN_WIDGET_TRAILING;
+        let trailing = (bounds.width() - actions_width()).clamp(0., metrics::RUN_WIDGET_TRAILING);
+        let mut right = bounds.right() - trailing;
         let (stop, running, cancel) = match slot {
             RunSlot::Running(id) => (Some(id), true, false),
             RunSlot::Restarting(id) => (Some(id), true, true),
             RunSlot::Stopping(id) => (Some(id), false, false),
             _ => (None, false, false),
         };
-        if right - 3. * width < bounds.left() {
+        if bounds.width() < actions_width() {
             return bounds.right();
         }
         // More располагается справа от Stop, как у старого ServerRunFlagsAction.

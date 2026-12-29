@@ -43,6 +43,7 @@ pub struct PluginsModel {
     pub active: bool,
     pub rows: Vec<PluginRow>,
     pub hide: Control,
+    pub dependencies: Control,
     pub notice: Option<Key>,
 }
 
@@ -139,6 +140,14 @@ impl Presentation {
                 Icon::HideToolWindow,
                 Action::HidePanel(PanelId::Plugins),
             ),
+            dependencies: Control {
+                enabled: false,
+                ..Control::new(
+                    Key::PluginBoardOpen,
+                    Icon::DependencyGraph,
+                    root.map_or(Action::Unavailable, Action::OpenPluginDependencies),
+                )
+            },
             notice: None,
         };
         let Some(root) = root else {
@@ -163,6 +172,12 @@ impl Presentation {
             return model;
         };
         model.ready = true;
+        model.dependencies.enabled = !self.project_busy()
+            && !self.project_is_modal()
+            && self
+                .workspace
+                .root_health(root)
+                .is_some_and(|health| !health.unavailable());
         model.folder = self.plugin_root_folder();
         model.notice = match self.build_notice(root) {
             Some(Key::BuildWatchUnavailable) => Some(Key::PluginsWatchUnavailable),

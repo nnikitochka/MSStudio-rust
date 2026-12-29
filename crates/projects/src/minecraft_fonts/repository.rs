@@ -8,19 +8,23 @@ use std::{
 
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::{local_metadata, project_files::safe_open, user_paths};
+use crate::{
+    local_metadata,
+    minecraft_resources::manifest::{AssetSelector, Transfer, check_cancel, valid_version},
+    project_files::safe_open,
+    user_paths,
+};
 
 use super::{
     DownloadProgress, DownloadStage, FontBundle, FontError,
-    manifest::{Transfer, check_cancel, valid_version},
     resources::{self, BUNDLE_LIMIT, MAX_FONT_ENTRIES, Resources, VERSION_MARKER},
 };
 
-const CACHE_LOCK: &str = "minecraft-fonts.lock";
+pub(crate) const CACHE_LOCK: &str = "minecraft-fonts.lock";
 const CACHE_FORMAT: &str = "v1-";
 const CACHE_FILE_LIMIT: u64 = BUNDLE_LIMIT + 64 * 1024;
-const CACHE_TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
-const CACHE_ENTRY_LIMIT: usize = 256;
+pub(crate) const CACHE_TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
+pub(crate) const CACHE_ENTRY_LIMIT: usize = 256;
 
 /// Общий для всех проектов и сборок локальный каталог версии Minecraft.
 /// Чтение и загрузка выполняются вызывающей стороной вне потока интерфейса.
@@ -107,21 +111,23 @@ impl FontRepository {
             .ok_or(FontError::Storage)?;
         check_cancel(cancel)?;
         if let Some(bundle) = usable_cache(read_cache(&directory, &filename, version, || {
-            check_cancel(cancel)
+            check_cancel(cancel).map_err(FontError::from)
         }))? {
             return Ok(bundle);
         }
         check_quota(&directory, &filename, 1)?;
 
         let transfer = Transfer::new(cancel, &report);
-        let (client, index) = transfer.version(version)?;
+        let version_resources = transfer.version(version, AssetSelector::Fonts)?;
+        let index = version_resources.objects;
         // Временный клиентский архив не держится в памяти и не остаётся
         // в кэше. Записываем его целиком только в закрытый временный файл.
         let mut jar = tempfile::tempfile_in(&directory).map_err(|_| FontError::Storage)?;
-        transfer.client(&client, &mut jar)?;
+        transfer.client(&version_resources.client, &mut jar)?;
         report(DownloadProgress::stage(DownloadStage::Resources));
         jar.rewind().map_err(|_| FontError::Storage)?;
-        let mut jar_entries = resources::read_archive(jar, false, || transfer.check())?;
+        let mut jar_entries =
+            resources::read_archive(jar, false, || transfer.check().map_err(FontError::from))?;
         let mut selected = Resources::new();
         let mut total = 0;
         let bundle = resources::resolve(version, |name| {
@@ -151,7 +157,7 @@ impl FontRepository {
         // Недостающие или недопустимые источники не создают частичный кэш.
         report(DownloadProgress::stage(DownloadStage::Save));
         publish(&directory, &filename, version, &selected, || {
-            transfer.check()
+            transfer.check().map_err(FontError::from)
         })?;
         Ok(bundle)
     }
@@ -167,6 +173,13 @@ fn usable_cache(
         ) => Ok(None),
         other => other,
     }
+}
+
+/// Только собственная версионная запись кэша, не временные или чужие имена.
+pub(crate) fn owned_cache_name(name: &str) -> bool {
+    name.strip_prefix(CACHE_FORMAT)
+        .and_then(|name| name.strip_suffix(".zip"))
+        .is_some_and(valid_version)
 }
 
 fn cache_filename(version: &str) -> Result<String, FontError> {

@@ -18,6 +18,7 @@ pub(super) struct WorkbenchLayout {
     pub right_rail: Rect,
     pub project: Option<Rect>,
     pub configuration: Option<Rect>,
+    pub resources: Option<Rect>,
     pub logs: Option<Rect>,
     pub notifications: Option<Rect>,
     pub editor: Rect,
@@ -83,7 +84,10 @@ impl PanelDivider {
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project | PanelId::Plugins => delta.x,
-            PanelId::Configuration | PanelId::Logs | PanelId::Notifications => -delta.x,
+            PanelId::Configuration
+            | PanelId::Resources
+            | PanelId::Logs
+            | PanelId::Notifications => -delta.x,
             PanelId::Terminal | PanelId::Problems | PanelId::Server | PanelId::Colors => -delta.y,
         };
         let maximum = self.max_size.max(0.);
@@ -185,7 +189,10 @@ impl WorkbenchLayout {
             pos2(workbench.right(), workbench.top()),
             pos2(window.right(), workbench.bottom()),
         );
-        let workbench = workbench.shrink(metrics::ISLAND_INSET);
+        let workbench = Rect::from_min_max(
+            workbench.min + vec2(metrics::ISLAND_INSET, 0.),
+            workbench.max - Vec2::splat(metrics::ISLAND_INSET),
+        );
         let mut editor = workbench;
         let mut dividers = Vec::with_capacity(3);
         let gap = metrics::ISLAND_GAP;
@@ -243,13 +250,17 @@ impl WorkbenchLayout {
         let has_left = model.project.is_some() || model.plugins.is_some();
         let right_panel = if model.configuration.is_some() {
             PanelId::Configuration
+        } else if model.resources.is_some() {
+            PanelId::Resources
         } else if model.notifications.is_some() {
             PanelId::Notifications
         } else {
             PanelId::Logs
         };
-        let has_right =
-            model.configuration.is_some() || model.logs.is_some() || model.notifications.is_some();
+        let has_right = model.configuration.is_some()
+            || model.resources.is_some()
+            || model.logs.is_some()
+            || model.notifications.is_some();
         let side_count = u8::from(has_left) + u8::from(has_right);
         let side_gap = if side_count == 0 {
             0.
@@ -282,6 +293,7 @@ impl WorkbenchLayout {
         let preferred_right = if has_right {
             f32::from(match right_panel {
                 PanelId::Configuration => model.sizes.configuration_width,
+                PanelId::Resources => model.sizes.resources_width,
                 PanelId::Notifications => model.sizes.notifications_width,
                 _ => model.sizes.logs_width,
             })
@@ -362,6 +374,7 @@ impl WorkbenchLayout {
             right_rail,
             project,
             configuration: right_rect.filter(|_| right_panel == PanelId::Configuration),
+            resources: right_rect.filter(|_| right_panel == PanelId::Resources),
             logs: right_rect.filter(|_| right_panel == PanelId::Logs),
             notifications: right_rect.filter(|_| right_panel == PanelId::Notifications),
             editor,
@@ -395,9 +408,13 @@ impl WorkbenchLayout {
             self.project.map(|rect| between(rect, true)),
             Some(between(
                 self.editor,
-                self.configuration.is_some() || self.logs.is_some() || self.notifications.is_some(),
+                self.configuration.is_some()
+                    || self.resources.is_some()
+                    || self.logs.is_some()
+                    || self.notifications.is_some(),
             )),
             self.configuration
+                .or(self.resources)
                 .or(self.logs)
                 .or(self.notifications)
                 .map(|rect| between(rect, false)),
@@ -476,6 +493,17 @@ mod tests {
             .unwrap();
         assert!(divider.action(server.height(), vec2(0., 50.)).is_none());
         assert_eq!(state.model().sizes.server_ratio, ratio);
+    }
+
+    #[test]
+    fn toolbar_ends_at_the_visible_workspace_boundary() {
+        let state = Presentation::default();
+        let layout = WorkbenchLayout::new(window(), &state.model());
+        let boundary = layout.toolbar.bottom();
+        assert_eq!(boundary, layout.editor.top());
+        assert_eq!(boundary, layout.project.unwrap().top());
+        assert_eq!(boundary, layout.left_rail.top());
+        assert_eq!(boundary, layout.right_rail.top());
     }
 
     #[test]
@@ -822,6 +850,54 @@ mod tests {
 mod logs_layout_tests {
     use super::*;
     use crate::presentation::Presentation;
+    #[test]
+    fn resource_divider_uses_its_own_width_and_keeps_shared_island_gap() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ActivatePanel(PanelId::Resources));
+        state.dispatch(Action::ResizePanel(PanelId::Resources, 420));
+        state.dispatch(Action::ResizePanel(PanelId::Configuration, 300));
+        let wide = Rect::from_min_size(pos2(0., 0.), vec2(1280., 700.));
+        let full = WorkbenchLayout::new(wide, &state.model());
+        let resources = full.resources.unwrap();
+        assert_eq!(resources.width(), 420.);
+        assert!(
+            full.configuration.is_none() && full.logs.is_none() && full.notifications.is_none()
+        );
+        assert_eq!(resources.left() - full.editor.right(), metrics::ISLAND_GAP);
+        let divider = full
+            .dividers
+            .iter()
+            .find(|d| d.panel == PanelId::Resources)
+            .unwrap();
+        assert_eq!(
+            divider.action(resources.width(), vec2(-20., 0.)),
+            Some(Action::ResizePanel(PanelId::Resources, 440))
+        );
+        let narrow = WorkbenchLayout::new(
+            Rect::from_min_size(pos2(0., 0.), vec2(680., 420.)),
+            &state.model(),
+        );
+        assert!(narrow.resources.unwrap().width() < 420.);
+        assert!(narrow.editor.right() <= narrow.resources.unwrap().left());
+        assert_eq!(state.model().sizes.resources_width, 420);
+        state.dispatch(Action::ActivatePanel(PanelId::Configuration));
+        assert_eq!(
+            WorkbenchLayout::new(wide, &state.model())
+                .configuration
+                .unwrap()
+                .width(),
+            300.
+        );
+        state.dispatch(Action::ActivatePanel(PanelId::Resources));
+        assert_eq!(
+            WorkbenchLayout::new(wide, &state.model())
+                .resources
+                .unwrap()
+                .width(),
+            420.
+        );
+    }
+
     #[test]
     fn configuration_divider_and_compression_preserve_its_independent_width() {
         let mut state = Presentation::default();

@@ -70,6 +70,8 @@ url.workspace = true
 # Единый системный обработчик открытий и показа файлов, без собственной реализации.
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 opener = { version = "=0.9.0", default-features = false, features = ["reveal"] }
+# Только вывод и потоковый декодер Ogg Vorbis для явно выбранного звукового эффекта.
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "vorbis"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true

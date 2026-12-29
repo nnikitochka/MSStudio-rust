@@ -9,12 +9,12 @@ use std::{
     time::Duration,
 };
 
-const CACHE_FILE: &str = "log-durations.json";
-const LOCK_FILE: &str = "log-durations.lock";
+pub(crate) const CACHE_FILE: &str = "log-durations.json";
+pub(crate) const LOCK_FILE: &str = "log-durations.lock";
 const VERSION: u32 = 3; // v3 учитывает перестановку отметок времени в пределах 10 секунд
 const PREVIOUS_VERSION: u32 = 2; // v1 не содержит подтверждённых счётчиков
 const MAX_RECORDS: usize = 4096;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MILLIS: u64 = 10_000 * 366 * 86_400_000;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]

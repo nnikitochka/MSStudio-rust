@@ -47,8 +47,8 @@ pub(crate) struct Palette {
     pub accent: u32,
     pub on_accent: u32,
     pub danger: u32,
-    #[cfg(test)]
     pub success: u32,
+    pub dependency_trace_leaf: u32,
     pub dialog_primary: u32,
     pub warning: u32,
     pub scroll_thumb: u32,
@@ -86,6 +86,8 @@ pub(crate) struct EditorPalette {
     pub text: u32,
     pub gutter: u32,
     pub gutter_active: u32,
+    pub usage_lens: u32,
+    pub usage_lens_hover: u32,
     pub fold_icon: u32,
     pub folded_text: u32,
     pub folded_background: u32,
@@ -213,8 +215,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
     accent: 0x3871e1,
     on_accent: 0xffffff,
     danger: 0xa63640,
-    #[cfg(test)]
     success: 0x73bd79,
+    dependency_trace_leaf: 0xf2d468,
     // Явное решение владельца: положительное действие модального окна.
     // Белый текст на тёмно-зелёной заливке, не цвет статуса.
     dialog_primary: 0x2d764b,
@@ -245,6 +247,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         yaml_fill: 0x402929,
     },
     editor: EditorPalette {
+        usage_lens: 0x727782,
+        usage_lens_hover: 0x71a1fe,
         text: 0xbcbec4,
         gutter: 0x4b5059,
         gutter_active: 0xa1a3ab,
@@ -314,7 +318,9 @@ pub(crate) mod metrics {
     // ToolWindowPane: dividerWidth=0, registry ide.splitter.mouseZone=6.
     pub const SPLITTER_MOUSE_ZONE: f32 = 6.;
     pub const SPLITTER_MIN: f32 = 30.;
-    pub const HEADER_HEIGHT: f32 = 40.;
+    // Верхняя полоса включает внешний зазор до островов: иначе её содержимое
+    // центрируется в 40 px, а видимая полоса заканчивается ниже.
+    pub const HEADER_HEIGHT: f32 = 40. + ISLAND_INSET;
     pub const PANE_HEADER_HEIGHT: f32 = 41.;
     pub const STATUS_HEIGHT: f32 = 27.;
     // StripeToolbar.Button 37pt + transparent 1pt toolbar border.
@@ -388,16 +394,10 @@ pub(crate) mod metrics {
     // В native Wayland дочерняя и родительская рамки перекрывают 1px.
     pub const EDITOR_MENU_SUBMENU_OVERLAP: f32 = -1.;
     pub const PROJECT_MENU_ROW_HEIGHT: f32 = 26.;
-    pub const PROJECT_MENU_OUTER_X: i8 = 7;
-    pub const PROJECT_MENU_OUTER_Y: i8 = 1;
-    pub const PROJECT_PATH_PICKER_OUTER_Y: i8 = 4;
-    pub const PROJECT_MENU_INNER_X: f32 = 6.;
     pub const PROJECT_MENU_ICON_GUTTER: f32 = 18.;
     pub const PROJECT_MENU_COLUMN_GAP: f32 = 10.;
     pub const PROJECT_MENU_SELECTION_RADIUS: f32 = 4.;
-    pub const PROJECT_MENU_CORNER_RADIUS: u8 = 8;
-    pub const PROJECT_MENU_SEPARATOR_HEIGHT: f32 = 3.;
-    pub const PROJECT_PATH_PICKER_WIDTH: f32 = 500.;
+    pub const PROJECT_PATH_PREVIEW_MAX_WIDTH: f32 = 500.;
     // Normal density Tree.border: 4,12,4,12; Tree.Selection.arc is a diameter.
     pub const TREE_VERTICAL_INSET: f32 = 4.;
     pub const PLUGINS_GROUP_SEPARATOR_HEIGHT: f32 = 9.;

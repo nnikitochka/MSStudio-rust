@@ -43,6 +43,37 @@ impl Drop for TestDir {
 }
 
 #[test]
+fn cancelled_nested_scan_returns_no_partial_tree_and_next_scan_is_complete() {
+    use std::cell::Cell;
+
+    let fixture = TestDir::new();
+    fixture.dir("plugins");
+    fixture.dir("plugins/Example");
+    for i in 0..256 {
+        fixture.file(&format!("plugins/Example/{i}.yml"));
+    }
+
+    // Отмена во время обхода единственной широкой вложенной ветви, не до запуска.
+    // Детерминированная подача сигнала вместо sleep и гонки со скоростью диска.
+    let probes = Cell::new(0);
+    let cancel = || {
+        probes.set(probes.get() + 1);
+        probes.get() == 32
+    };
+    let interrupted = ProjectTree::scan_registered_root(fixture.path(), &cancel).unwrap_err();
+    assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
+    let full = ProjectTree::scan_registered_root(fixture.path(), &|| false).unwrap();
+    let NodeKind::Directory { children } = full.entries()[0].kind() else {
+        panic!("plugins");
+    };
+    let NodeKind::Directory { children } = children[0].kind() else {
+        panic!("Example");
+    };
+    assert!(!full.is_partial());
+    assert_eq!(children.len(), 256);
+}
+
+#[test]
 fn live_partial_snapshot_keeps_only_the_unreadable_previous_branch() {
     let fixture = TestDir::new();
     fixture.dir("unreadable");

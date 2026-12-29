@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     application_log, local_metadata,
-    project_files::{registered_directory_files, safe_open},
+    project_files::{check_cancelled, registered_directory_files_cancellable, safe_open},
 };
 
 use super::{
@@ -40,9 +40,8 @@ pub(crate) fn is_build_cache_name(name: &OsStr) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CACHE_FILE: &str = "artifacts.json";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 4; // v4 распознаёт декларацию версии старого Paperclip
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLUGIN_BYTES: usize = 768 * 1024;
 const MAX_PLUGIN_ENTRIES: usize = 4096;
@@ -65,6 +64,19 @@ impl BuildArtifacts {
             core: CoreDetection::Incomplete,
             plugins: Vec::new(),
             plugins_complete: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        core: CoreDetection,
+        plugins: Vec<PluginJar>,
+        plugins_complete: bool,
+    ) -> Self {
+        Self {
+            core,
+            plugins,
+            plugins_complete,
         }
     }
 
@@ -219,9 +231,9 @@ impl Cache {
                 <= MAX_PLUGIN_BYTES
     }
 
-    fn artifacts(self) -> BuildArtifacts {
+    fn artifacts(self, root: &Path) -> BuildArtifacts {
         BuildArtifacts {
-            core: self.core.detection(),
+            core: self.core.detection().for_root(root),
             plugins: self
                 .plugin_jars
                 .into_iter()
@@ -245,9 +257,23 @@ struct CacheFormat {
 }
 
 fn decode(bytes: &[u8]) -> Option<Cache> {
-    serde_json::from_slice::<Cache>(bytes)
-        .ok()
-        .filter(Cache::valid)
+    let mut cache: Cache = serde_json::from_slice(bytes).ok()?;
+    if cache.version == 3 {
+        cache.version = FORMAT_VERSION;
+        if !cache.valid() {
+            return None;
+        }
+        // Остальные JAR уже были распознаны теми же правилами: не заставляем
+        // владельца большой сборки повторно разбирать каждый плагин.
+        cache.core.jars.retain(|jar| {
+            !jar.core
+                .as_ref()
+                .is_some_and(|c| c.kind == server_core::ServerCoreKind::Paperclip)
+        });
+        cache.version = 3;
+        return Some(cache);
+    }
+    cache.valid().then_some(cache)
 }
 
 fn supported_for_write(bytes: &[u8]) -> bool {
@@ -280,21 +306,50 @@ pub(super) fn refresh_cancellable(root: &Path, cancel: &AtomicBool) -> Option<Bu
     {
         let _ = write_cache(root, bytes, &encoded);
     }
-    Some(cache.artifacts())
+    Some(cache.artifacts(root))
+}
+
+/// Общая запись в защищённом каталоге .msstudio. Имена задают только
+/// внутренние владельцы кэша, не пути из содержимого проекта или индекса.
+#[derive(Clone, Copy)]
+pub(super) struct CacheSlot<'a> {
+    pub(super) name: &'a str,
+    pub(super) lock: &'static str,
+    pub(super) limit: usize,
+    pub(super) expected_root: Option<crate::project_files::file_identity::FileIdentity>,
+}
+
+const ARTIFACTS: CacheSlot<'static> = CacheSlot {
+    name: CACHE_FILE,
+    lock: "artifacts.lock",
+    limit: MAX_CACHE_BYTES,
+    expected_root: None,
+};
+
+fn read_cache(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_slot(root, ARTIFACTS)
+}
+
+fn write_cache(root: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
+    write_slot(root, ARTIFACTS, expected, bytes).map(drop)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use cache_io::{read as read_cache, write as write_cache};
+pub(super) use cache_io::{read_slot, write_slot};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn read_cache(_root: &Path) -> io::Result<Option<Vec<u8>>> {
-    // Здесь уже действует только переносимый read-only обход сборки.
+pub(super) fn read_slot(_root: &Path, _slot: CacheSlot<'_>) -> io::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn write_cache(_root: &Path, _expected: Option<&[u8]>, _bytes: &[u8]) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+pub(super) fn write_slot(
+    _root: &Path,
+    _slot: CacheSlot<'_>,
+    _expected: Option<&[u8]>,
+    _bytes: &[u8],
+) -> io::Result<Option<FileStamp>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[derive(Debug, PartialEq)]
@@ -374,42 +429,47 @@ fn fingerprint(
     Ok(digest)
 }
 
-fn listing(root: &Path, plugins: bool) -> io::Result<Vec<Candidate>> {
+fn listing(
+    root: &Path,
+    plugins: bool,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Vec<Candidate>> {
     let paths = if plugins {
-        registered_directory_files(
+        registered_directory_files_cancellable(
             root,
             Some(PLUGINS_DIR.as_ref()),
             MAX_PLUGIN_ENTRIES,
             MAX_PLUGIN_JARS,
             |path| PluginFileState::from_path(path).is_some(),
+            cancelled,
         )?
     } else {
-        registered_directory_files(
+        registered_directory_files_cancellable(
             root,
             None,
             server_core::MAX_ROOT_ENTRIES,
             server_core::MAX_JARS,
             server_core::is_jar,
+            cancelled,
         )?
     };
-    let mut list: Vec<_> = paths
-        .into_iter()
-        .map(|name| {
-            let relative = if plugins {
-                Path::new(PLUGINS_DIR).join(name)
-            } else {
-                name
-            };
-            let stamp = (relative.as_os_str().len() <= 1024)
-                .then(|| {
-                    safe_open::open_regular_file(root, &relative)
-                        .and_then(|file| FileStamp::for_file(&file))
-                        .ok()
-                })
-                .flatten();
-            Candidate { relative, stamp }
-        })
-        .collect();
+    let mut list = Vec::with_capacity(paths.len());
+    for name in paths {
+        check_cancelled(cancelled)?;
+        let relative = if plugins {
+            Path::new(PLUGINS_DIR).join(name)
+        } else {
+            name
+        };
+        let stamp = (relative.as_os_str().len() <= 1024)
+            .then(|| {
+                safe_open::open_regular_file(root, &relative)
+                    .and_then(|file| FileStamp::for_file(&file))
+                    .ok()
+            })
+            .flatten();
+        list.push(Candidate { relative, stamp });
+    }
     list.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
     Ok(list)
 }
@@ -520,7 +580,8 @@ fn inspect_plugins(
 }
 
 fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
-    let root_jars = listing(root, false).ok();
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    let root_jars = listing(root, false, &cancelled).ok();
     let mut core = root_jars.as_ref().map_or_else(CoreCache::default, |files| {
         inspect_core(root, files, old.map(|cache| &cache.core), cancel)
     });
@@ -535,7 +596,7 @@ fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
     let bungee = bungee_fallback(&core.detection());
     // Тот же архив перечитывается, когда меняется схема fallback plugin.yml.
     let old_plugins = old.filter(|cache| bungee_fallback(&cache.core.detection()) == bungee);
-    let plugin_files = listing(root, true).ok();
+    let plugin_files = listing(root, true, &cancelled).ok();
     let (mut plugin_jars, mut plugins_complete) = plugin_files.as_ref().map_or_else(
         || (Vec::new(), false),
         |files| {
@@ -547,11 +608,11 @@ fn inspect(root: &Path, old: Option<&Cache>, cancel: &AtomicBool) -> Cache {
 
     // Повторная сверка нужна и на попадании в кэш. В частности, разбор
     // plugins не должен сохранить Bungee-схему после подмены ядра.
-    if root_jars != listing(root, false).ok() {
+    if root_jars != listing(root, false, &cancelled).ok() {
         core = CoreCache::default();
         plugin_jars.clear();
         plugins_complete = false;
-    } else if plugin_files != listing(root, true).ok() {
+    } else if plugin_files != listing(root, true, &cancelled).ok() {
         plugin_jars.clear();
         plugins_complete = false;
     }

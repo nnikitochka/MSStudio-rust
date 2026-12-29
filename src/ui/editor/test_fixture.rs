@@ -22,6 +22,7 @@ pub(super) fn editor(source: &str, path: &str, editable: bool) -> (Workspace, Ed
         epoch: workspace.epoch(),
         id,
         generation: workspace.edit_generation(id),
+        document_editable: editable,
         editable,
         editor_buffer: workspace.editor_buffer_view(id),
         document: workspace.document(id).unwrap(),
