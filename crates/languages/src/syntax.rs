@@ -337,20 +337,8 @@ impl Grammar {
         mut map: impl FnMut(&str, Node<'_>, &str) -> Option<Highlight<K>>,
         inspect: impl FnOnce(Node<'_>, &mut Vec<Highlight<K>>) -> Result<T, HighlightError>,
     ) -> Result<(Vec<Highlight<K>>, T), HighlightError> {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&self.language)
-            .map_err(|_| HighlightError::Unavailable)?;
-        let mut progress = |_: &tree_sitter::ParseState| check_deadline(deadline);
-        let options = ParseOptions::new().progress_callback(&mut progress);
         let bytes = source.as_bytes();
-        let tree = parser
-            .parse_with_options(
-                &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
-                None,
-                Some(options),
-            )
-            .ok_or(HighlightError::ResourceLimit)?;
+        let tree = parse_tree(&self.language, source, deadline)?;
 
         let mut cursor = QueryCursor::new();
         cursor.set_match_limit(1024);
@@ -380,6 +368,29 @@ impl Grammar {
         let metadata = inspect(tree.root_node(), &mut raw)?;
         Ok((raw, metadata))
     }
+}
+
+/// Ограниченный разбор общего CST, в том числе для явного Ctrl+Space.
+pub(crate) fn parse_tree(
+    language: &Language,
+    source: &str,
+    deadline: Instant,
+) -> Result<tree_sitter::Tree, HighlightError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(language)
+        .map_err(|_| HighlightError::Unavailable)?;
+    let mut progress = |_: &tree_sitter::ParseState| check_deadline(deadline);
+    let options = ParseOptions::new().progress_callback(&mut progress);
+    let bytes = source.as_bytes();
+    parser
+        .parse_with_options(
+            &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+            None,
+            Some(options),
+        )
+        .filter(|_| Instant::now() < deadline)
+        .ok_or(HighlightError::ResourceLimit)
 }
 
 fn check_deadline(deadline: Instant) -> ControlFlow<()> {

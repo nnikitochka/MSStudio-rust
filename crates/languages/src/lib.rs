@@ -3,6 +3,8 @@ pub use syntax::{DiagnosticReason, decimal_integer_range};
 pub mod color_preview;
 pub mod hocon;
 pub mod json;
+mod material;
+pub use material::MaterialValueContext;
 pub mod markdown;
 pub mod properties;
 pub mod script;
