@@ -271,7 +271,7 @@ impl Status {
                 title: Key::ResourcesProgressPreload,
                 caption: preload_caption(preload.phase),
                 bar: preload_bar(preload),
-                detail: TaskDetail::Preload(operation, preload, model.browser_visible),
+                detail: TaskDetail::Preload(operation, preload, model.controls_visible),
             };
             (task.active()
                 || (preload.phase == ResourcePreloadPhase::Paused && task.resume().is_some()))
@@ -304,7 +304,7 @@ mod tests {
                     error: None,
                 },
             )),
-            browser_visible: true,
+            controls_visible: true,
         }
     }
 

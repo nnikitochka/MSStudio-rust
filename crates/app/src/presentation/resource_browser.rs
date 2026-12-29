@@ -136,7 +136,7 @@ pub struct ResourceProgressModel<'a> {
     pub catalog_operation: Option<u64>,
     pub cache_checking: bool,
     pub preload: Option<(u64, ResourcePreloadModel)>,
-    pub browser_visible: bool,
+    pub controls_visible: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -665,7 +665,7 @@ impl Presentation {
             catalog_operation: state.loading.then_some(state.catalog_serial),
             cache_checking: state.cache_status.checking(),
             preload,
-            browser_visible: state.browser_visible,
+            controls_visible: state.browser_visible || state.readiness_visible,
         })
     }
 
@@ -1146,7 +1146,7 @@ mod tests {
         presentation.resources.change_scope(Some(a), true);
         let metadata = presentation.take_resource_catalog_request().unwrap();
         let status = presentation.resource_progress_model().unwrap();
-        assert!(!status.browser_visible);
+        assert!(!status.controls_visible);
         assert_eq!(status.catalog_operation, Some(metadata.serial));
         assert!(
             !presentation
