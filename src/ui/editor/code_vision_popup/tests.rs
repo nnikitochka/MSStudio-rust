@@ -44,10 +44,15 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
         ui::test_support::HeadlessContextExt,
     };
     use msstudio_app::project_io::fixtures::EditingFixture;
-    use std::{sync::mpsc::channel, time::Duration};
+    use std::{cell::Cell, sync::mpsc::channel, time::Duration};
 
-    const SOURCE: &str = "root_key = 1024\nfirst = ${root_key}\nsecond = ${root_key}\n";
-    let mut fixture = EditingFixture::for_file("test.conf", SOURCE);
+    // Воспроизводим прокручиваемое окно из нативной проверки (15 ссылок).
+    let mut source = String::from("root_key = 1024\nfirst = ${root_key}\nsecond = ${root_key}\n");
+    let second_byte = source.rfind("root_key").unwrap();
+    for i in 0..13 {
+        source.push_str(&format!("extra_{i} = ${{root_key}}\n"));
+    }
+    let mut fixture = EditingFixture::for_file("test.conf", &source);
     let mut io = ProjectIo::new(Ok(fixture.repo.clone()));
     let (wake, woken) = channel();
     let host = IoHost {
@@ -70,7 +75,7 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
                 s.complete
                     && s.declarations
                         .first()
-                        .is_some_and(|d| d.complete && d.usages.len() == 2)
+                        .is_some_and(|d| d.complete && d.usages.len() == 15)
             })
         {
             break;
@@ -104,11 +109,14 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
+    let clock = Cell::new(0.);
     let frame = |open: bool, events, studio: &Studio| {
         let mut actions = vec![];
-        ctx.run_headless_ui(
+        clock.set(clock.get() + 0.3);
+        let output = ctx.run_headless_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024., 720.))),
+                time: Some(clock.get()),
                 events,
                 ..Default::default()
             },
@@ -118,25 +126,122 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
                 }
                 render(studio, ui, owner, &doc, &mut actions, None);
             },
-        )
-        .drop_without_applying_deltas();
-        actions
+        );
+        // Проверяем сформированные команды рисования, не внутреннюю модель.
+        fn gather(shape: &egui::Shape, fill: egui::Color32, rows: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == fill && r.rect.height() == table::ROW => {
+                    rows.push(r.rect);
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        gather(shape, fill, rows);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut highlights = vec![];
+        let fill = crate::ui::widgets::color(studio.palette.selection);
+        for shape in &output.shapes {
+            gather(&shape.shape, fill, &mut highlights);
+        }
+        output.drop_without_applying_deltas();
+        (actions, highlights)
     };
-    assert!(frame(true, vec![], &studio).is_empty());
+    let selected_rect = |highlights: Vec<Rect>| {
+        assert_eq!(
+            highlights.len(),
+            1,
+            "ровно одна выделенная строка: {highlights:?}"
+        );
+        highlights[0]
+    };
+    assert!(frame(true, vec![], &studio).0.is_empty());
     assert!(bounds(&ctx, owner).is_some());
-    assert!(frame(false, vec![Event::Text("second".into())], &studio).is_empty());
+    // Первый проход может только вычислить геометрию, затем завершится
+    // штатная анимация появления egui Popup.
+    frame(false, vec![], &studio);
+    let first = selected_rect(frame(false, vec![], &studio).1);
+    let second = first.translate(egui::vec2(0., table::ROW));
+    let (actions, selected) = frame(false, vec![key(Key::ArrowDown)], &studio);
+    assert!(actions.is_empty());
+    assert_eq!(
+        selected_rect(selected),
+        second,
+        "Down меняет именно нарисованный фон"
+    );
+    assert_eq!(
+        selected_rect(frame(false, vec![key(Key::ArrowUp)], &studio).1),
+        first
+    );
+    // Курсор на предыдущей строке не мешает навигации с клавиатуры.
+    frame(false, vec![Event::PointerMoved(first.center())], &studio);
+    assert_eq!(
+        selected_rect(frame(false, vec![key(Key::ArrowDown)], &studio).1),
+        second
+    );
+    // Движение мыши выбирает строку, как в IDEA, без двух подсвеченных строк.
+    assert_eq!(
+        selected_rect(
+            frame(
+                false,
+                vec![Event::PointerMoved(first.center() + egui::vec2(1., 0.))],
+                &studio
+            )
+            .1
+        ),
+        first
+    );
+    assert_eq!(
+        selected_rect(frame(false, vec![Event::PointerMoved(second.center())], &studio).1),
+        second
+    );
+    // Совмещённый ввод не должен вернуть выделение под оставшийся указатель.
+    assert_eq!(
+        selected_rect(
+            frame(
+                false,
+                vec![
+                    key(Key::ArrowUp),
+                    Event::PointerMoved(second.center() + egui::vec2(1., 0.))
+                ],
+                &studio
+            )
+            .1
+        ),
+        first
+    );
+    for _ in 0..5 {
+        assert_eq!(selected_rect(frame(false, vec![], &studio).1), first);
+    }
+    assert!(
+        ctx.repaint_causes()
+            .iter()
+            .all(|cause| !cause.file.ends_with("code_vision_popup.rs")),
+        "статичное окно не запрашивает кадры постоянно"
+    );
+    assert!(
+        frame(false, vec![Event::Text("second".into())], &studio)
+            .0
+            .is_empty()
+    );
     assert_eq!(
         ctx.data(|d| d.get_temp::<Table>(slot())).unwrap().selected,
         1
     );
     // Escape first closes speed search, then closes the popup without navigation.
-    assert!(frame(false, vec![key(Key::Escape)], &studio).is_empty());
+    assert!(frame(false, vec![key(Key::Escape)], &studio).0.is_empty());
     assert!(Popup::is_id_open(&ctx, popup_id(owner)));
-    assert!(frame(false, vec![key(Key::Escape)], &studio).is_empty());
+    assert!(frame(false, vec![key(Key::Escape)], &studio).0.is_empty());
     assert!(!Popup::is_id_open(&ctx, popup_id(owner)));
-    assert!(frame(true, vec![], &studio).is_empty());
-    assert!(frame(false, vec![key(Key::ArrowDown)], &studio).is_empty());
-    let actions = frame(false, vec![key(Key::Enter)], &studio);
+    assert!(frame(true, vec![], &studio).0.is_empty());
+    assert!(
+        frame(false, vec![key(Key::ArrowDown)], &studio)
+            .0
+            .is_empty()
+    );
+    let (actions, _) = frame(false, vec![key(Key::Enter)], &studio);
     assert_eq!(
         actions,
         vec![Action::OpenHoconUsage {
@@ -148,9 +253,6 @@ fn popup_enter_uses_selected_exact_occurrence_escape_does_not_change_the_documen
     );
     studio.presentation.dispatch(actions[0]);
     let target = studio.presentation.model().editor.document.unwrap();
-    assert_eq!(
-        target.editor_buffer.unwrap().displayed_caret,
-        SOURCE.rfind("root_key").unwrap()
-    );
-    assert_eq!(&*target.document.text, SOURCE);
+    assert_eq!(target.editor_buffer.unwrap().displayed_caret, second_byte);
+    assert_eq!(&*target.document.text, source.as_str());
 }

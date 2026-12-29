@@ -23,6 +23,7 @@ pub(super) fn show(
     snap: &HoconUsageLenses,
     def: &HoconUsageDeclaration,
     state: &mut Table,
+    keyboard_used: bool,
 ) -> Option<usize> {
     let owner = state.owner;
     let ctx = ui.ctx().clone();
@@ -222,12 +223,17 @@ pub(super) fn show(
                     );
                 } else {
                     let list = scroll.show_island_rows(ui, ROW, state.rows.len(), |ui, row_ids| {
+                        let moving =
+                            !keyboard_used && ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+                        // Сначала регистрируем попадания мыши всех видимых
+                        // строк, затем рисуем единственный выбранный фон.
+                        // Если мышь выбирает строку ниже старой, обе не
+                        // должны выглядеть выбранными даже на один кадр.
+                        let mut visible = Vec::with_capacity(row_ids.len());
                         for idx in row_ids {
                             let site_id = state.rows[idx];
-                            let site = &def.usages[site_id];
                             let (r, response) =
                                 ui.allocate_exact_size(vec2(w, ROW), Sense::click());
-                            let moving = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
                             if (!state.preview && moving && response.hovered())
                                 || response.clicked()
                             {
@@ -238,7 +244,16 @@ pub(super) fn show(
                             {
                                 accepted = Some(site_id);
                             }
-                            paint_row(ui, r, site, idx == state.selected, palette);
+                            visible.push((idx, r));
+                        }
+                        for (idx, rect) in visible {
+                            paint_row(
+                                ui,
+                                rect,
+                                &def.usages[state.rows[idx]],
+                                idx == state.selected,
+                                palette,
+                            );
                         }
                     });
                     scroll_result = Some(list.state.clamped_offset().y);

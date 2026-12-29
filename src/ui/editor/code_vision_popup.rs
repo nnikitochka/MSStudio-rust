@@ -203,6 +203,7 @@ fn close(ctx: &Context) {
         let frame = ctx.cumulative_frame_nr();
         ctx.data_mut(|d| d.insert_temp(slot().with("last-close"), (table.owner, frame)));
         Popup::close_id(ctx, popup_id(table.owner));
+        ctx.request_repaint();
     }
 }
 
@@ -325,11 +326,12 @@ pub(super) fn render(
         close(&ctx);
         return;
     }
-    let intent = if state.scope_open {
+    let before = state.visual_position();
+    let (intent, keyboard_used, search_changed) = if state.scope_open {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             state.scope_open = false;
         }
-        Intent::None
+        (Intent::None, false, false)
     } else {
         state.keyboard(&ctx, def)
     };
@@ -338,7 +340,7 @@ pub(super) fn render(
             .then(|| state.rows.get(state.selected).copied())
             .flatten()
     } else {
-        table::show(studio, ui, active, snap, def, &mut state)
+        table::show(studio, ui, active, snap, def, &mut state, keyboard_used)
     };
     if let Some(index) = accepted {
         actions.push(navigate(active, state.stamp, state.declaration, index));
@@ -350,6 +352,12 @@ pub(super) fn render(
         // Не возвращаем фокус принудительно: внешний щелчок мог попасть в другое поле.
         close(&ctx);
     } else {
+        // Нативный композитор может отложить показ кадра, а состояние уже
+        // изменено. Планируем следующий кадр лишь при визуальном изменении,
+        // не поддерживаем окно в состоянии непрерывной перерисовки.
+        if before != state.visual_position() || search_changed {
+            ctx.request_repaint();
+        }
         ctx.data_mut(|d| d.insert_temp(slot(), state));
     }
 }
@@ -361,6 +369,17 @@ enum Intent {
     Choose,
 }
 impl Table {
+    fn visual_position(&self) -> (usize, f32, Pos2, bool, bool, bool) {
+        (
+            self.selected,
+            self.offset,
+            self.anchor,
+            self.preview,
+            self.current_file,
+            self.scope_open,
+        )
+    }
+
     fn seek(&mut self, def: &HoconUsageDeclaration, forward: bool, include_current: bool) {
         let len = self.rows.len();
         if len == 0 {
@@ -387,8 +406,10 @@ impl Table {
         }
     }
 
-    fn keyboard(&mut self, ctx: &Context, def: &HoconUsageDeclaration) -> Intent {
+    fn keyboard(&mut self, ctx: &Context, def: &HoconUsageDeclaration) -> (Intent, bool, bool) {
         let mut intent = Intent::None;
+        let mut handled = false;
+        let mut query_changed = false;
         ctx.input_mut(|input| {
             input.events.retain(|e| {
                 match e {
@@ -402,7 +423,8 @@ impl Table {
                             if self.query.is_empty() {
                                 intent = Intent::Close
                             } else {
-                                self.query.clear()
+                                self.query.clear();
+                                query_changed = true;
                             }
                         }
                         Key::Enter => intent = Intent::Choose,
@@ -430,24 +452,32 @@ impl Table {
                             self.follow = true;
                         }
                         Key::Backspace => {
-                            self.query.pop();
+                            query_changed |= self.query.pop().is_some();
                             self.seek(def, true, true);
                         }
                         _ => return false,
                     },
                     Event::Text(text) | Event::Paste(text) => {
+                        let length = self.query.len();
                         self.query.extend(
                             text.chars()
                                 .filter(|c| !c.is_control())
                                 .take(128usize.saturating_sub(self.query.chars().count())),
                         );
+                        query_changed |= self.query.len() != length;
                         self.seek(def, true, true);
                     }
                     _ => return true,
                 }
+                handled = true;
                 false
             })
         });
-        intent
+        if handled {
+            // begin_pass мог уже назначить egui переход фокуса по стрелке.
+            // Владелец клавиши — таблица, поэтому не передаём его соседям.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        (intent, handled, query_changed)
     }
 }
