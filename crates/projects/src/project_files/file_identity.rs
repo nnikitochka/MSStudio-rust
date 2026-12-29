@@ -6,13 +6,33 @@ pub(crate) mod windows;
 
 /// Физический ID без версии, количества ссылок и mount ID. Последние
 /// проверяются отдельно там, где задача требует более строгого сравнения.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileIdentity {
     device: u64,
     index: u128,
 }
 
 impl FileIdentity {
+    /// Идентификация зарегистрированного корня через тот же закреплённый дескриптор,
+    /// который служит границей доступа к файлам сборки.
+    pub(crate) fn for_registered_root(path: &std::path::Path) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Ok(Self::from_stat(&rustix::fs::fstat(
+                super::safe_open::open_registered_root(path)?,
+            )?))
+        }
+        #[cfg(windows)]
+        {
+            Self::from_file(super::safe_open::windows::PinnedDir::open(path)?.handle())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = path;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     /// Не переоткрывает путь и не продлевает владение исходным дескриптором.
     pub(crate) fn from_file(file: &File) -> io::Result<Self> {
         #[cfg(unix)]

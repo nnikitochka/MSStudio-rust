@@ -1,0 +1,291 @@
+//! Пассивный индекс HOCON одного корня. Вызывается из существующего фонового
+//! анализа/наблюдения: самостоятельного обхода диска, таймера и резидентной БД нет.
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use super::{
+    artifact_stamp::FileStamp,
+    is_build_cache_name,
+    server_artifacts::{CacheSlot, read_slot, write_slot},
+};
+use crate::{
+    local_metadata,
+    project_files::{FileKind, file_identity::FileIdentity, safe_open},
+};
+
+mod shard;
+#[cfg(test)]
+mod tests;
+
+const SHARDS: usize = 32;
+const MAX_SHARD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FACT_BYTES: usize = 512 * 1024;
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_PATHS: usize = 20_000;
+const LOCK: &str = "hocon-index-v1.lock";
+type Key = [u8; 32];
+
+#[derive(Default, Debug, Eq, PartialEq)]
+pub struct IndexStats {
+    pub parsed: usize,
+    pub unchanged: usize,
+    pub removed: usize,
+    pub skipped: usize,
+}
+
+fn accepted(path: &Path) -> bool {
+    safe_open::valid_relative_path(path)
+        && !path.iter().next().is_some_and(is_build_cache_name)
+        && FileKind::from_path(path) == FileKind::Hocon
+}
+
+fn key(path: &Path) -> Key {
+    let mut hash = Sha256::new();
+    for component in path.iter() {
+        let bytes = component.as_encoded_bytes();
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize().into()
+}
+
+fn bucket(key: &Key) -> usize {
+    usize::from(key[0]) % SHARDS
+}
+
+fn slot(name: &str, root_id: FileIdentity) -> CacheSlot<'_> {
+    CacheSlot {
+        name,
+        lock: LOCK,
+        limit: MAX_SHARD_BYTES,
+        expected_root: Some(root_id),
+    }
+}
+
+fn cancelled(check: &impl Fn() -> bool) -> io::Result<()> {
+    if check() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+/// Только пути из уже построенного дерева. При неполном снимке отсутствующие
+/// пути не удаляются. На тёплом открытии исходник не читается, сверяется FileStamp.
+pub fn refresh_paths<F: Serialize>(
+    root: &Path,
+    paths: &[PathBuf],
+    complete: bool,
+    facts_version: u32,
+    parse: impl Fn(&str) -> Option<F>,
+    check: impl Fn() -> bool,
+) -> io::Result<IndexStats> {
+    refresh(root, paths, complete, false, facts_version, parse, check)
+}
+
+/// Точечные события обычного наблюдателя; соседние документы не открываются.
+pub fn update_paths<F: Serialize>(
+    root: &Path,
+    paths: &[PathBuf],
+    facts_version: u32,
+    parse: impl Fn(&str) -> Option<F>,
+    check: impl Fn() -> bool,
+) -> io::Result<IndexStats> {
+    refresh(root, paths, false, true, facts_version, parse, check)
+}
+
+fn refresh<F: Serialize>(
+    root: &Path,
+    paths: &[PathBuf],
+    complete: bool,
+    confirm_missing: bool,
+    version: u32,
+    parse: impl Fn(&str) -> Option<F>,
+    check: impl Fn() -> bool,
+) -> io::Result<IndexStats> {
+    cancelled(&check)?;
+    if paths.len() > MAX_PATHS {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mut stats = IndexStats::default();
+    let mut groups: [Vec<(Key, &Path)>; SHARDS] = Default::default();
+    for path in paths.iter().filter(|path| accepted(path)) {
+        let key = key(path);
+        groups[bucket(&key)].push((key, path));
+    }
+
+    // Существование своего lock-маркера проверяется без создания папок/файлов.
+    // Это позволяет удалить старые записи и при исчезновении последнего .conf.
+    let prune = complete
+        && match safe_open::open_regular_file(root, Path::new(".msstudio/hocon-index-v1.lock")) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+    if !prune && groups.iter().all(Vec::is_empty) {
+        return Ok(stats);
+    }
+    let root_id = FileIdentity::for_registered_root(root)?;
+    for (number, mut paths) in groups.into_iter().enumerate() {
+        cancelled(&check)?;
+        if paths.is_empty() && !prune {
+            continue;
+        }
+        let name = format!("hocon-index-v1-{number:02x}.dat");
+        let slot = slot(&name, root_id);
+        let before = read_slot(root, slot)?;
+        if before.is_none() && paths.is_empty() {
+            continue;
+        }
+        let mut records = before
+            .as_deref()
+            .and_then(|bytes| shard::decode(bytes, root_id, version))
+            .unwrap_or_default();
+        let mut dirty = false;
+        paths.sort_unstable_by_key(|(key, _)| *key);
+        paths.dedup_by_key(|(key, _)| *key);
+        if prune {
+            let last_len = records.len();
+            records.retain(|key, _| paths.binary_search_by_key(key, |(key, _)| *key).is_ok());
+            let removed = last_len - records.len();
+            stats.removed += removed;
+            dirty |= removed != 0;
+        }
+        let mut total: usize = records.values().map(|record| record.facts.len()).sum();
+        for (key, path) in paths {
+            cancelled(&check)?;
+            let file = match safe_open::open_regular_file(root, path) {
+                Ok(file) => file,
+                Err(error) => {
+                    if confirm_missing
+                        && error.kind() == io::ErrorKind::NotFound
+                        && let Some(record) = records.remove(&key)
+                    {
+                        total -= record.facts.len();
+                        stats.removed += 1;
+                        dirty = true;
+                    } else {
+                        stats.skipped += 1;
+                    }
+                    continue;
+                }
+            };
+            let Ok(stamp) = FileStamp::for_file(&file) else {
+                stats.skipped += 1;
+                continue;
+            };
+            let previous = records.get(&key);
+            if previous.is_some_and(|entry| entry.stamp == stamp) {
+                stats.unchanged += 1;
+                continue;
+            }
+            let facts = match read_facts(&file, &stamp, &parse, &mut stats) {
+                Ok(facts) => facts,
+                Err(_) => {
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            // Ограничаем источник и приемник на обоих концах чтения. Атомарная
+            // замена пути, не меняющая прежний открытый дескриптор, тоже обнаруживается.
+            if FileStamp::for_file(&file).ok().as_ref() != Some(&stamp)
+                || safe_open::open_regular_file(root, path)
+                    .and_then(|f| FileStamp::for_file(&f))
+                    .ok()
+                    .as_ref()
+                    != Some(&stamp)
+            {
+                stats.skipped += 1;
+                continue;
+            }
+            total -= previous.map_or(0, |entry| entry.facts.len());
+            // Оставляем место под каталог смещений; предел относится к одному сегменту,
+            // а не к размеру постоянно занятой приложением памяти.
+            let facts = if total + facts.len() <= MAX_SHARD_BYTES * 3 / 4 {
+                facts
+            } else {
+                stats.skipped += 1;
+                Vec::new()
+            };
+            total += facts.len();
+            records.insert(
+                key,
+                shard::Record {
+                    stamp,
+                    facts: Cow::Owned(facts),
+                },
+            );
+            dirty = true;
+        }
+        if dirty {
+            let encoded = shard::encode(&records, root_id, version)?;
+            cancelled(&check)?;
+            write_slot(root, slot, before.as_deref(), &encoded)?;
+        }
+    }
+    Ok(stats)
+}
+
+fn read_facts<F: Serialize>(
+    file: &File,
+    stamp: &FileStamp,
+    parse: &impl Fn(&str) -> Option<F>,
+    stats: &mut IndexStats,
+) -> io::Result<Vec<u8>> {
+    if stamp.len() <= MAX_SOURCE_BYTES as u64 {
+        let mut data = Vec::with_capacity(stamp.len() as usize);
+        file.take(MAX_SOURCE_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 != stamp.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if let Ok(source) = std::str::from_utf8(&data) {
+            stats.parsed += 1;
+            if let Some(facts) = parse(source)
+                && let Ok(encoded) = local_metadata::encode_json(&facts, MAX_FACT_BYTES)
+            {
+                return Ok(encoded);
+            }
+        }
+    }
+    stats.skipped += 1;
+    Ok(Vec::new())
+}
+
+/// Запись не является разрешением на доступ к пути. Проверяем актуальный
+/// дескриптор, версию фактов и привязку к корню до передачи данных резолверу.
+pub fn load<F: DeserializeOwned>(
+    root: &Path,
+    relative: &Path,
+    facts_version: u32,
+) -> io::Result<Option<F>> {
+    if !accepted(relative) {
+        return Ok(None);
+    }
+    let root_id = FileIdentity::for_registered_root(root)?;
+    let key = key(relative);
+    let name = format!("hocon-index-v1-{:02x}.dat", bucket(&key));
+    let Some(bytes) = read_slot(root, slot(&name, root_id))? else {
+        return Ok(None);
+    };
+    let Some(records) = shard::decode(&bytes, root_id, facts_version) else {
+        return Ok(None);
+    };
+    let Some(record) = records.get(&key).filter(|record| !record.facts.is_empty()) else {
+        return Ok(None);
+    };
+    let file = match safe_open::open_regular_file(root, relative) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if FileStamp::for_file(&file)? != record.stamp {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&record.facts).ok())
+}
