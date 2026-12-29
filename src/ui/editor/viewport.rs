@@ -732,6 +732,7 @@ impl VisualLine {
         origin: Pos2,
         row: Rect,
         palette: &EditorPalette,
+        hovered_symbol: Option<Rect>,
     ) {
         let ellipsis = |x, align| {
             painter.text(
@@ -748,7 +749,25 @@ impl VisualLine {
         if self.clipped_right {
             ellipsis(origin.x + self.galley.size().x + 4., Align2::LEFT_CENTER);
         }
-        painter.galley(origin, self.galley.clone(), color(palette.text));
+        if let Some(link) = hovered_symbol {
+            // Paint each glyph once. Drawing a blue copy over antialiased
+            // source text would thicken the name while Ctrl is held.
+            let clip = painter.clip_rect();
+            for slice in [clip.with_max_x(link.left()), clip.with_min_x(link.right())] {
+                if slice.is_positive() {
+                    painter.with_clip_rect(slice).galley(
+                        origin,
+                        self.galley.clone(),
+                        color(palette.text),
+                    );
+                }
+            }
+            painter
+                .with_clip_rect(link)
+                .galley_with_override_text_color(origin, self.galley.clone(), color(palette.link));
+        } else {
+            painter.galley(origin, self.galley.clone(), color(palette.text));
+        }
         if let Some(map) = &self.folded {
             map.paint_previews(painter, &self.galley, origin);
         }

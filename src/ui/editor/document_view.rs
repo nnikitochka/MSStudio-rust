@@ -685,6 +685,7 @@ impl Studio {
                     );
                     painter.extend(shapes);
                 }
+                let mut hovered_symbol = None;
                 let find_link = |position| {
                     let declaration = (editor_surface.is_some() && authoritative)
                         .then(|| {
@@ -725,6 +726,9 @@ impl Studio {
                     let can_open = editor_surface.as_ref().map_or(authoritative, |surface| {
                         surface.links_current() && (ctrl || !active.editable && !reference)
                     });
+                    if reference && can_open {
+                        hovered_symbol = Some(hit.rect);
+                    }
                     if !reference || can_open {
                         links::underline(painter, hit.rect, color(palette.editor.link));
                     }
@@ -788,7 +792,7 @@ impl Studio {
                         visual.hit(response.interact_pointer_pos().unwrap_or(origin), origin);
                     actions.push(Action::SetCaret(active.id, physical + 1, column));
                 }
-                visual.paint(painter, origin, row, &palette.editor);
+                visual.paint(painter, origin, row, &palette.editor, hovered_symbol);
                 if let Some(braces) = &brace_paint {
                     if visual.fold_map().is_some() {
                         braces.folded_row(painter, &visual, origin, row, matches);

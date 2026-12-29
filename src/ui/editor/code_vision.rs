@@ -170,10 +170,23 @@ pub(super) fn paint(
     let shifted = ui.input(|i| i.modifiers.shift);
     let hovered = label_btn.hovered() && !shifted;
     let pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    let baseline = galley.rows.first().and_then(|row| {
+        row.glyphs
+            .first()
+            .map(|glyph| pos.y + row.pos.y + glyph.pos.y)
+    });
     ui.painter()
         .galley_with_override_text_color(pos, galley, if hovered { link } else { idle });
     if hovered {
-        links::underline(ui.painter(), rect, link);
+        if let Some(baseline) = baseline {
+            let paint = ui.painter();
+            let y = paint.round_to_pixel_center(baseline + 1.);
+            paint.hline(
+                rect.x_range(),
+                y,
+                egui::Stroke::new(1. / ui.pixels_per_point(), link),
+            );
+        }
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if let Some(action) = action_popup::context_menu(
