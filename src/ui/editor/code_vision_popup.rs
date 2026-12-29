@@ -272,7 +272,7 @@ fn hint(studio: &Studio, ui: &Ui, owner: Id, active: &EditorDocument, caret: Opt
         ctx.data_mut(|d| d.remove::<Hint>(hint_id()));
         return;
     }
-    if let Some(anchor) = hint.anchor.or(caret) {
+    if let Some(anchor) = caret.or(hint.anchor) {
         let text = studio
             .localization
             .text(hint.message)
