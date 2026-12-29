@@ -264,7 +264,6 @@ pub(super) fn build(project: &Project, request: &Request) -> Option<HoconUsageLe
             .targets(candidate)
             .filter(|(target, _)| *target == path)
             .map(|(_, r)| (r.source(), r.declaration()))
-            .filter(|(_, target)| ranges.contains_key(&(target.start, target.end)))
             .peekable();
         if hits.peek().is_none() {
             continue;
@@ -288,7 +287,9 @@ pub(super) fn build(project: &Project, request: &Request) -> Option<HoconUsageLe
                 complete = false;
                 continue;
             };
-            let decl = ranges.get_mut(&(target.start, target.end))?;
+            let Some(decl) = ranges.get_mut(&(target.start, target.end)) else {
+                continue;
+            };
             decl.usages.push(HoconUsageSite {
                 path: candidate.clone(),
                 range: from,
