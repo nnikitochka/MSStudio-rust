@@ -86,10 +86,7 @@ pub(crate) fn quoted_value_context(
         quotes.contains(&quote) && source.as_bytes().get(range.end) == Some(&quote)
     });
     let (probe, value_range) = if existing_quotes {
-        (
-            Cow::Borrowed(source),
-            (range.start - 1)..(range.end + 1),
-        )
+        (Cow::Borrowed(source), (range.start - 1)..(range.end + 1))
     } else {
         if source.len() + 2 > MAX_SOURCE_BYTES {
             return None;
@@ -120,3 +117,6 @@ pub(crate) fn quoted_value_context(
     }
     plain_value(source, caret, range, !existing_quotes)
 }
+
+#[cfg(test)]
+mod tests;

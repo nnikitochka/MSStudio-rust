@@ -1,5 +1,7 @@
 //! Анализ исходного JSON: подсветка IntelliJ и строгая проверка RFC 8259.
 
+mod completion;
+pub use completion::material_value_context;
 mod diagnostic;
 mod highlight;
 mod lexical;

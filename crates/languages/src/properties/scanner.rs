@@ -93,6 +93,29 @@ pub(super) fn scalar_ranges<'a>(
     keys: &'a [&'a str],
     deadline: Instant,
 ) -> Result<Vec<Option<Range<usize>>>, ResourceLimit> {
+    scalar_ranges_matching(source, keys, false, deadline)
+}
+
+/// Та же грамматика логических строк и защита от перекрытия ключа,
+/// только специальный контракт material сопоставляет ASCII-регистр.
+pub(super) fn material_range(
+    source: &str,
+    deadline: Instant,
+) -> Result<Option<Range<usize>>, ResourceLimit> {
+    Ok(
+        scalar_ranges_matching(source, &["material"], true, deadline)?
+            .into_iter()
+            .next()
+            .flatten(),
+    )
+}
+
+fn scalar_ranges_matching<'a>(
+    source: &'a str,
+    keys: &'a [&'a str],
+    ignore_ascii_case: bool,
+    deadline: Instant,
+) -> Result<Vec<Option<Range<usize>>>, ResourceLimit> {
     let mut scanner = Scanner {
         requested: Some(Requested {
             source,
@@ -100,6 +123,7 @@ pub(super) fn scalar_ranges<'a>(
             seen: vec![false; keys.len()],
             values: vec![None; keys.len()],
             unknown_key: false,
+            ignore_ascii_case,
         }),
         ..Scanner::default()
     };
@@ -117,6 +141,7 @@ struct Requested<'a> {
     seen: Vec<bool>,
     values: Vec<Option<Range<usize>>>,
     unknown_key: bool,
+    ignore_ascii_case: bool,
 }
 
 impl Requested<'_> {
@@ -126,13 +151,32 @@ impl Requested<'_> {
             self.unknown_key = true;
             return;
         };
-        // Не угадываем эффективный ключ при escape/continuation: он
-        // может перекрывать любой из запрошенных обычных ключей.
-        if key.contains(['\\', '\r', '\n']) {
+        // Продолженный ключ может перекрыть любую обычную запись.
+        // Старый API scalar_ranges также сохраняет узкую семантику
+        // простых ключей. Для material декодируем только однострочные.
+        if key.contains(['\r', '\n']) || !self.ignore_ascii_case && key.contains('\\') {
             self.unknown_key = true;
             return;
         }
-        let Some(index) = self.keys.iter().position(|&expected| expected == key) else {
+        let mut matched = None;
+        for (index, expected) in self.keys.iter().enumerate() {
+            if self.ignore_ascii_case {
+                match folded_key_is(key, expected) {
+                    Some(true) => matched = Some(index),
+                    Some(false) => continue,
+                    None => {
+                        self.unknown_key = true;
+                        return;
+                    }
+                }
+            } else if key == *expected {
+                matched = Some(index);
+            } else {
+                continue;
+            }
+            break;
+        }
+        let Some(index) = matched else {
             return;
         };
         if std::mem::replace(&mut self.seen[index], true) {
@@ -154,6 +198,34 @@ impl Requested<'_> {
                     .is_some_and(|text| !text.contains(['\\', '\r', '\n']))
             });
     }
+}
+
+/// java.util.Properties.load трактует неизвестный escape как сам символ,
+/// а \uXXXX как один UTF-16 code unit. Не выделяем строку: сравниваем
+/// только известное ASCII-имя, scanner независимо проверяет escape.
+fn folded_key_is(raw: &str, expected: &str) -> Option<bool> {
+    let mut chars = raw.chars();
+    for letter in expected.chars() {
+        let ch = match chars.next() {
+            Some('\\') => match chars.next()? {
+                'u' => {
+                    let mut code = 0;
+                    for _ in 0..4 {
+                        code = code * 16 + chars.next()?.to_digit(16)?;
+                    }
+                    char::from_u32(code)?
+                }
+                't' | 'n' | 'r' | 'f' => return Some(false),
+                escaped => escaped,
+            },
+            Some(ch) => ch,
+            None => return Some(false),
+        };
+        if !ch.eq_ignore_ascii_case(&letter) {
+            return Some(false);
+        }
+    }
+    Some(chars.next().is_none())
 }
 
 pub(super) struct ResourceLimit;

@@ -1,5 +1,7 @@
 //! Анализ TOML: подсветка исходного текста и независимая строгая проверка.
 
+mod completion;
+pub use completion::material_value_context;
 mod diagnostic;
 mod highlight;
 mod lexical;
