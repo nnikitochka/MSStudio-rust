@@ -9,6 +9,7 @@ mod direct;
 mod elastic;
 mod hub;
 mod layers;
+mod legibility;
 mod ordering;
 mod pocket;
 mod port_clarity;
@@ -17,6 +18,7 @@ mod quality;
 mod repair;
 mod router;
 mod shortest;
+mod stations;
 mod tension;
 mod validation;
 
@@ -139,6 +141,7 @@ pub fn layout<F: Fn() -> bool>(
         port_clarity::improve(&mut board, edges, &cancelled)?;
         clarify_routes(&mut board, edges, &cancelled)?;
         finish_neighbours(&mut board, edges, &cancelled)?;
+        legibility::improve(&mut board, edges, &cancelled)?;
         return Ok(board);
     }
     // Любое недопустимое сокращение отвергается целиком; исходная

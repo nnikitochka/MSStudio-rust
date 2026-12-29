@@ -268,6 +268,35 @@ pub(super) fn measure(b: &BoardLayout, e: &[LayoutEdge]) -> (Whitespace, Vec<Def
     }
     (w, pressure)
 }
+/// Счётчик по всей карте не отличает устранённое попадание от нового на другой стрелке.
+/// Сохраняем пары владельцев и сторону: начальный порт может быть встречным наконечником.
+/// Порядок обхода фиксирован, а список нужен лишь при ненулевом числе попаданий.
+pub(super) fn touched_heads(
+    board: &BoardLayout,
+    edges: &[LayoutEdge],
+) -> Vec<(usize, bool, usize)> {
+    let segments: Vec<_> = board
+        .routes
+        .iter()
+        .flat_map(|r| r.points.windows(2).map(|p| Flat::new(p[0], p[1], r.edge)))
+        .collect();
+    let mut touched = Vec::new();
+    for r in &board.routes {
+        let (heads, _) = terminals(&board.cards, edges[r.edge], &r.points, r.edge);
+        for head in heads {
+            for s in &segments {
+                let mut w = Whitespace::default();
+                head.inspect(*s, &mut w);
+                if w.body != 0 || w.source_body != 0 {
+                    touched.push((r.edge, head.source, s.edge))
+                }
+            }
+        }
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    touched
+}
 /// Карточки, перемещение которых может устранить реальное попадание в наконечник.
 pub(super) fn body_pressure(b: &BoardLayout, e: &[LayoutEdge]) -> Vec<u32> {
     let mut hot = vec![0; b.cards.len()];

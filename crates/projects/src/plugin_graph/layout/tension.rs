@@ -1,13 +1,206 @@
 //! Уплотнение уже уложенного ортогонального графа методом минимального разреза.
 //! Прямоугольники сохраняют размеры, порты и повороты связаны ограничениями
 //! разностей. Двигаем целые группы координат до первой новой границы.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{
     BoardLayout, LayoutEdge, LayoutError, WorldPoint, WorldRect, quality, router::CARD_GAP,
 };
 
 const MAX_VARIABLES: usize = 512;
+const MAX_STATION_VARIABLES: usize = 768;
+const MAX_STATIONS: usize = 4096;
+// Дополнительные переменные станции не являются координатами карты.
+// Их также ограничиваем, чтобы любое сложение в решателе оставалось безопасным.
+const STATION_COORDINATE_LIMIT: i32 = 4 * super::MAX_COORDINATE + 256;
+const STATION_TERMINAL_LEAD: i32 = 14;
+const STATION_TIP_WEIGHT: i32 = 60;
+
+/// Верхний предел удлинения одной связи относительно входной карты.
+/// Допуск = min(absolute_cap, max(minimum, length / divisor)).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StationRouteGrowth {
+    pub absolute_cap: u32,
+    pub minimum: u32,
+    pub divisor: u32,
+    /// Прямую связь можно сделать короче, но нельзя удлинять.
+    pub preserve_direct: bool,
+    /// Дать коротким участкам общий резерв, а остальной запас распределить
+    /// пропорционально (полностью пропорциональное распределение при false).
+    pub balanced: bool,
+}
+impl Default for StationRouteGrowth {
+    fn default() -> Self {
+        Self {
+            absolute_cap: 24,
+            minimum: 8,
+            divisor: 8,
+            preserve_direct: false,
+            balanced: true,
+        }
+    }
+}
+impl StationRouteGrowth {
+    fn valid(self) -> bool {
+        self.absolute_cap <= 128
+            && self.minimum <= self.absolute_cap
+            && (1..=64).contains(&self.divisor)
+    }
+    fn allowance(self, length: u32, direct: bool) -> u32 {
+        if direct && self.preserve_direct {
+            0
+        } else {
+            self.absolute_cap
+                .min(self.minimum.max(length / self.divisor))
+        }
+    }
+}
+
+/// Абсолютные длины участков, рассчитанные один раз до первого сдвига.
+/// Благодаря этому посегментный допуск не накапливается на следующих осях
+/// и проходах: суммарный предел каждой исходной стрелки соблюдается всегда.
+struct RouteLimits(Vec<Vec<i32>>);
+impl RouteLimits {
+    fn new(board: &BoardLayout, growth: StationRouteGrowth, terminal_weight: i32) -> Solve<Self> {
+        let cap = board
+            .routes
+            .iter()
+            .map(|route| {
+                let lengths: Vec<u32> = route
+                    .points
+                    .windows(2)
+                    .map(|pair| {
+                        pair[0]
+                            .x
+                            .abs_diff(pair[1].x)
+                            .checked_add(pair[0].y.abs_diff(pair[1].y))
+                            .ok_or(Stop::Limit)
+                    })
+                    .collect::<Solve<_>>()?;
+                // Геометрия уже независимо проверена. Дополнительная проверка
+                // не позволяет дробить бюджет пустой или вырожденной стрелки.
+                let total = lengths.iter().try_fold(0_u32, |sum, &length| {
+                    sum.checked_add(length).ok_or(Stop::Limit)
+                })?;
+                let last = lengths.len().checked_sub(1).ok_or(Stop::Invalid)?;
+                let last_length = lengths[last];
+                if total == 0 {
+                    return Err(Stop::Invalid);
+                }
+                let mut budget = growth.allowance(total, lengths.len() == 1);
+                let terminal_reserve = if lengths.len() > 1 && terminal_weight > 0 {
+                    budget.min((STATION_TERMINAL_LEAD as u32).saturating_sub(last_length))
+                } else {
+                    0
+                };
+                budget -= terminal_reserve;
+                let shared = if growth.balanced { budget / 2 } else { 0 };
+                let proportional = budget - shared;
+                let count = u32::try_from(lengths.len()).map_err(|_| Stop::Limit)?;
+                let mut prefix = 0_u32;
+                let mut allocated = 0_u32;
+                lengths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, length)| {
+                        // Часть запаса даём даже коротким участкам; остальное
+                        // распределяем пропорционально длинам. Разность накопленных
+                        // долей точно сохраняет общий целочисленный бюджет.
+                        prefix = prefix.checked_add(length).ok_or(Stop::Limit)?;
+                        let cumulative = (u64::from(prefix) * u64::from(proportional)
+                            / u64::from(total)) as u32
+                            + (i as u32 + 1) * shared / count;
+                        let share = cumulative.checked_sub(allocated).ok_or(Stop::Invalid)?;
+                        allocated = cumulative;
+                        let reserved = if i == last { terminal_reserve } else { 0 };
+                        let max_length = length
+                            .checked_add(share)
+                            .and_then(|v| v.checked_add(reserved))
+                            .ok_or(Stop::Limit)?;
+                        i32::try_from(max_length).map_err(|_| Stop::Limit)
+                    })
+                    .collect::<Solve<Vec<_>>>()
+            })
+            .collect::<Solve<Vec<_>>>()?;
+        Ok(Self(cap))
+    }
+    fn permits(&self, board: &BoardLayout) -> bool {
+        self.0.len() == board.routes.len()
+            && self.0.iter().zip(&board.routes).all(|(limits, route)| {
+                limits.len() + 1 == route.points.len()
+                    && limits
+                        .iter()
+                        .zip(route.points.windows(2))
+                        .all(|(&limit, pair)| {
+                            pair[0].x.abs_diff(pair[1].x) + pair[0].y.abs_diff(pair[1].y)
+                                <= limit as u32
+                        })
+            })
+    }
+}
+
+/// Дополнительный профиль: можно оплачивать небольшое удлинение отдельных
+/// участков общим уплотнением и сохранением просвета вокруг пересечений.
+/// Лимиты хвоста — веса оптимизации, а не разрешение публиковать результат.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StationRelaxProfile {
+    pub max_guard: u32,
+    pub tail_guard: u32,
+    pub segment_slack: i32,
+    pub tail_weight: i32,
+    pub read_weight: i32,
+    pub crossing_pad: i32,
+    pub tip_pad: i32,
+    /// Нулевой вес оставляет существующую посадку наконечника без ухудшения;
+    /// ненулевой дополнительно предпочитает свободную ножку до 14 единиц.
+    pub terminal_weight: i32,
+    /// Для улучшения просветов существующей карты. Отсутствие предела
+    /// оставляет прежний режим с перераспределением общей длины.
+    pub route_growth: Option<StationRouteGrowth>,
+    /// Временный запас для обхода стрелок, не раздвигает пару карточек сам по себе.
+    pub routing_slack: i32,
+    /// Для пробной карты предпочитаем свободные участки всей ломаной,
+    /// а не только её последний участок.
+    pub all_bends: bool,
+}
+impl StationRelaxProfile {
+    pub(super) fn new(max_guard: u32, tail_guard: u32) -> Self {
+        Self {
+            max_guard,
+            tail_guard,
+            segment_slack: 64,
+            tail_weight: 8,
+            read_weight: 8,
+            crossing_pad: 12,
+            tip_pad: 12,
+            terminal_weight: 0,
+            route_growth: None,
+            routing_slack: 0,
+            all_bends: false,
+        }
+    }
+    fn valid(self) -> bool {
+        self.tail_guard > 0
+            && self.max_guard >= self.tail_guard
+            && (0..=128).contains(&self.segment_slack)
+            && (1..=16).contains(&self.tail_weight)
+            && (0..=16).contains(&self.read_weight)
+            && (8..=24).contains(&self.crossing_pad)
+            && (8..=24).contains(&self.tip_pad)
+            && (0..=STATION_TIP_WEIGHT).contains(&self.terminal_weight)
+            && self.route_growth.is_none_or(StationRouteGrowth::valid)
+            && (0..=8).contains(&self.routing_slack)
+    }
+    fn length_weight(self, length: u32) -> i32 {
+        if length >= self.max_guard {
+            self.tail_weight
+        } else if length >= self.tail_guard {
+            2
+        } else {
+            1
+        }
+    }
+}
 const MAX_SHAPES: usize = 384;
 const MAX_CONSTRAINTS: usize = 12_000;
 const MAX_STEPS: usize = 5_000_000;
@@ -120,17 +313,24 @@ struct Builder {
     positions: Vec<i32>,
     cost: Vec<i32>,
     constraints: BTreeMap<(usize, usize), i32>,
+    station: bool,
 }
 impl Builder {
-    fn new() -> Self {
+    fn new(station: bool) -> Self {
         Self {
             positions: vec![0],
             cost: vec![0],
             constraints: BTreeMap::new(),
+            station,
         }
     }
     fn variable(&mut self, x: i32) -> Solve<Term> {
-        if self.positions.len() >= MAX_VARIABLES {
+        let limit = if self.station {
+            MAX_STATION_VARIABLES
+        } else {
+            MAX_VARIABLES
+        };
+        if self.positions.len() >= limit {
             return Err(Stop::Limit);
         }
         let term = Term {
@@ -147,7 +347,7 @@ impl Builder {
     // b − a ≥ gap. Для общей координаты условие либо уже выполняется,
     // либо указывает на недопустимое исходное вложение.
     fn gt(&mut self, a: Term, b: Term, gap: i32) -> Solve<()> {
-        if self.pos(b) - self.pos(a) < gap {
+        if (!self.station || a.var == b.var) && self.pos(b) - self.pos(a) < gap {
             return Err(Stop::Invalid);
         }
         if a.var != b.var {
@@ -160,6 +360,24 @@ impl Builder {
                 return Err(Stop::Limit);
             }
         }
+        Ok(())
+    }
+    /// Если просвет уже достаточен, не позволяем его испортить. Иначе
+    /// вспомогательная координата h >= max(a + gap, z) вводит линейную
+    /// цену h-z за недостающий просвет без превращения его в жёсткий запрет.
+    fn prefer(&mut self, a: Term, z: Term, gap: i32, weight: i32) -> Solve<()> {
+        if !self.station || a.var == z.var || gap == 0 || weight == 0 {
+            return Ok(());
+        }
+        if self.pos(z) - self.pos(a) >= gap {
+            return self.gt(a, z, gap);
+        }
+        let preferred = self.pos(a).checked_add(gap).ok_or(Stop::Limit)?;
+        let h = self.variable(preferred)?;
+        self.gt(a, h, gap)?;
+        self.gt(z, h, 0)?;
+        self.cost[h.var] = self.cost[h.var].checked_add(weight).ok_or(Stop::Limit)?;
+        self.cost[z.var] = self.cost[z.var].checked_sub(weight).ok_or(Stop::Limit)?;
         Ok(())
     }
     fn eq(&mut self, a: Term, b: Term) -> Solve<()> {
@@ -188,11 +406,19 @@ impl Shape {
     }
 }
 
-fn preserve_shapes(b: &mut Builder, shapes: &[Shape], work: &mut Work<'_>) -> Solve<()> {
+fn preserve_shapes(
+    b: &mut Builder,
+    shapes: &[Shape],
+    station: Option<StationRelaxProfile>,
+    work: &mut Work<'_>,
+) -> Solve<()> {
+    // В обычном режиме не выделяем память под дополнительные станции.
+    let mut stations = station.map(|_| vec![Vec::<Term>::new(); shapes.len()]);
+    let mut station_count = 0;
     for (i, &a) in shapes.iter().enumerate() {
         work.check()?;
         work.spend(i)?;
-        for &c in &shapes[..i] {
+        for (j, &c) in shapes[..i].iter().enumerate() {
             let clearance = if a.route.is_none() && c.route.is_none() {
                 CARD_GAP
             } else {
@@ -202,12 +428,49 @@ fn preserve_shapes(b: &mut Builder, shapes: &[Shape], work: &mut Work<'_>) -> So
                 continue;
             }
             let (lo, hi, l, h) = (b.pos(a.lo), b.pos(a.hi), b.pos(c.lo), b.pos(c.hi));
+            if let Some(profile) = station
+                && a.route != c.route
+                && a.route.is_some()
+                && c.route.is_some()
+                && hi == lo
+                && h == l
+                && lo != l
+                && a.cross_lo < c.cross_hi
+                && c.cross_lo < a.cross_hi
+            {
+                let (u, v) = if lo < l { (a.lo, c.lo) } else { (c.lo, a.lo) };
+                b.prefer(u, v, PORT_MARGIN, profile.read_weight * 3)?;
+            }
             if hi < l {
-                b.gt(a.hi, c.lo, (l - hi).min(clearance))?;
+                let minimum = (l - hi).min(clearance);
+                b.gt(a.hi, c.lo, minimum)?;
+                if let Some(profile) = station
+                    && profile.routing_slack > 0
+                    && (a.route.is_some() || c.route.is_some())
+                {
+                    b.prefer(
+                        a.hi,
+                        c.lo,
+                        minimum + profile.routing_slack,
+                        profile.read_weight * 3,
+                    )?;
+                }
                 continue;
             }
             if h < lo {
-                b.gt(c.hi, a.lo, (lo - h).min(clearance))?;
+                let minimum = (lo - h).min(clearance);
+                b.gt(c.hi, a.lo, minimum)?;
+                if let Some(profile) = station
+                    && profile.routing_slack > 0
+                    && (a.route.is_some() || c.route.is_some())
+                {
+                    b.prefer(
+                        c.hi,
+                        a.lo,
+                        minimum + profile.routing_slack,
+                        profile.read_weight * 3,
+                    )?;
+                }
                 continue;
             }
             if hi == l {
@@ -229,6 +492,15 @@ fn preserve_shapes(b: &mut Builder, shapes: &[Shape], work: &mut Work<'_>) -> So
                     && l < hi
                 {
                     b.inside(a.lo, c.lo, a.hi, PORT_MARGIN)?;
+                    if let (Some(profile), Some(stations)) = (station, stations.as_mut()) {
+                        b.prefer(a.lo, c.lo, profile.crossing_pad, profile.read_weight)?;
+                        b.prefer(c.lo, a.hi, profile.crossing_pad, profile.read_weight)?;
+                        station_count += 1;
+                        if station_count > MAX_STATIONS {
+                            return Err(Stop::Limit);
+                        }
+                        stations[i].push(c.lo);
+                    }
                 }
                 if c.cross_lo == c.cross_hi
                     && a.cross_lo < c.cross_lo
@@ -238,7 +510,33 @@ fn preserve_shapes(b: &mut Builder, shapes: &[Shape], work: &mut Work<'_>) -> So
                     && lo < h
                 {
                     b.inside(c.lo, a.lo, c.hi, PORT_MARGIN)?;
+                    if let (Some(profile), Some(stations)) = (station, stations.as_mut()) {
+                        b.prefer(c.lo, a.lo, profile.crossing_pad, profile.read_weight)?;
+                        b.prefer(a.lo, c.hi, profile.crossing_pad, profile.read_weight)?;
+                        station_count += 1;
+                        if station_count > MAX_STATIONS {
+                            return Err(Stop::Limit);
+                        }
+                        stations[j].push(a.lo);
+                    }
                 }
+            }
+        }
+    }
+    // Для нескольких мостиков на одной прямой предпочитаем раздельные
+    // позиции, не позволяя уже достаточным промежуткам снова схлопнуться.
+    if let (Some(profile), Some(mut stations)) = (station, stations) {
+        for row in &mut stations {
+            work.check()?;
+            work.spend(row.len().saturating_mul(8))?;
+            row.sort_by_key(|&t| b.pos(t));
+            for pair in row.windows(2) {
+                b.prefer(
+                    pair[0],
+                    pair[1],
+                    profile.crossing_pad,
+                    profile.read_weight * 2,
+                )?;
             }
         }
     }
@@ -400,11 +698,74 @@ fn closure(
     Ok((selected, profit))
 }
 
+/// Находим допустимое начальное вложение ограничений разностей. Двигаем
+/// только нарушенные правые части. Стоимость каждой релаксации списывается
+/// из общего бюджета; положительный цикл или выход из безопасного диапазона
+/// означает отказ от всей альтернативы. Обычный монотонный режим в эту
+/// функцию не заходит.
+fn restore_feasibility(
+    positions: &mut [i32],
+    constraints: &[Constraint],
+    work: &mut Work<'_>,
+) -> Solve<()> {
+    work.check()?;
+    work.spend(constraints.len())?;
+    if constraints.iter().all(|c| c.slack(positions) >= 0) {
+        return Ok(());
+    }
+    let n = positions.len();
+    let mut outgoing = vec![Vec::<(usize, i32)>::new(); n];
+    for &c in constraints {
+        outgoing[c.a].push((c.b, c.gap));
+    }
+    let mut queue: VecDeque<_> = (0..n).collect();
+    let mut pending = vec![true; n];
+    let mut depth = vec![0_usize; n];
+    while let Some(a) = queue.pop_front() {
+        work.check()?;
+        work.spend(1 + outgoing[a].len())?;
+        pending[a] = false;
+        for &(z, gap) in &outgoing[a] {
+            let next = positions[a].checked_add(gap).ok_or(Stop::Limit)?;
+            if next <= positions[z] {
+                continue;
+            }
+            if next.unsigned_abs() > STATION_COORDINATE_LIMIT as u32 {
+                return Err(Stop::Limit);
+            }
+            depth[z] = depth[a] + 1;
+            if depth[z] >= n {
+                return Err(Stop::Invalid);
+            }
+            positions[z] = next;
+            if !pending[z] {
+                pending[z] = true;
+                queue.push_back(z);
+            }
+        }
+    }
+    let shift = positions[0];
+    for p in positions.iter_mut() {
+        *p = p.checked_sub(shift).ok_or(Stop::Limit)?;
+        if p.unsigned_abs() > STATION_COORDINATE_LIMIT as u32 {
+            return Err(Stop::Limit);
+        }
+    }
+    work.spend(constraints.len())?;
+    if constraints.iter().any(|c| c.slack(positions) < 0) {
+        return Err(Stop::Invalid);
+    }
+    Ok(())
+}
+
 fn solve_axis(builder: &mut Builder, work: &mut Work<'_>) -> Solve<usize> {
     let constraints: Vec<_> = std::mem::take(&mut builder.constraints)
         .into_iter()
         .map(|((a, b), gap)| Constraint { a, b, gap })
         .collect();
+    if builder.station {
+        restore_feasibility(&mut builder.positions, &constraints, work)?;
+    }
     let mut total_moves = 0;
     for _ in 0..10 {
         let mut moved = false;
@@ -431,7 +792,10 @@ fn solve_axis(builder: &mut Builder, work: &mut Work<'_>) -> Solve<usize> {
                 }
                 for (i, x) in builder.positions.iter_mut().enumerate() {
                     if selected[i] {
-                        *x += direction * delta;
+                        *x = x.checked_add(direction * delta).ok_or(Stop::Limit)?;
+                        if builder.station && x.unsigned_abs() > STATION_COORDINATE_LIMIT as u32 {
+                            return Err(Stop::Limit);
+                        }
                     }
                 }
                 total_moves += 1;
@@ -449,14 +813,57 @@ fn solve_axis(builder: &mut Builder, work: &mut Work<'_>) -> Solve<usize> {
     Ok(total_moves)
 }
 
+/// Длины до временного раскрытия коридоров; задаём линейную цену
+/// за чрезмерное удлинение отдельной связи, не жёсткий запрет промежуточного шага.
+pub(super) struct StationCredit {
+    lengths: Vec<u32>,
+}
+impl StationCredit {
+    pub(super) fn new(board: &BoardLayout) -> Self {
+        // Невалидная исходная геометрия не может выдать кредит оптимизатору.
+        // Ошибка представляется пустым набором: внешний режим не принимает
+        // его при несовпадении числа рёбер.
+        if board.routes.len() > 128 {
+            return Self {
+                lengths: Vec::new(),
+            };
+        }
+        let lengths = board
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(i, route)| {
+                if route.edge != i || !(2..=super::MAX_ROUTE_POINTS).contains(&route.points.len()) {
+                    return None;
+                }
+                route.points.windows(2).try_fold(0_u32, |total, p| {
+                    let length = p[0]
+                        .x
+                        .abs_diff(p[1].x)
+                        .checked_add(p[0].y.abs_diff(p[1].y))?;
+                    if length == 0 || length > super::MAX_COORDINATE as u32 {
+                        return None;
+                    }
+                    total.checked_add(length)
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        Self { lengths }
+    }
+}
+
 fn squeeze(
     board: &mut BoardLayout,
     edges: &[LayoutEdge],
     axis: Axis,
+    station: Option<StationRelaxProfile>,
+    route_limits: Option<&RouteLimits>,
+    credit: Option<&StationCredit>,
     work: &mut Work<'_>,
 ) -> Solve<usize> {
     work.check()?;
-    let mut b = Builder::new();
+    let mut b = Builder::new(station.is_some());
     let mut shapes = Vec::new();
     let mut cards = Vec::<(Term, Term)>::new();
     let mut points = Vec::<Vec<Term>>::new();
@@ -481,6 +888,16 @@ fn squeeze(
     for (i, route) in board.routes.iter().enumerate() {
         work.check()?;
         let e = edges[i];
+        let route_length = if station.is_some() {
+            route
+                .points
+                .windows(2)
+                .map(|pair| pair[0].x.abs_diff(pair[1].x) + pair[0].y.abs_diff(pair[1].y))
+                .sum::<u32>()
+        } else {
+            0
+        };
+        let length_weight = station.map_or(1, |profile| profile.length_weight(route_length));
         let terms: Vec<_> = route
             .points
             .iter()
@@ -496,13 +913,41 @@ fn squeeze(
                 if b.pos(lo) > b.pos(hi) {
                     std::mem::swap(&mut lo, &mut hi);
                 }
-                b.cost[lo.var] -= 1;
-                b.cost[hi.var] += 1;
+                b.cost[lo.var] = b.cost[lo.var]
+                    .checked_sub(length_weight)
+                    .ok_or(Stop::Limit)?;
+                b.cost[hi.var] = b.cost[hi.var]
+                    .checked_add(length_weight)
+                    .ok_or(Stop::Limit)?;
                 let length = b.pos(hi) - b.pos(lo);
-                b.gt(lo, hi, length.min(PORT_MARGIN))?;
-                // Не оплачиваем общее уплотнение удлинением чужой стрелки:
-                // каждый её участок остаётся не длиннее исходного.
-                b.gt(hi, lo, -length)?;
+                let bent_terminal = station.is_some() && terms.len() > 2 && j + 2 == terms.len();
+                let min_leg = if bent_terminal && station.is_some_and(|p| !p.all_bends) {
+                    STATION_TERMINAL_LEAD
+                } else {
+                    PORT_MARGIN
+                };
+                b.gt(lo, hi, length.min(min_leg))?;
+                if let Some(credit) = credit {
+                    let before = credit.lengths[i].checked_add(12).ok_or(Stop::Limit)?;
+                    let allocated = i32::try_from(
+                        i64::from(length) * i64::from(before) / i64::from(route_length.max(1)),
+                    )
+                    .map_err(|_| Stop::Limit)?;
+                    b.prefer(hi, lo, -allocated, 8)?;
+                }
+                if let Some(profile) = station
+                    && (bent_terminal || profile.all_bends && terms.len() > 2)
+                {
+                    b.prefer(lo, hi, STATION_TERMINAL_LEAD, profile.terminal_weight)?;
+                }
+                // В монотонном режиме ни один участок не удлиняется. Новый
+                // профиль разрешает ограниченное изменение ради просвета;
+                // итоговую длину и хвост проверяет внешний отбор.
+                let allowance = station.map_or(0, |profile| profile.segment_slack);
+                let max_length = length.checked_add(allowance).ok_or(Stop::Limit)?;
+                let max_length =
+                    route_limits.map_or(max_length, |limits| max_length.min(limits.0[i][j]));
+                b.gt(hi, lo, -max_length)?;
             } else {
                 b.eq(lo, hi)?;
             }
@@ -533,7 +978,7 @@ fn squeeze(
     if shapes.len() > MAX_SHAPES {
         return Err(Stop::Limit);
     }
-    preserve_shapes(&mut b, &shapes, work)?;
+    preserve_shapes(&mut b, &shapes, station, work)?;
     for (i, ends) in ports.iter().enumerate() {
         work.check()?;
         let (_, _, cross, height) = axis.rect(board.cards[i]);
@@ -546,6 +991,47 @@ fn squeeze(
                 }
                 let (lo, hi) = if b.pos(a) < b.pos(z) { (a, z) } else { (z, a) };
                 b.gt(lo, hi, (b.pos(hi) - b.pos(lo)).min(CLEARANCE))?;
+            }
+        }
+    }
+    // Наконечник заканчивается на грани карточки; чужая поперечная линия
+    // не должна занимать его подход. Ближним пересечениям задаём мягкий
+    // просвет, уже свободным — не позволяем потерять его.
+    if let Some(profile) = station {
+        for (i, route) in board.routes.iter().enumerate() {
+            work.check()?;
+            let end = route.points.len() - 1;
+            let p = route.points[end];
+            let q = route.points[end - 1];
+            let u = axis.point(p);
+            let v = axis.point(q);
+            if u == v {
+                continue;
+            }
+            let sign = (v - u).signum();
+            let fixed = axis.cross_point(p);
+            for (j, other) in board.routes.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                work.spend(other.points.len() - 1)?;
+                for (k, pair) in other.points.windows(2).enumerate() {
+                    if axis.point(pair[0]) != axis.point(pair[1]) {
+                        continue;
+                    }
+                    let along = (axis.point(pair[0]) - u) * sign;
+                    let a = axis.cross_point(pair[0]);
+                    let z = axis.cross_point(pair[1]);
+                    if !(0..=24).contains(&along) || fixed < a.min(z) - 3 || fixed > a.max(z) + 3 {
+                        continue;
+                    }
+                    let (lo, hi) = if sign > 0 {
+                        (points[i][end], points[j][k])
+                    } else {
+                        (points[j][k], points[i][end])
+                    };
+                    b.prefer(lo, hi, profile.tip_pad, STATION_TIP_WEIGHT)?;
+                }
             }
         }
     }
@@ -618,8 +1104,8 @@ pub(super) fn candidate(
     };
     let result = (|| {
         for _ in 0..MAX_SWEEPS {
-            let first = squeeze(&mut trial, edges, axes[0], &mut work)?;
-            let second = squeeze(&mut trial, edges, axes[1], &mut work)?;
+            let first = squeeze(&mut trial, edges, axes[0], None, None, None, &mut work)?;
+            let second = squeeze(&mut trial, edges, axes[1], None, None, None, &mut work)?;
             if !card_gaps(&trial)
                 || !trial.validate(board.cards.len(), edges)
                 || !segments_not_longer(board, &trial)
@@ -643,6 +1129,117 @@ pub(super) fn candidate(
     Ok(quality::measure(trial.routes.iter())
         .improves_ref(&reference)
         .then_some(trial))
+}
+
+/// Более свободный вариант для уже готовой карты. Геометрия подтверждается
+/// после каждой пары осей; старый вариант остаётся нетронутым. Решение о
+/// публикации (пересечения, просветы, длина и хвост) принимает внешний отбор.
+pub(super) fn station_candidate(
+    board: &BoardLayout,
+    edges: &[LayoutEdge],
+    vertical_first: bool,
+    profile: StationRelaxProfile,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<BoardLayout>, LayoutError> {
+    station_candidate_with_credit(board, edges, vertical_first, profile, None, cancelled)
+}
+
+pub(super) fn station_candidate_with_credit(
+    board: &BoardLayout,
+    edges: &[LayoutEdge],
+    vertical_first: bool,
+    profile: StationRelaxProfile,
+    credit: Option<&StationCredit>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<BoardLayout>, LayoutError> {
+    if cancelled() {
+        return Err(LayoutError::Cancelled);
+    }
+    if credit.is_some_and(|credit| credit.lengths.len() != edges.len())
+        || !profile.valid()
+        || !(16..=72).contains(&board.cards.len())
+        || !(16..=128).contains(&edges.len())
+        || board.cards.len() + board.routes.iter().map(|r| r.points.len()).sum::<usize>() + 1
+            > MAX_VARIABLES
+        || !board.validate(board.cards.len(), edges)
+    {
+        return Ok(None);
+    }
+    let route_limits = match profile.route_growth {
+        Some(growth) => match RouteLimits::new(board, growth, profile.terminal_weight) {
+            Ok(limits) => Some(limits),
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
+    let mut trial = board.clone();
+    let mut work = Work {
+        remaining: MAX_STEPS,
+        flows: MAX_FLOW_CALLS,
+        cancelled,
+    };
+    let axes = if vertical_first {
+        [Axis::Y, Axis::X]
+    } else {
+        [Axis::X, Axis::Y]
+    };
+    let result = (|| {
+        for _ in 0..MAX_SWEEPS {
+            if profile.routing_slack > 0 {
+                // Запас разрешён только внутри альтернативы: перед выбором
+                // геометрия обрезается по реально используемым координатам.
+                let extra = 256;
+                trial.bounds.width = trial
+                    .bounds
+                    .width
+                    .checked_add(extra)
+                    .filter(|&x| x <= super::MAX_COORDINATE)
+                    .ok_or(Stop::Limit)?;
+                trial.bounds.height = trial
+                    .bounds
+                    .height
+                    .checked_add(extra)
+                    .filter(|&x| x <= super::MAX_COORDINATE)
+                    .ok_or(Stop::Limit)?;
+            }
+            let first = squeeze(
+                &mut trial,
+                edges,
+                axes[0],
+                Some(profile),
+                route_limits.as_ref(),
+                credit,
+                &mut work,
+            )?;
+            let second = squeeze(
+                &mut trial,
+                edges,
+                axes[1],
+                Some(profile),
+                route_limits.as_ref(),
+                credit,
+                &mut work,
+            )?;
+            if !card_gaps(&trial)
+                || !trial.validate(board.cards.len(), edges)
+                || route_limits
+                    .as_ref()
+                    .is_some_and(|limits| !limits.permits(&trial))
+            {
+                return Err(Stop::Invalid);
+            }
+            if first + second == 0 {
+                break;
+            }
+        }
+        work.check()?;
+        Ok(())
+    })();
+    match result {
+        Err(Stop::Cancelled) => Err(LayoutError::Cancelled),
+        Err(Stop::Limit | Stop::Invalid) => Ok(None),
+        Ok(()) => Ok(Some(trial)),
+    }
 }
 
 #[cfg(test)]
@@ -802,5 +1399,283 @@ mod tests {
             bounds: WorldRect::new(0, 0, 240, 92),
         };
         assert_eq!(candidate(&small, &[], false, &|| false).unwrap(), None);
+    }
+
+    #[test]
+    fn station_soft_clearance_pays_only_for_missing_space() {
+        let mut builder = Builder::new(true);
+        let anchor = Term { var: 0, offset: 0 };
+        let a = builder.variable(0).unwrap();
+        let b = builder.variable(8).unwrap();
+        builder.eq(anchor, a).unwrap();
+        builder.gt(anchor, b, 0).unwrap();
+        builder.gt(b, anchor.plus(40), 0).unwrap();
+        builder.cost[b.var] = 1;
+        // В начальной геометрии не хватает четырёх единиц просвета.
+        builder.prefer(a, b, 12, 8).unwrap();
+        solve_axis(&mut builder, &mut work(&|| false)).unwrap();
+        assert_eq!(builder.pos(b) - builder.pos(a), 12);
+    }
+
+    #[test]
+    fn station_feasibility_is_bounded_and_rejects_positive_cycles() {
+        let one = [
+            Constraint {
+                a: 0,
+                b: 1,
+                gap: 12,
+            },
+            Constraint { a: 1, b: 2, gap: 5 },
+        ];
+        let mut pos = [0, 0, 0];
+        restore_feasibility(&mut pos, &one, &mut work(&|| false)).unwrap();
+        assert_eq!(pos, [0, 12, 17]);
+        let cycle = [
+            Constraint { a: 0, b: 1, gap: 1 },
+            Constraint { a: 1, b: 0, gap: 1 },
+        ];
+        assert_eq!(
+            restore_feasibility(&mut [0, 0], &cycle, &mut work(&|| false)),
+            Err(Stop::Invalid)
+        );
+        let mut no_work = Work {
+            remaining: 0,
+            flows: 1,
+            cancelled: &|| false,
+        };
+        assert_eq!(
+            restore_feasibility(&mut [0, 0], &cycle, &mut no_work),
+            Err(Stop::Limit)
+        );
+        assert_eq!(
+            restore_feasibility(&mut [0, 0], &cycle, &mut work(&|| true)),
+            Err(Stop::Cancelled)
+        );
+    }
+
+    #[test]
+    fn station_relax_preserves_directed_geometry_and_is_deterministic() {
+        let (mut original, mut edges) = chain();
+        let a = original.cards[0];
+        let z = original.cards[3];
+        let from = a.x + a.width / 2;
+        let to = z.x + z.width / 2;
+        edges.push(LayoutEdge {
+            source: 0,
+            target: 3,
+        });
+        original.routes.push(Route {
+            edge: 16,
+            points: vec![
+                WorldPoint::new(from, a.y),
+                WorldPoint::new(from, 4),
+                WorldPoint::new(to, 4),
+                WorldPoint::new(to, z.y),
+            ],
+        });
+        assert!(original.validate(17, &edges));
+        let profile = StationRelaxProfile {
+            terminal_weight: 8,
+            ..StationRelaxProfile::new(900, 200)
+        };
+        for vertical in [false, true] {
+            let compact = station_candidate(&original, &edges, vertical, profile, &|| false)
+                .unwrap()
+                .unwrap();
+            assert!(compact.validate(17, &edges));
+            assert!(card_gaps(&compact));
+            assert_eq!(compact.routes.len(), edges.len());
+            assert!(
+                compact
+                    .cards
+                    .iter()
+                    .zip(&original.cards)
+                    .all(|(a, z)| a.width == z.width && a.height == z.height)
+            );
+            assert_eq!(
+                compact,
+                station_candidate(&original, &edges, vertical, profile, &|| false)
+                    .unwrap()
+                    .unwrap()
+            );
+            let route = &compact.routes[16].points;
+            let penultimate = route[route.len() - 2];
+            let last = route[route.len() - 1];
+            assert!(penultimate.x.abs_diff(last.x) + penultimate.y.abs_diff(last.y) >= 14);
+        }
+        let cancelled = std::cell::Cell::new(0);
+        assert_eq!(
+            station_candidate(&original, &edges, false, profile, &|| {
+                cancelled.set(cancelled.get() + 1);
+                cancelled.get() > 6
+            }),
+            Err(LayoutError::Cancelled)
+        );
+        let invalid = StationRelaxProfile {
+            segment_slack: i32::MAX,
+            ..profile
+        };
+        assert!(
+            station_candidate(&original, &edges, false, invalid, &|| false)
+                .unwrap()
+                .is_none()
+        );
+        let invalid = StationRelaxProfile {
+            read_weight: -1,
+            ..profile
+        };
+        assert!(
+            station_candidate(&original, &edges, false, invalid, &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(original.validate(17, &edges));
+    }
+
+    #[test]
+    fn original_route_budget_is_distributed_once_including_terminal_reserve() {
+        let (mut original, mut edges) = chain();
+        let a = original.cards[0];
+        let z = original.cards[3];
+        let from = a.x + a.width / 2;
+        let to = z.x + z.width / 2;
+        edges.push(LayoutEdge {
+            source: 0,
+            target: 3,
+        });
+        original.routes.push(Route {
+            edge: 16,
+            points: vec![
+                WorldPoint::new(from, a.y),
+                WorldPoint::new(from, 4),
+                WorldPoint::new(to, 4),
+                WorldPoint::new(to, z.y),
+            ],
+        });
+        assert!(original.validate(17, &edges));
+        let direct = 112;
+        let bent = 12 + 960 + 12;
+        for balanced in [false, true] {
+            for preserve_direct in [false, true] {
+                let growth = StationRouteGrowth {
+                    balanced,
+                    preserve_direct,
+                    ..Default::default()
+                };
+                let limits = RouteLimits::new(&original, growth, 8).unwrap();
+                assert_eq!(
+                    limits.0[0][0],
+                    direct + if preserve_direct { 0 } else { 14 }
+                );
+                assert_eq!(limits.0[16].iter().sum::<i32>(), bent + 24);
+                assert!(limits.0[16][2] >= 14);
+                assert!(limits.permits(&original));
+                let mut extended = original.clone();
+                extended.routes[0].points[1].x += 25;
+                assert!(!limits.permits(&extended));
+                let profile = StationRelaxProfile {
+                    terminal_weight: 8,
+                    route_growth: Some(growth),
+                    ..StationRelaxProfile::new(900, 200)
+                };
+                for vertical in [false, true] {
+                    let compact =
+                        station_candidate(&original, &edges, vertical, profile, &|| false)
+                            .unwrap()
+                            .unwrap();
+                    assert!(compact.validate(17, &edges));
+                    assert!(limits.permits(&compact));
+                    for (o, n) in original.routes.iter().zip(&compact.routes) {
+                        let len = |route: &Route| {
+                            route
+                                .points
+                                .windows(2)
+                                .map(|p| p[0].x.abs_diff(p[1].x) + p[0].y.abs_diff(p[1].y))
+                                .sum::<u32>()
+                        };
+                        assert!(len(n) <= len(o) + growth.allowance(len(o), o.points.len() == 2));
+                    }
+                }
+            }
+        }
+        assert!(
+            StationRouteGrowth {
+                preserve_direct: true,
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !StationRouteGrowth {
+                divisor: 0,
+                ..Default::default()
+            }
+            .valid()
+        );
+        assert!(
+            !StationRouteGrowth {
+                absolute_cap: 129,
+                ..Default::default()
+            }
+            .valid()
+        );
+    }
+
+    #[test]
+    fn credit_only_accepts_bounded_source_geometry_and_keeps_input() {
+        let (original, edges) = chain();
+        let credit = StationCredit::new(&original);
+        assert_eq!(credit.lengths.len(), edges.len());
+        assert!(credit.lengths.iter().all(|&n| n == 112));
+        let snapshot = original.clone();
+        let mut profile = StationRelaxProfile::new(900, 200);
+        profile.routing_slack = 8;
+        profile.all_bends = true;
+        let expanded =
+            station_candidate_with_credit(&original, &edges, false, profile, None, &|| false)
+                .unwrap()
+                .unwrap();
+        assert!(expanded.validate(17, &edges));
+        assert_eq!(original, snapshot);
+        profile.routing_slack = 0;
+        let compact = station_candidate_with_credit(
+            &expanded,
+            &edges,
+            false,
+            profile,
+            Some(&credit),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(compact.validate(17, &edges));
+        let mut broken = original.clone();
+        broken.routes[0].points.clear();
+        let bad_credit = StationCredit::new(&broken);
+        assert!(
+            station_candidate_with_credit(
+                &original,
+                &edges,
+                false,
+                profile,
+                Some(&bad_credit),
+                &|| false
+            )
+            .unwrap()
+            .is_none()
+        );
+        profile.routing_slack = 9;
+        assert!(
+            station_candidate_with_credit(
+                &original,
+                &edges,
+                false,
+                profile,
+                Some(&credit),
+                &|| false
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }
