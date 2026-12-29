@@ -11,10 +11,7 @@ fn markdown_extent_ends_after_last_real_wrapped_row() {
         false,
         false,
     );
-    let mut geometry = Geometry {
-        heights: vec![0.; 60],
-        tree: vec![0.; 61],
-    };
+    let mut geometry = Geometry::measured(60);
     // Имитируем уже измеренные строки разной высоты: обычные,
     // заголовки и перенесённые абзацы.
     for index in 0..geometry.count() {
@@ -37,14 +34,18 @@ fn markdown_extent_ends_after_last_real_wrapped_row() {
         let (mut child, area) =
             viewport.scroller(ui, "test-markdown-bottom", Id::unique("md-bottom"), None);
         let mut last = None;
-        let output = viewport.show_markdown(
+        let output = viewport.show_variable(
             ui,
             &mut child,
             area.scroll_offset(vec2(0., maximum)),
             &geometry,
+            viewport.gutter.content().width(),
             |content, rows| {
                 for index in rows {
-                    let h = geometry.lock().unwrap().heights[index];
+                    let h = {
+                        let g = geometry.lock().unwrap();
+                        g.top(index + 1) - g.top(index)
+                    };
                     let (row, _) = content.allocate_exact_size(
                         vec2(content.available_width(), h),
                         eframe::egui::Sense::hover(),

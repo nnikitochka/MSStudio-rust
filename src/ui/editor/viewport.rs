@@ -15,6 +15,7 @@ use crate::{
 
 use super::{color, document_layout, folding, gutter, markdown, scroll, scroll::IslandScrollArea};
 
+pub(super) mod row_geometry;
 pub(super) mod width;
 use super::typography::Typography;
 
@@ -108,12 +109,13 @@ impl Viewport {
         )
     }
 
-    pub(super) fn show_markdown(
+    pub(super) fn show_variable(
         &self,
         parent: &Ui,
         child: &mut Ui,
         area: ScrollArea,
-        geometry: &std::sync::Mutex<markdown::Geometry>,
+        geometry: &std::sync::Mutex<row_geometry::Geometry>,
+        content_width: f32,
         draw_rows: impl FnOnce(&mut Ui, Range<usize>),
     ) -> ScrollAreaOutput<()> {
         use eframe::egui::UiBuilder;
@@ -141,7 +143,7 @@ impl Viewport {
                 .with_max_y(base.top() + total);
             ui.scope_builder(UiBuilder::new().max_rect(rect), |content| {
                 content.skip_ahead_auto_ids(first);
-                content.set_min_width(self.gutter.content().width());
+                content.set_min_width(content_width);
                 draw_rows(content, first..last);
             });
             let total = geometry.lock().unwrap().total();
@@ -730,6 +732,7 @@ impl VisualLine {
         origin: Pos2,
         row: Rect,
         palette: &EditorPalette,
+        hovered_symbol: Option<Rect>,
     ) {
         let ellipsis = |x, align| {
             painter.text(
@@ -746,7 +749,25 @@ impl VisualLine {
         if self.clipped_right {
             ellipsis(origin.x + self.galley.size().x + 4., Align2::LEFT_CENTER);
         }
-        painter.galley(origin, self.galley.clone(), color(palette.text));
+        if let Some(link) = hovered_symbol {
+            // Paint each glyph once. Drawing a blue copy over antialiased
+            // source text would thicken the name while Ctrl is held.
+            let clip = painter.clip_rect();
+            for slice in [clip.with_max_x(link.left()), clip.with_min_x(link.right())] {
+                if slice.is_positive() {
+                    painter.with_clip_rect(slice).galley(
+                        origin,
+                        self.galley.clone(),
+                        color(palette.text),
+                    );
+                }
+            }
+            painter
+                .with_clip_rect(link)
+                .galley_with_override_text_color(origin, self.galley.clone(), color(palette.link));
+        } else {
+            painter.galley(origin, self.galley.clone(), color(palette.text));
+        }
         if let Some(map) = &self.folded {
             map.paint_previews(painter, &self.galley, origin);
         }

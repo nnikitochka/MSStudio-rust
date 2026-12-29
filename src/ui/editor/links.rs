@@ -168,6 +168,7 @@ pub(super) struct PrimaryGesture {
 }
 
 pub(super) fn gesture(context: &Context) -> PrimaryGesture {
+    let platform = crate::ui::keymap::platform(context);
     context.input(|input| {
         let mut gesture = PrimaryGesture {
             press: None,
@@ -186,7 +187,10 @@ pub(super) fn gesture(context: &Context) -> PrimaryGesture {
                 } else {
                     &mut gesture.release
                 };
-                *destination = Some((*pos, modifiers.ctrl));
+                *destination = Some((
+                    *pos,
+                    crate::ui::keymap::navigation_modifier(platform, *modifiers),
+                ));
             }
         }
         gesture

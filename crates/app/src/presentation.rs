@@ -340,6 +340,8 @@ pub enum Action {
     PluginBoard(ServerRootId, PluginBoardAction),
     OpenRunSettings(ServerRootId),
     OpenSettings,
+    HideHoconUsageLenses,
+    HideAllCodeVision,
     SearchLogs,
     MeasureLogDurations(u64, [usize; crate::domain::projects::DURATION_BATCH], usize),
     SelectLog(u64, usize),
@@ -1485,6 +1487,22 @@ third: value
             }
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::OpenSettings => return self.open_settings(),
+            Action::HideAllCodeVision => {
+                if self.settings.current.code_vision {
+                    self.settings.current.code_vision = false;
+                    self.session_changed();
+                    return Effect::AppearanceChanged;
+                }
+                return Effect::None;
+            }
+            Action::HideHoconUsageLenses => {
+                if self.settings.current.hocon_usage_lenses {
+                    self.settings.current.hocon_usage_lenses = false;
+                    self.session_changed();
+                    return Effect::AppearanceChanged;
+                }
+                return Effect::None;
+            }
             Action::SearchLogs => return self.refresh_logs_search(),
             Action::MeasureLogDurations(generation, rows, count) => {
                 return self.measure_log_durations(generation, &rows[..count.min(rows.len())]);

@@ -83,6 +83,10 @@ fn primary(platform: Platform) -> Modifiers {
     }
 }
 
+pub(in crate::ui) fn navigation_modifier(platform: Platform, value: EguiModifiers) -> bool {
+    mods(value) == primary(platform)
+}
+
 fn clipboard_key(event: &Event) -> Option<Key> {
     match event {
         Event::Copy => Some(Key::C),

@@ -43,28 +43,13 @@ impl Studio {
         // над кареткой, а не пустой список с фиктивной выбранной строкой.
         if popup.empty_hint {
             let empty = self.localization.text(Label::CompletionEmpty);
-            let galley = ctx.fonts_mut(|fonts| {
-                fonts.layout_no_wrap(empty.into(), ui_font, color(palette.primary))
-            });
-            let width = galley.size().x + 24.;
-            let x = anchor
-                .left()
-                .clamp(screen.left(), (screen.right() - width).max(screen.left()));
-            let result = egui::Area::new(Id::unique("editor-completion-empty"))
-                .order(egui::Order::Foreground)
-                .movable(false)
-                .fixed_pos(pos2(x, (anchor.top() - 42.).max(screen.top())))
-                .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(color(palette.popup))
-                        .stroke(Stroke::new(1., color(palette.completion_border)))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(12, 12))
-                        .show(ui, |ui| {
-                            ui.label(empty);
-                        });
-                });
-            popup.rect = Some(result.response.rect);
+            popup.rect = Some(crate::ui::widgets::editor_hint(
+                ctx,
+                Id::unique("editor-completion-empty"),
+                anchor.left_top(),
+                empty,
+                palette,
+            ));
             return;
         }
 
