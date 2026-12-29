@@ -620,8 +620,15 @@ fn legacy_paperclip_reads_only_pinned_local_runtime_and_rechecks_cached_result()
 
     #[cfg(unix)]
     {
+        // Объявляем именно эту контрольную сумму: отказ обязан произойти
+        // из-за ссылки, а не случайно из-за разных байтов.
+        paperclip(&second, properties.as_bytes());
         std::os::unix::fs::symlink(&jar, second.join(relative)).unwrap();
-        assert!(load(&second).is_err());
+        assert_eq!(load(&second), Err(MaterialError::InvalidSource));
+        let linked_parent = area.dir("linked-cache");
+        paperclip(&linked_parent, properties.as_bytes());
+        std::os::unix::fs::symlink(root.join("cache"), linked_parent.join("cache")).unwrap();
+        assert!(load(&linked_parent).is_err());
     }
 }
 
