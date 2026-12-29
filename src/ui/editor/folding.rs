@@ -374,6 +374,42 @@ impl RowMap {
             .filter(|p| matches!(p.kind, PartKind::Placeholder))
             .map(|p| (p.source.clone(), p.glyphs.clone()))
     }
+    fn gap_rect(galley: &Galley, part: &Part) -> Option<Rect> {
+        // Отступ LayoutSection.leading_space расположен ПЕРЕД прозрачным
+        // глифом. Его начало — конец предыдущего глифа, не x самой
+        // служебной ячейки. Поэтому клик в любой точке отступа точен.
+        let [row] = galley.rows.as_slice() else {
+            return None;
+        };
+        let left = part
+            .glyphs
+            .start
+            .checked_sub(1)
+            .and_then(|index| row.glyphs.get(index))
+            .map_or(row.pos.x, |glyph| row.pos.x + glyph.max_x());
+        let right = row.pos.x + row.x_offset(CharIndex(part.glyphs.end));
+        Some(Rect::from_min_max(
+            Pos2::new(left, row.pos.y),
+            Pos2::new(right, row.pos.y + row.height()),
+        ))
+    }
+
+    pub(super) fn gap_hit(
+        &self,
+        galley: &Galley,
+        pointer: Pos2,
+        origin: Pos2,
+    ) -> Option<(usize, usize)> {
+        self.parts
+            .iter()
+            .find(|part| {
+                matches!(part.kind, PartKind::Gap)
+                    && Self::gap_rect(galley, part)
+                        .is_some_and(|rect| rect.contains(pointer - origin.to_vec2()))
+            })
+            .map(|part| (part.source.start, part.start_col))
+    }
+
     pub(super) fn list_edges(&self, galley: &Galley) -> Option<(f32, f32)> {
         let range = self.list_glyphs.clone()?;
         if range.is_empty() {
@@ -382,11 +418,18 @@ impl RowMap {
                 .left();
             return Some((at, at));
         }
+        let first = range.start;
         let rects = glyph_rects(galley, range, Pos2::ZERO);
         let [rect] = rects.as_slice() else {
             return None;
         };
-        Some((rect.left(), rect.right()))
+        let left = self
+            .parts
+            .iter()
+            .find(|part| part.glyphs.start == first && matches!(part.kind, PartKind::Gap))
+            .and_then(|part| Self::gap_rect(galley, part))
+            .map_or(rect.left(), |gap| gap.left());
+        Some((left, rect.right()))
     }
 
     pub(super) fn decorate_previews(

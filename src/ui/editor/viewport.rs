@@ -700,6 +700,9 @@ impl VisualLine {
     /// Результат: абсолютный байт и 1-based колонка старого Workspace.
     pub(super) fn hit(&self, pointer: Pos2, origin: Pos2) -> (usize, usize) {
         if let Some(map) = &self.folded {
+            if let Some(hit) = map.gap_hit(&self.galley, pointer, origin) {
+                return hit;
+            }
             if let Some(hit) = map.raster_hit(&self.galley, pointer, origin) {
                 return hit;
             }

@@ -902,7 +902,7 @@ fn list_inner_geometry_keeps_real_quotes_at_common_edges_and_raw_empty_aligned()
                 .collect(),
             summaries,
         );
-        let layout = |doc, line| {
+        let layout = |doc: &crate::presentation::EditorDocument, line| {
             folding::layout(
                 ui.painter(),
                 doc,
