@@ -884,7 +884,7 @@ struct ScrollAnchor {
     physical: usize,
     within: f32,
     live: bool,
-    lens: Option<u64>,
+    text_top: f32,
     at_start: bool,
 }
 
@@ -912,23 +912,28 @@ pub(super) fn restored_y(
         .ctx()
         .data(|d| d.get_temp::<ScrollAnchor>(egui::Id::unique("active-fold-scroll")))?;
     let current = projection(active).map(Arc::downgrade);
-    let lens = geometry.and_then(|_| active.document.hocon_usage_lenses().map(|s| s.stamp));
     let live = geometry.is_some() && active.document.is_markdown();
-    if anchor.owner != owner
-        || anchor.revision != model.revision
-        || (same_projection(&anchor.projection, &current) && anchor.lens == lens)
-        || anchor.live != live
-    {
+    if anchor.owner != owner || anchor.revision != model.revision || anchor.live != live {
         return None;
     }
-    if anchor.at_start {
-        return Some(0.);
+    let same_folds = same_projection(&anchor.projection, &current);
+    if same_folds && active.document.syntax_format() != Some(crate::workspace::SyntaxFormat::Hocon)
+    {
+        return None;
     }
     let row = visual(active, anchor.physical).min(row_count(active).saturating_sub(1));
     let top = geometry.map_or(
         row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
         |g| g.lock().unwrap().text_top(row),
     );
+    // Смена счётчика не меняет прокрутку, если видимая строка осталась
+    // на прежней высоте. Учитываем геометрию, а не ревизию анализа.
+    if same_folds && anchor.text_top == top {
+        return None;
+    }
+    if anchor.at_start {
+        return Some(0.);
+    }
     Some((top + anchor.within + f32::from(super::viewport::CONTENT_TOP)).max(0.))
 }
 
@@ -951,17 +956,17 @@ pub(super) fn remember_scroll(
         return;
     }
     let y = offset - f32::from(super::viewport::CONTENT_TOP);
-    let (row, within) = if let Some(geometry) = geometry {
+    let (row, top) = if let Some(geometry) = geometry {
         let g = geometry.lock().unwrap();
         let row = g.row_at(y.max(0.));
-        (row, y - g.text_top(row))
+        (row, g.text_top(row))
     } else {
         let row = (y.max(0.) / super::typography::Typography::from_context(ui.ctx()).line_height())
             .floor() as usize;
         let row = row.min(row_count(active).saturating_sub(1));
         (
             row,
-            y - row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
+            row as f32 * super::typography::Typography::from_context(ui.ctx()).line_height(),
         )
     };
     let anchor = ScrollAnchor {
@@ -969,9 +974,9 @@ pub(super) fn remember_scroll(
         revision: model.revision,
         projection: projection(active).map(Arc::downgrade),
         physical: physical(active, row),
-        within,
+        within: y - top,
         live: geometry.is_some() && active.document.is_markdown(),
-        lens: geometry.and_then(|_| active.document.hocon_usage_lenses().map(|s| s.stamp)),
+        text_top: top,
         at_start: offset <= 0.,
     };
     ui.ctx()

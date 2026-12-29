@@ -71,7 +71,9 @@ impl Presentation {
             .as_deref()
             .is_some_and(|active| active.file == file)
         {
-            self.workspace.remove_hocon_graph(file);
+            let visible =
+                self.workspace.active_file() == Some(file) && !self.virtual_editor_active();
+            self.workspace.remove_hocon_graph(file, visible);
             self.hocon_active = None;
         }
     }

@@ -306,6 +306,301 @@ mod tests {
         assert!(f.state.take_successful_hocon_usage_hint().is_none());
     }
 
+    fn graphed_document(f: &EditingFixture) -> PreviewText {
+        f.state.model().editor.document.unwrap().document
+    }
+
+    fn edit(f: &mut EditingFixture, commands: Vec<EditorInput>) {
+        let (mut batch, editable) = f.state.editor_input_target().unwrap();
+        assert!(editable);
+        batch.commands = commands;
+        let result = f.state.apply_editor_batch(batch, Instant::now());
+        assert!(result.text_changed && result.error.is_none());
+    }
+
+    fn replace(f: &mut EditingFixture, range: std::ops::Range<usize>, text: &str) {
+        edit(
+            f,
+            vec![EditorInput::ReplaceRange {
+                range,
+                text: text.into(),
+            }],
+        );
+    }
+
+    fn analyze(f: &mut EditingFixture) {
+        let (job, _) = f.state.next_save(Instant::now(), true);
+        f.save(job.expect("текущая правка")).unwrap();
+    }
+
+    fn pending(f: &EditingFixture, range: std::ops::Range<usize>, line: usize, count: usize) {
+        let doc = graphed_document(f);
+        assert!(doc.hocon_usage_lenses().is_none());
+        let labels = doc.pending_hocon_usage_labels().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].range, range);
+        assert_eq!((labels[0].line, labels[0].count), (line, count));
+    }
+
+    fn usages(f: &EditingFixture, name: &str, count: usize) {
+        let doc = graphed_document(f);
+        assert!(doc.pending_hocon_usage_labels().is_none());
+        let snapshot = doc.hocon_usage_lenses().expect("снимок использований");
+        let d = snapshot
+            .declarations
+            .iter()
+            .find(|d| &doc.text[d.range.clone()] == name)
+            .expect("объявление");
+        assert_eq!(d.usages.len(), count);
+    }
+
+    const USAGE_SOURCE: &str =
+        "label = \"Ready\"\none = ${label}\nliteral = \"${label}\"\nplain = \"x\"\n";
+
+    #[test]
+    fn code_vision_keeps_geometry_through_record_and_forward_without_stale_navigation() {
+        let source = format!("include file(\"side.conf\")\n{USAGE_SOURCE}");
+        let mut f = EditingFixture::for_file("screen.conf", &source);
+        fs::write(f.root.join("side.conf"), "external = 1\n").unwrap();
+        resolve(&mut f);
+        usages(&f, "label", 1);
+
+        let doc = graphed_document(&f);
+        let snap = doc.hocon_usage_lenses().unwrap();
+        let start = source.find("label").unwrap();
+        let nav = Action::OpenHoconUsage {
+            file: f.file,
+            snapshot: snap.stamp,
+            declaration: snap
+                .declarations
+                .iter()
+                .position(|d| d.range.start == start)
+                .unwrap(),
+            usage: 0,
+        };
+        let old_locations = Arc::downgrade(snap);
+        drop(doc);
+        let plain = source.rfind('x').unwrap();
+        replace(&mut f, plain..plain + 1, "other");
+        pending(&f, start..start + 5, 1, 1);
+        assert!(old_locations.upgrade().is_none());
+        assert_eq!(f.state.dispatch(nav), Effect::None);
+        assert!(f.state.take_successful_hocon_usage_hint().is_none());
+
+        analyze(&mut f);
+        pending(&f, start..start + 5, 1, 1);
+        let request = f.state.take_hocon_request().expect("новый снимок");
+        let token = request.cancel.clone();
+        let mut forwarded = None;
+        let done = execute_with_forward(f.repo.clone(), request, |p| forwarded = Some(p)).unwrap();
+        assert!(f.state.finish_hocon_graph(&token, forwarded.unwrap()));
+        pending(&f, start..start + 5, 1, 1);
+        assert!(f.state.finish_hocon_graph(&token, done));
+        usages(&f, "label", 1);
+        assert_eq!(f.state.dispatch(nav), Effect::None);
+    }
+
+    #[test]
+    fn code_vision_updates_real_counts_and_removes_confirmed_zero_not_quoted_literal() {
+        let mut f = EditingFixture::for_file("screen.conf", USAGE_SOURCE);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+        replace(
+            &mut f,
+            USAGE_SOURCE.len()..USAGE_SOURCE.len(),
+            "two = ${label}\n",
+        );
+        pending(&f, 0..5, 0, 1);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 2);
+
+        let len = graphed_document(&f).text.len();
+        replace(&mut f, USAGE_SOURCE.len()..len, "");
+        pending(&f, 0..5, 0, 2);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+
+        let start = USAGE_SOURCE.find("one").unwrap();
+        let end = USAGE_SOURCE.find("literal").unwrap();
+        replace(&mut f, start..end, "");
+        pending(&f, 0..5, 0, 1);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 0);
+    }
+
+    #[test]
+    fn code_vision_maps_each_edit_and_undo_but_never_keeps_a_renamed_key() {
+        let mut f = EditingFixture::for_file("screen.conf", USAGE_SOURCE);
+        resolve(&mut f);
+        let prefix = "# Заголовок\n";
+        replace(&mut f, 0..0, prefix);
+        let start = prefix.len();
+        pending(&f, start..start + 5, 1, 1);
+        edit(&mut f, vec![EditorInput::Undo]);
+        pending(&f, 0..5, 0, 1);
+        for at in [0, 2, 5] {
+            replace(&mut f, at..at, "X");
+            let doc = graphed_document(&f);
+            assert!(doc.pending_hocon_usage_labels().is_none());
+            assert!(doc.hocon_usage_lenses().is_none());
+            edit(&mut f, vec![EditorInput::Undo]);
+            analyze(&mut f);
+            resolve(&mut f);
+            usages(&f, "label", 1);
+        }
+        let end = USAGE_SOURCE.find('\n').unwrap() + 1;
+        replace(&mut f, 0..end, "");
+        assert!(graphed_document(&f).pending_hocon_usage_labels().is_none());
+    }
+
+    #[test]
+    fn code_vision_keeps_a_key_between_indentation_deltas_and_undo_redo() {
+        use crate::workspace::editor_commands::Operation;
+        let source = format!("# list\n{USAGE_SOURCE}end = 1\n");
+        let mut f = EditingFixture::for_file("screen.conf", &source);
+        resolve(&mut f);
+        let before = source.find("label").unwrap();
+        edit(
+            &mut f,
+            vec![
+                EditorInput::SetSelection {
+                    anchor: 0,
+                    head: source.len(),
+                },
+                EditorInput::Operation(Operation::Indent),
+            ],
+        );
+        let changed = graphed_document(&f);
+        let after = changed.text.find("label").unwrap();
+        assert!(after > before);
+        pending(&f, after..after + 5, 1, 1);
+        edit(&mut f, vec![EditorInput::Undo]);
+        pending(&f, before..before + 5, 1, 1);
+        edit(&mut f, vec![EditorInput::Redo]);
+        pending(&f, after..after + 5, 1, 1);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+    }
+
+    #[test]
+    fn code_vision_does_not_replace_projection_with_incomplete_parse_or_cancelled_analysis() {
+        let mut f = EditingFixture::for_file("screen.conf", USAGE_SOURCE);
+        resolve(&mut f);
+        let end = USAGE_SOURCE.len();
+        replace(&mut f, end..end, "broken = ${label");
+        analyze(&mut f);
+        pending(&f, 0..5, 0, 1);
+        assert!(f.state.take_hocon_request().is_none());
+        edit(&mut f, vec![EditorInput::Undo]);
+        analyze(&mut f);
+        let request = f.state.take_hocon_request().unwrap();
+        let token = request.cancel.clone();
+        let result = execute(f.repo.clone(), request).unwrap();
+        replace(&mut f, end..end, "extra = 1\n");
+        assert!(!f.state.finish_hocon_graph(&token, result));
+        pending(&f, 0..5, 0, 1);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+    }
+
+    #[test]
+    fn code_vision_never_delivers_a_late_result_to_another_tab() {
+        let source = format!("{SOURCE}local = ${label}\n");
+        let mut f = EditingFixture::for_file("screen.conf", &source);
+        fs::create_dir(f.root.join("packs")).unwrap();
+        fs::write(f.root.join("packs/names.conf"), TARGET).unwrap();
+        resolve(&mut f);
+        let move_to_other = click(&mut f);
+        assert!(matches!(move_to_other, Effect::Project(_)));
+        complete(&mut f.state, &f.repo, move_to_other);
+        let other = f.state.model().editor.document.unwrap().id;
+        assert_ne!(other, f.file);
+        action(&mut f.state, &f.repo, Action::OpenFile(f.file));
+        resolve(&mut f);
+        let start = source.find("label").unwrap();
+        replace(&mut f, source.len()..source.len(), "extra = 1\n");
+        pending(&f, start..start + 5, 1, 1);
+        analyze(&mut f);
+
+        let request = f.state.take_hocon_request().expect("новый снимок");
+        let token = request.cancel.clone();
+        let late = execute(f.repo.clone(), request).unwrap();
+        action(&mut f.state, &f.repo, Action::OpenFile(other));
+        assert!(!f.state.finish_hocon_graph(&token, late));
+        let active = f.state.model().editor.document.unwrap();
+        assert_eq!(active.id, other);
+        assert!(active.document.pending_hocon_usage_labels().is_none());
+        assert!(active.document.hocon_usage_lenses().is_none());
+        action(&mut f.state, &f.repo, Action::OpenFile(f.file));
+        assert!(graphed_document(&f).pending_hocon_usage_labels().is_none());
+        resolve(&mut f);
+        usages(&f, "label", 1);
+    }
+
+    #[test]
+    fn code_vision_partial_search_must_prove_a_changed_count() {
+        let mut f = EditingFixture::for_file("screen.conf", USAGE_SOURCE);
+        resolve(&mut f);
+        usages(&f, "label", 1);
+
+        let start = USAGE_SOURCE.find("one").unwrap();
+        let end = USAGE_SOURCE.find("literal").unwrap();
+        replace(&mut f, start..end, "");
+        analyze(&mut f);
+        let mut request = f
+            .state
+            .take_hocon_request()
+            .expect("частичный список файлов");
+        request.inventory_complete = false;
+        let token = request.cancel.clone();
+        let partial = execute(f.repo.clone(), request).unwrap();
+        assert!(f.state.finish_hocon_graph(&token, partial));
+        let current = graphed_document(&f);
+        let snapshot = current.hocon_usage_lenses().unwrap();
+        assert!(!snapshot.complete);
+        assert!(snapshot.declarations_complete);
+        let declaration = &snapshot.declarations[0];
+        assert!(!declaration.complete && declaration.usages.is_empty());
+        assert_eq!(current.pending_hocon_usage_labels().unwrap()[0].count, 1);
+
+        // Перенос после публикации неполного результата снова сохраняет
+        // прежнюю подпись. Доказанное увеличение заменяет старое число.
+        let before = current.text.len();
+        drop(current);
+        replace(
+            &mut f,
+            before..before,
+            "first = ${label}\nsecond = ${label}\n",
+        );
+        pending(&f, 0..5, 0, 1);
+        analyze(&mut f);
+        let mut request = f
+            .state
+            .take_hocon_request()
+            .expect("частичный список файлов");
+        request.inventory_complete = false;
+        let token = request.cancel.clone();
+        let partial = execute(f.repo.clone(), request).unwrap();
+        assert!(f.state.finish_hocon_graph(&token, partial));
+        usages(&f, "label", 2);
+        let current = graphed_document(&f);
+        assert!(!current.hocon_usage_lenses().unwrap().complete);
+        let end = current.text.len();
+        drop(current);
+
+        // Полный ноль действительно подтверждает отсутствие использований.
+        replace(&mut f, before..end, "# комментарий\n");
+        pending(&f, 0..5, 0, 2);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 0);
+    }
+
     fn inject_external_usage(
         f: &mut EditingFixture,
         text: &str,
@@ -320,6 +615,7 @@ mod tests {
             stamp,
             path: Arc::from(Path::new("definition.conf")),
             complete: true,
+            declarations_complete: true,
             declarations: vec![HoconUsageDeclaration {
                 complete: true,
                 range: 0..5,

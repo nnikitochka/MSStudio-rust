@@ -114,12 +114,14 @@ pub(super) fn build(project: &Project, request: &Request) -> Option<HoconUsageLe
     };
     let active = Arc::new(resolver::parse_facts(&request.document.text)?);
     let mut complete = request.inventory_complete;
+    let mut declarations_complete = true;
     let mut ranges: BTreeMap<_, _> = BTreeMap::new();
     let mut names = BTreeSet::new();
     let mut uncertain_names = BTreeSet::new();
     for (name, range) in active.declarations() {
         if ranges.len() >= MAX_DECLARATIONS {
             complete = false;
+            declarations_complete = false;
             break;
         }
         names.insert(name);
@@ -312,6 +314,7 @@ pub(super) fn build(project: &Project, request: &Request) -> Option<HoconUsageLe
         path: Arc::from(path),
         declarations: ranges.into_values().collect(),
         complete,
+        declarations_complete,
         stamp: NEXT_STAMP.fetch_add(1, Ordering::Relaxed),
     })
 }

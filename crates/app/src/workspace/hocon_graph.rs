@@ -2,11 +2,13 @@
 //! Исходная геометрия, текст, undo и выделение при смене зависимостей не меняются.
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
 
 use super::*;
+use crate::domain::editor_engine::{EditorBuffer, Revision};
 
 pub(crate) type HoconVersions = BTreeMap<PathBuf, HoconDependencyVersion>;
 
@@ -18,6 +20,7 @@ pub struct HoconUsageLenses {
     pub path: Arc<Path>,
     pub declarations: Vec<HoconUsageDeclaration>,
     pub complete: bool,
+    pub declarations_complete: bool,
 }
 
 #[derive(Debug)]
@@ -26,6 +29,60 @@ pub struct HoconUsageDeclaration {
     pub range: std::ops::Range<usize>,
     pub line: usize,
     pub usages: Vec<HoconUsageSite>,
+}
+
+/// Временная подпись владеет только диапазоном ключа и числом.
+#[derive(Clone, Debug)]
+pub struct HoconUsageLabel {
+    pub range: Range<usize>,
+    pub line: usize,
+    pub count: usize,
+    pub complete: bool,
+}
+
+impl HoconUsageLabel {
+    pub fn from_declaration(declaration: &HoconUsageDeclaration, complete: bool) -> Option<Self> {
+        (!declaration.usages.is_empty()).then(|| Self {
+            range: declaration.range.clone(),
+            line: declaration.line,
+            count: declaration.usages.len(),
+            complete: complete && declaration.complete,
+        })
+    }
+
+    fn rebase(&mut self, buffer: &EditorBuffer, from: Revision) -> bool {
+        let Some(mapped) = buffer.rebase_unchanged_range(from, self.range.clone()) else {
+            return false;
+        };
+        let snapshot = buffer.view();
+        let start = mapped.range.start;
+        let end = mapped.range.end;
+        // Прилегающая вставка не должна продлить имя ключа. Диапазон
+        // неизменённых байтов сам по себе не доказывает эту границу.
+        if mapped.touches_left
+            && start > 0
+            && !matches!(
+                snapshot.text().as_bytes()[start - 1],
+                b' ' | b'\t' | b'\n' | b'{' | b','
+            )
+        {
+            return false;
+        }
+        if mapped.touches_right
+            && !matches!(
+                snapshot.text()[end..]
+                    .trim_start_matches([' ', '\t'])
+                    .as_bytes()
+                    .first(),
+                None | Some(b'=' | b':' | b'{' | b'\n')
+            )
+        {
+            return false;
+        }
+        self.range = mapped.range;
+        self.line = snapshot.line_at(start).expect("сохранённый ключ в буфере");
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -114,7 +171,86 @@ impl Projection {
     }
 }
 
+fn range_order(range: &Range<usize>) -> (usize, usize) {
+    (range.start, range.end)
+}
+
 impl PreviewMetadata {
+    fn take_visual_usage_labels(&mut self) -> Option<Arc<Vec<HoconUsageLabel>>> {
+        let pending = self.pending_hocon_usage_labels.take();
+        let Some(snapshot) = self.hocon_usage_lenses.take() else {
+            return pending;
+        };
+        let mut labels: Vec<_> = snapshot
+            .declarations
+            .iter()
+            .filter(|declaration| {
+                pending.as_ref().is_none_or(|pending| {
+                    pending
+                        .binary_search_by_key(&range_order(&declaration.range), |label| {
+                            range_order(&label.range)
+                        })
+                        .is_err()
+                })
+            })
+            .filter_map(|declaration| {
+                HoconUsageLabel::from_declaration(declaration, snapshot.complete)
+            })
+            .collect();
+        if labels.is_empty() {
+            return pending;
+        }
+        if let Some(pending) = pending {
+            labels.extend(pending.iter().cloned());
+            labels.sort_unstable_by_key(|label| range_order(&label.range));
+        }
+        Some(Arc::new(labels))
+    }
+
+    fn keep_unconfirmed_usage_labels(&mut self, snapshot: &HoconUsageLenses) {
+        let Some(labels) = &mut self.pending_hocon_usage_labels else {
+            return;
+        };
+        let keep = |label: &HoconUsageLabel| {
+            let ordinal = snapshot
+                .declarations
+                .binary_search_by_key(&range_order(&label.range), |d| range_order(&d.range));
+            match ordinal {
+                Ok(i) => {
+                    let current = &snapshot.declarations[i];
+                    // Неполный поиск с меньшим числом ничего не доказывает.
+                    // Новый нижний предел выше старого числа уже доказан.
+                    !(snapshot.complete && current.complete) && current.usages.len() <= label.count
+                }
+                Err(_) => !snapshot.declarations_complete,
+            }
+        };
+        if labels.iter().any(|label| !keep(label)) {
+            Arc::make_mut(labels).retain(keep);
+            if labels.is_empty() {
+                self.pending_hocon_usage_labels = None;
+            }
+        }
+    }
+
+    pub(super) fn project_hocon_usage_labels(&mut self, buffer: &EditorBuffer, from: Revision) {
+        let (Some(mut labels), Some(change)) =
+            (self.take_visual_usage_labels(), buffer.change_from(from))
+        else {
+            self.pending_hocon_usage_labels = None;
+            return;
+        };
+        // Правка ниже последней подписи не пересобирает ни массив, ни
+        // вертикальную проекцию, если число строк не изменилось.
+        if labels
+            .last()
+            .is_some_and(|label| label.range.end >= change.old.start)
+        {
+            Arc::make_mut(&mut labels).retain_mut(|label| label.rebase(buffer, from));
+        }
+        self.pending_hocon_usage_labels = (!labels.is_empty()).then_some(labels);
+    }
+
     fn exact_hocon(&self) -> Option<&Arc<SyntaxSnapshot>> {
         let AnalysisSnapshot::Authoritative(snapshot) = self.analysis.as_ref()? else {
             return None;
@@ -127,6 +263,28 @@ impl PreviewText {
     pub fn hocon_usage_lenses(&self) -> Option<&Arc<HoconUsageLenses>> {
         self.metadata.exact_hocon()?;
         self.metadata.hocon_usage_lenses.as_ref()
+    }
+
+    pub fn pending_hocon_usage_labels(&self) -> Option<&Arc<Vec<HoconUsageLabel>>> {
+        self.metadata.pending_hocon_usage_labels.as_ref()
+    }
+
+    pub(super) fn may_preserve_hocon_usage_labels(&self) -> bool {
+        self.syntax_format() == Some(SyntaxFormat::Hocon)
+            && (self.has_hocon_declarations()
+                || self.analysis().is_none_or(|analysis| {
+                    analysis.diagnostics().any(|d| {
+                        matches!(
+                            d.kind,
+                            SyntaxDiagnosticKind::Syntax
+                                | SyntaxDiagnosticKind::InvalidEscape
+                                | SyntaxDiagnosticKind::InvalidUnicodeEscape
+                                | SyntaxDiagnosticKind::ResourceLimit
+                                | SyntaxDiagnosticKind::Unavailable
+                                | SyntaxDiagnosticKind::Uncertain
+                        )
+                    })
+                }))
     }
 
     pub(crate) fn has_hocon_declarations(&self) -> bool {
@@ -149,7 +307,11 @@ impl PreviewText {
         versions: HoconVersions,
     ) -> Self {
         if let Some(analysis) = analysis {
-            let previous = self.metadata.clone();
+            let mut previous = self.metadata.clone();
+            // При откате графа возвращаются синтаксические метаданные.
+            // Подписи храним в одном месте, а не в основании проекции.
+            previous.hocon_usage_lenses = None;
+            previous.pending_hocon_usage_labels = None;
             self.set_syntax_analysis(SyntaxAnalysis::Hocon(analysis));
             if let Some(AnalysisSnapshot::Authoritative(snapshot)) = &mut self.metadata.analysis {
                 Arc::get_mut(snapshot)
@@ -163,7 +325,10 @@ impl PreviewText {
     pub(crate) fn with_hocon_usages(mut self, usages: Option<HoconUsageLenses>) -> Self {
         // Файл без импортов сохраняет уже построенный штатный синтаксический
         // снимок; не копируем AST только ради счётчиков использований.
-        self.metadata.hocon_usage_lenses = usages.map(Arc::new);
+        if let Some(usages) = usages {
+            self.metadata.keep_unconfirmed_usage_labels(&usages);
+            self.metadata.hocon_usage_lenses = Some(Arc::new(usages));
+        }
         self
     }
 }
@@ -203,7 +368,17 @@ impl Workspace {
             .any(|entry| entry == path || entry.starts_with(path))
     }
 
-    pub(crate) fn remove_hocon_graph(&mut self, id: FileId) {
+    pub(super) fn release_pending_hocon_usage_labels(&mut self, id: FileId) {
+        if let Some(metadata) = self.editor_metadata(id)
+            && metadata.pending_hocon_usage_labels.is_some()
+        {
+            let mut metadata = metadata.clone();
+            metadata.pending_hocon_usage_labels = None;
+            self.replace_hocon_metadata(id, metadata);
+        }
+    }
+
+    pub(crate) fn remove_hocon_graph(&mut self, id: FileId, keep_labels: bool) {
         let Some(metadata) = self.editor_metadata(id) else {
             return;
         };
@@ -211,9 +386,17 @@ impl Workspace {
             .exact_hocon()
             .and_then(|snapshot| snapshot.hocon_graph.as_ref())
             .map(|graph| graph.previous.clone());
-        if previous.is_some() || metadata.hocon_usage_lenses.is_some() {
-            let mut metadata = previous.unwrap_or_else(|| metadata.clone());
+        if previous.is_some()
+            || metadata.hocon_usage_lenses.is_some()
+            || (!keep_labels && metadata.pending_hocon_usage_labels.is_some())
+        {
+            let mut current = metadata.clone();
+            let labels = keep_labels
+                .then(|| current.take_visual_usage_labels())
+                .flatten();
+            let mut metadata = previous.unwrap_or(current);
             metadata.hocon_usage_lenses = None;
+            metadata.pending_hocon_usage_labels = labels;
             self.replace_hocon_metadata(id, metadata);
         }
     }
