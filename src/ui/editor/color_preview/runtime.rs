@@ -94,8 +94,14 @@ struct CustomJob {
 }
 struct PreviewJob {
     batch: Batch,
-    rx: Receiver<Vec<(usize, PreparedRow)>>,
+    rx: Receiver<PreparedBatch>,
 }
+#[derive(Default)]
+struct PreparedBatch {
+    rows: Vec<(usize, PreparedRow)>,
+    summaries: Vec<(u32, Option<super::ListSummary>)>,
+}
+
 #[derive(Default)]
 struct PreparedRow {
     raw: String,
@@ -568,14 +574,22 @@ impl Runtime {
                     })
                 && accepts_batch(ctx, &job.batch)
             {
-                let result = result.unwrap_or_else(|| {
-                    job.batch
+                let result = result.unwrap_or_else(|| PreparedBatch {
+                    rows: job
+                        .batch
                         .rows
                         .iter()
                         .map(|&line| (line, PreparedRow::default()))
-                        .collect()
+                        .collect(),
+                    summaries: job
+                        .batch
+                        .long_lists
+                        .iter()
+                        .map(|list| (list.start as u32, None))
+                        .collect(),
                 });
                 let rows = result
+                    .rows
                     .into_iter()
                     .map(|(index, row)| {
                         let values = row
@@ -616,7 +630,7 @@ impl Runtime {
                         )
                     })
                     .collect();
-                publish(ctx, &job.batch, rows);
+                publish(ctx, &job.batch, rows, result.summaries);
             }
         }
         let analysis_pending = enabled
@@ -690,7 +704,17 @@ impl Runtime {
                     }
                 }
             }
-            rows
+            let summaries = work
+                .long_lists
+                .iter()
+                .map(|&list| {
+                    (
+                        list.start as u32,
+                        prepare_list_summary(&work.document, list, include_plain),
+                    )
+                })
+                .collect();
+            PreparedBatch { rows, summaries }
         }) {
             self.preview = Some(PreviewJob { batch, rx });
         } else {
@@ -709,9 +733,71 @@ impl Runtime {
                     )
                 })
                 .collect();
-            publish(ctx, &batch, rows);
+            let summaries = batch
+                .long_lists
+                .iter()
+                .map(|list| (list.start as u32, None))
+                .collect();
+            publish(ctx, &batch, rows, summaries);
         }
     }
+}
+
+// Для длинного списка не держим растры или готовые значения всех строк.
+// Сводка строится в том же задании, занимает несколько скаляров и хранит
+// границы самого широкого исходного элемента (без сжатия цветовых кодов).
+fn prepare_list_summary(
+    doc: &crate::workspace::PreviewText,
+    list: super::LongList,
+    include_plain: bool,
+) -> Option<super::ListSummary> {
+    let mut previous = None::<ListKey>;
+    let mut summary = None::<super::ListSummary>;
+    let mut shortest_prefix = usize::MAX;
+    let mut widest_end = 0;
+    for physical in list.lines(doc) {
+        let row = prepare_row(doc, physical, include_plain);
+        let Some(key) = row
+            .list
+            .filter(|key| key.member.list_start == list.start as u32)
+        else {
+            continue;
+        };
+        if previous.map_or(key.member.first_item_start != key.member.item_start, |p| {
+            p.member.next_item_start != Some(key.member.item_start)
+        }) {
+            return None;
+        }
+        previous = Some(key);
+        let columns = |byte: u16| {
+            doc.line(physical)[..usize::from(byte)]
+                .chars()
+                .map(|ch| if ch == '\t' { 4 } else { 1 })
+                .sum::<usize>()
+        };
+        let left = columns(key.literal[0]);
+        let right = columns(key.literal[1]);
+        let member = (physical, key.literal);
+        let summary = summary.get_or_insert(super::ListSummary {
+            first: physical,
+            last: physical,
+            left: member,
+            widest: member,
+            has_preview: false,
+        });
+        if left < shortest_prefix {
+            shortest_prefix = left;
+            summary.left = member;
+        }
+        if right > widest_end {
+            widest_end = right;
+            summary.widest = member;
+        }
+        summary.last = physical;
+        summary.has_preview |= !row.values.is_empty();
+    }
+    let summary = summary?;
+    (summary.has_preview && previous?.member.next_item_start.is_none()).then_some(summary)
 }
 
 fn prepare_row(
@@ -721,10 +807,43 @@ fn prepare_row(
 ) -> PreparedRow {
     let line = doc.line_range(row);
     let raw = &doc.text[line.clone()];
+    if raw.len() > super::MAX_ROW_BYTES {
+        return PreparedRow::default();
+    }
+    let candidates = line_values(doc, line.clone(), true);
+    // Владелец и ширина исходного значения нужны и буквальным строкам:
+    // не прогоняем их через цветовой шрифт, если настройка выключена.
+    let list = (|| {
+        let TextSource::Buffer(source) = &doc.text else {
+            return None;
+        };
+        let first = candidates.first()?;
+        let mut member = literal_list_member(doc, &first.range)?;
+        for next in &candidates[1..] {
+            let item = literal_list_member(doc, &next.range)?;
+            if item.list_start != member.list_start
+                || member.next_item_start != Some(item.item_start)
+            {
+                return None;
+            }
+            member.next_item_start = item.next_item_start;
+        }
+        Some(ListKey {
+            revision: source.revision(),
+            member,
+            literal: [
+                (first.range.start - line.start) as u16,
+                (candidates.last()?.range.end - line.start) as u16,
+            ],
+        })
+    })();
     let mut values = Vec::new();
-    for candidate in line_values(doc, line.clone(), include_plain) {
+    for candidate in candidates {
         let range = candidate.range.start - line.start..candidate.range.end - line.start;
         let literal = &raw[range.clone()];
+        if !include_plain && !msstudio_languages::color_preview::may_contain_markup(literal) {
+            continue;
+        }
         let Some(decoded) = decode_literal_with_offsets(candidate.kind, literal) else {
             continue;
         };
@@ -761,18 +880,6 @@ fn prepare_row(
             bitmap: None,
         });
     }
-    // Временный перенос использует эту же готовую картинку и её контур,
-    // но никогда не соединяет строки, подтверждённые разными разборами.
-    let list = match (values.as_slice(), &doc.text) {
-        ([only], TextSource::Buffer(source)) => {
-            let raw = line.start + only.range.start..line.start + only.range.end;
-            literal_list_member(doc, &raw).map(|member| ListKey {
-                revision: source.revision(),
-                member,
-            })
-        }
-        _ => None,
-    };
     PreparedRow {
         list,
         raw: if values.is_empty() {

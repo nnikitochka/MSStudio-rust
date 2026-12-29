@@ -16,7 +16,8 @@ const NO_PARENT: u32 = u32::MAX;
 const MAX_LITERAL_ANCESTORS: usize = 32;
 const NO_LIST: u16 = u16::MAX;
 const LIST_CONTAINER: u16 = u16::MAX - 1;
-const _: () = assert!(MAX_NODES < LIST_CONTAINER as usize);
+const LIST_TRIVIA: u16 = u16::MAX - 2;
+const _: () = assert!(MAX_NODES < LIST_TRIVIA as usize);
 const _: () = assert!(size_of::<Span>() == 16);
 
 #[derive(Debug, Default)]
@@ -86,6 +87,7 @@ impl Structure {
         let mut multiline_plain = Vec::new();
         let mut literals = Vec::new();
         let mut lists = Vec::new();
+        let mut comments = Vec::new();
         let mut recovery_depth = None;
         let mut walk = root.walk();
         loop {
@@ -108,6 +110,9 @@ impl Structure {
             }
             let reliable = valid && recovery_depth.is_none();
             if reliable {
+                if node.is_extra() && node.kind() == "comment" {
+                    comments.push(node.byte_range());
+                }
                 folds.visit(source, node);
                 if let Some(range) = super::literal::range(language, node, source, invalid_literals)
                 {
@@ -154,6 +159,11 @@ impl Structure {
                     structure.set_escapes(escapes);
                     structure.multiline_plain = multiline_plain;
                     structure.mark_lists(lists);
+                    for comment in comments {
+                        if let Some(index) = structure.range_index(&comment) {
+                            structure.nodes[index].list = LIST_TRIVIA;
+                        }
+                    }
                     structure.mark_literals(literals);
                     if Instant::now() >= deadline {
                         return Self::default();
@@ -268,6 +278,21 @@ impl Structure {
         }
     }
 
+    pub(super) fn literal_list_at(&self, byte: usize) -> Option<Range<usize>> {
+        let mut index = self
+            .nodes
+            .partition_point(|node| node.start as usize <= byte)
+            .checked_sub(1)? as u32;
+        for _ in 0..MAX_LITERAL_ANCESTORS {
+            let node = self.nodes.get(index as usize)?;
+            if node.list == LIST_CONTAINER && byte < node.end as usize {
+                return Some(node.start as usize..node.end as usize);
+            }
+            index = node.parent;
+        }
+        None
+    }
+
     pub(super) fn literal_list_member(&self, range: &Range<usize>) -> Option<ListMember> {
         let literal = &self.nodes[self.range_index(range)?];
         let list = u32::from(literal.list);
@@ -278,9 +303,21 @@ impl Structure {
                 // Уходим за всё поддерево, в том числе за составную
                 // обёртку YAML. Если сосед не был разобран как литерал,
                 // его позиция всё равно не даст перескочить через него.
-                let next = self.nodes.partition_point(|node| node.start < item.end);
+                let mut next = self.nodes.partition_point(|node| node.start < item.end);
+                while let Some(node) = self.nodes.get(next)
+                    && node.parent == list
+                    && node.list == LIST_TRIVIA
+                {
+                    next += 1;
+                }
+                let first = self.nodes[list as usize + 1..]
+                    .iter()
+                    .take_while(|node| node.start < container.end)
+                    .find(|node| node.parent == list && node.list != LIST_TRIVIA)?;
                 return Some(ListMember {
                     list_start: container.start,
+                    list_end: container.end,
+                    first_item_start: first.start,
                     item_start: item.start,
                     next_item_start: self
                         .nodes

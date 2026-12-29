@@ -628,37 +628,32 @@ impl VisualLine {
     /// Общая подложка визуальных фрагментов до выделения и текста.
     /// Закреплённые строки и строки вне IME-вставки используют тот же слой.
     pub(super) fn decorate_inline_previews(&self, painter: &Painter, row: Rect) {
-        self.inline_backdrop(painter, row, false);
+        self.inline_backdrop(painter, row, None);
     }
 
-    pub(super) fn list_backdrop(&self, row: Rect) -> Option<(super::color_preview::ListKey, Rect)> {
-        self.folded
-            .as_ref()?
-            .list_backdrop(&self.galley, self.origin(row, 0.), row)
-    }
-
-    fn inline_backdrop(
+    pub(super) fn list_edges(
         &self,
-        painter: &Painter,
-        row: Rect,
-        allow_list: bool,
-    ) -> Option<(super::color_preview::ListKey, Rect)> {
-        self.folded.as_ref()?.decorate_previews(
-            painter,
-            &self.galley,
-            self.origin(row, 0.),
-            row,
-            allow_list,
-        )
+        doc: &PreviewText,
+        literal: &Range<usize>,
+        cell_width: f32,
+    ) -> Option<(f32, f32)> {
+        let visible = self.range();
+        if literal.start < visible.start || literal.end > visible.end {
+            return None;
+        }
+        let x = |byte| self.source_caret_x(byte, doc.line_column(byte).1, cell_width);
+        let (left, right) = (x(literal.start)?, x(literal.end)?);
+        (left < right).then_some((left, right))
     }
 
-    pub(super) fn decorate(
-        &self,
-        painter: &Painter,
-        row: Rect,
-        allow_list: bool,
-    ) -> Option<(super::color_preview::ListKey, Rect)> {
-        let list = self.inline_backdrop(painter, row, allow_list);
+    fn inline_backdrop(&self, painter: &Painter, row: Rect, list: Option<&Range<usize>>) {
+        if let Some(map) = self.folded.as_ref() {
+            map.decorate_previews(painter, &self.galley, self.origin(row, 0.), row, list);
+        }
+    }
+
+    pub(super) fn decorate(&self, painter: &Painter, row: Rect, list: Option<&Range<usize>>) {
+        self.inline_backdrop(painter, row, list);
         if let Some(table) = &self.table {
             table.paint(painter, row, self.layout_inset());
         } else if let Some((_, block, _, _)) = &self.markdown
@@ -666,7 +661,6 @@ impl VisualLine {
         {
             markdown::decorate(painter, *block, row);
         }
-        list
     }
 
     pub(super) fn source_caret_x(

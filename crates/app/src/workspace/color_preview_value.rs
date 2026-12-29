@@ -215,6 +215,17 @@ pub fn literal_list_member(document: &PreviewText, literal: &Range<usize>) -> Op
     }
 }
 
+/// Границы доказанного списка нужны только для видимой группы.
+pub fn literal_list_at(document: &PreviewText, byte: usize) -> Option<Range<usize>> {
+    match document.analysis()? {
+        SyntaxAnalysis::Yaml(analysis) => analysis.literal_list_at(byte),
+        SyntaxAnalysis::Hocon(analysis) => analysis.literal_list_at(byte),
+        SyntaxAnalysis::Json(analysis) => analysis.literal_list_at(byte),
+        SyntaxAnalysis::Toml(analysis) => analysis.literal_list_at(byte),
+        _ => None,
+    }
+}
+
 /// По уже готовой подсветке перебираем только строковые токены видимой
 /// строки. Отдельный шрифт применяется также к обычным строкам, не
 /// только к значениям с цветовыми маркерами.
@@ -407,6 +418,43 @@ mod tests {
         let value = literal_at(&d, point(&d, "&aFirst")).unwrap();
         let projected = d.projected_for_test(Arc::from(d.text.replace("&aFirst", "&aOther")));
         assert!(literal_list_member(&projected, &value.range).is_none());
+    }
+
+    #[test]
+    fn text_list_membership_crosses_comments_and_keeps_empty_items() {
+        for (path, text) in [
+            (
+                "list.yml",
+                "l:\n  - '&aЦвет' # inline\n  # within\n  - ''\n  - 'plain'\nother: 'stop'\n",
+            ),
+            (
+                "list.conf",
+                "l = [\n  \"&aЦвет\", # inline\n  # within\n  \"\",\n  \"plain\"\n]\nother = \"stop\"\n",
+            ),
+        ] {
+            let d = doc(path, text);
+            let member = |line| {
+                let values = line_values(&d, d.line_range(line), true);
+                let [value] = values.as_slice() else {
+                    panic!("ожидался один литерал {path}:{line}");
+                };
+                literal_list_member(&d, &value.range)
+            };
+            let first = member(1).unwrap();
+            let empty = member(3).unwrap();
+            let plain = member(4).unwrap();
+            assert_eq!(first.list_start, plain.list_start, "{path}");
+            assert_eq!(first.next_item_start, Some(empty.item_start), "{path}");
+            assert_eq!(empty.next_item_start, Some(plain.item_start), "{path}");
+            assert_eq!(plain.next_item_start, None, "{path}");
+            let comment = literal_list_at(&d, point(&d, "within")).unwrap();
+            assert_eq!(
+                comment,
+                first.list_start as usize..first.list_end as usize,
+                "{path}"
+            );
+            assert!(member(d.line_index(point(&d, "stop"))).is_none());
+        }
     }
 
     #[test]

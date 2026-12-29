@@ -29,6 +29,8 @@ pub(crate) const MAX_HIGHLIGHTS: usize = 16_384;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListMember {
     pub list_start: u32,
+    pub list_end: u32,
+    pub first_item_start: u32,
     pub item_start: u32,
     pub next_item_start: Option<u32>,
 }
@@ -154,6 +156,11 @@ impl<H, D> Analysis<H, D> {
     /// Ближайший список и реальный следующий сосед непосредственного литерала.
     pub fn literal_list_member(&self, range: &Range<usize>) -> Option<ListMember> {
         self.structure.literal_list_member(range)
+    }
+
+    /// Внутренний доказанный список, содержащий исходную позицию.
+    pub fn literal_list_at(&self, byte: usize) -> Option<Range<usize>> {
+        self.structure.literal_list_at(byte)
     }
 
     /// Подтверждённые границы скаляров для визуальных направляющих,

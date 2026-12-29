@@ -776,3 +776,25 @@ fn inline_layout_maps_clicks_and_restores_original_under_caret() {
         assert_eq!(&*active.document.text, source);
     });
 }
+
+#[test]
+fn long_list_keeps_offscreen_colour_without_retaining_its_rows() {
+    let source = format!(
+        "list = [\n  \"&aЦвет\",\n{}  \"это самый длинный полностью обычный пункт\",
+  \"\"\n]\n",
+        "  \"plain\",\n".repeat(180),
+    );
+    let (_, active) = crate::ui::editor::test_fixture::editor(&source, "list.conf", true);
+    let list = super::super::list_at_line(&active.document, 91).unwrap();
+    let summary = super::prepare_list_summary(&active.document, list, false).unwrap();
+    assert!(summary.has_preview);
+    assert_eq!((summary.first, summary.last), (1, 183));
+    assert_eq!(summary.widest.0, 182);
+    let plain = super::prepare_row(&active.document, 91, false);
+    assert!(plain.values.is_empty() && plain.raw.is_empty() && plain.list.is_some());
+    assert!(
+        super::prepare_row(&active.document, 183, false)
+            .list
+            .is_some()
+    );
+}

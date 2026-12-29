@@ -137,7 +137,6 @@ enum PartKind {
 /// One row only. Keep sparse segments, not the hidden text or one entry per
 /// hidden byte. The Galley owns rendered fragments shared with existing UI.
 pub(super) struct RowMap {
-    list: Option<super::color_preview::ListKey>,
     pub last: usize,
     pub live: bool,
     pub height: f32,
@@ -353,55 +352,32 @@ impl RowMap {
             .filter(|p| matches!(p.kind, PartKind::Placeholder))
             .map(|p| (p.source.clone(), p.glyphs.clone()))
     }
-    pub(super) fn list_backdrop(
-        &self,
-        galley: &Galley,
-        origin: Pos2,
-        row: Rect,
-    ) -> Option<(super::color_preview::ListKey, Rect)> {
-        let list = self.list?;
-        let part = self
-            .parts
-            .iter()
-            .find(|p| matches!(p.kind, PartKind::Preview { .. }))?;
-        let rects = glyph_rects(galley, part.glyphs.clone(), origin);
-        let [mark] = rects.as_slice() else {
-            return None;
-        };
-        Some((list, super::color_preview::list_backdrop::inset(*mark, row)))
-    }
-
     pub(super) fn decorate_previews(
         &self,
         painter: &Painter,
         galley: &Galley,
         origin: Pos2,
         row: Rect,
-        allow_list: bool,
-    ) -> Option<(super::color_preview::ListKey, Rect)> {
+        list: Option<&Range<usize>>,
+    ) {
         use super::color_preview::list_backdrop::{inset, pill, tint};
-        let mut list_mark = None;
         for part in self.parts.iter().filter(|p| {
             matches!(
                 p.kind,
                 PartKind::Preview { .. } | PartKind::GroupedNumber(_)
             )
         }) {
-            let rects = glyph_rects(galley, part.glyphs.clone(), origin);
-            let inset = |mark: Rect| inset(mark, row);
-            if allow_list
-                && let Some(list) = self.list
-                && matches!(part.kind, PartKind::Preview { .. })
-                && let [mark] = rects.as_slice()
+            if matches!(part.kind, PartKind::Preview { .. })
+                && list.is_some_and(|range| {
+                    range.start <= part.source.start && part.source.end <= range.end
+                })
             {
-                list_mark = Some((list, inset(*mark)));
-            } else {
-                for mark in rects {
-                    painter.add(pill(inset(mark), tint()));
-                }
+                continue;
+            }
+            for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
+                painter.add(pill(inset(mark, row), tint()));
             }
         }
-        list_mark
     }
     pub(super) fn paint_previews(&self, painter: &Painter, galley: &Galley, origin: Pos2) {
         for part in &self.parts {
@@ -607,7 +583,6 @@ fn layout_mode(
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let mut map = RowMap {
-        list: None,
         last: projected.last,
         live: live.is_some(),
         height: typography.line_height(),

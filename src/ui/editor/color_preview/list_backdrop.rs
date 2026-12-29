@@ -1,13 +1,17 @@
-//! Один непрерывный контур из подложек доказанных элементов списка.
+//! Одна прямоугольная подложка для соседних элементов доказанного списка.
 
-use eframe::egui::{
-    Color32, CornerRadius, Rect, Shape,
-    epaint::{BandPoint, BandShape, RectShape},
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
 };
+
+use eframe::egui::{Color32, Context, CornerRadius, Id, Rect, Shape, epaint::RectShape};
+use msstudio::editor_engine::Revision;
 
 const INSET: f32 = 2.;
 const RADIUS: u8 = 4;
-pub(in crate::ui::editor) const CAP_HEIGHT: f32 = INSET + RADIUS as f32;
+const CAP_HEIGHT: f32 = INSET + RADIUS as f32;
+const MAX_MEASURED: usize = 16;
 
 pub(in crate::ui::editor) fn inset(mark: Rect, row: Rect) -> Rect {
     mark.with_min_y(row.top() + INSET)
@@ -33,11 +37,12 @@ pub(in crate::ui::editor) fn pill(rect: Rect, tint: Color32) -> Shape {
 }
 
 #[derive(Clone, Copy)]
-struct Mark {
-    line: usize,
-    list: super::ListKey,
-    row: Rect,
-    rect: Rect,
+pub(in crate::ui::editor) struct Mark {
+    pub display: usize,
+    pub list: super::ListKey,
+    pub row: Rect,
+    pub edges: (f32, f32),
+    pub has_preview: bool,
 }
 
 impl Mark {
@@ -45,111 +50,214 @@ impl Mark {
         self.list.revision == next.list.revision
             && self.list.member.list_start == next.list.member.list_start
             && self.list.member.next_item_start == Some(next.list.member.item_start)
-            && self.line + 1 == next.line
-            && self.row.bottom() == next.row.top()
-            && self.rect.left() < next.rect.right()
-            && next.rect.left() < self.rect.right()
     }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::ui::editor) struct Measure {
+    pub first: usize,
+    pub last: usize,
+    pub left: f32,
+    pub right: f32,
+    pub has_preview: bool,
+}
+
+impl Measure {
+    pub(in crate::ui::editor) fn new(
+        index: usize,
+        (left, right): (f32, f32),
+        has_preview: bool,
+    ) -> Self {
+        Self {
+            first: index,
+            last: index,
+            left,
+            right,
+            has_preview,
+        }
+    }
+
+    pub(in crate::ui::editor) fn merge(self, next: Self) -> Self {
+        Self {
+            first: self.first.min(next.first),
+            last: self.last.max(next.last),
+            left: self.left.min(next.left),
+            right: self.right.max(next.right),
+            has_preview: self.has_preview || next.has_preview,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::editor) struct Stamp {
+    pub owner: Id,
+    pub revision: Revision,
+    pub preview_epoch: (u64, u64),
+    pub dpi: u32,
+    pub font: u32,
+    pub folds: usize,
+    pub reveal: Option<(usize, usize)>,
+}
+
+struct Measured {
+    stamp: Stamp,
+    widths: BTreeMap<u32, Option<Measure>>,
+}
+
+pub(in crate::ui::editor) fn measured(
+    ctx: &Context,
+    stamp: Stamp,
+    list: u32,
+    measure: impl FnOnce() -> Option<Measure>,
+) -> Option<Measure> {
+    let cache = ctx.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(Id::unique("list-backdrop-extent"), || {
+            Arc::new(Mutex::new(Measured {
+                stamp,
+                widths: BTreeMap::new(),
+            }))
+        })
+        .clone()
+    });
+    let mut measured = cache.lock().unwrap();
+    if measured.stamp != stamp {
+        measured.stamp = stamp;
+        measured.widths.clear();
+    }
+    if let Some(result) = measured.widths.get(&list) {
+        return *result;
+    }
+    let result = measure();
+    if measured.widths.len() == MAX_MEASURED {
+        measured.widths.clear();
+    }
+    measured.widths.insert(list, result);
+    result
+}
+
+pub(in crate::ui::editor) fn measure_all(
+    key: super::ListKey,
+    doc: &crate::workspace::PreviewText,
+    mut row: impl FnMut(usize) -> Option<(super::ListKey, bool, usize)>,
+    mut edges: impl FnMut(usize, std::ops::Range<usize>) -> Option<(f32, f32)>,
+) -> Option<Measure> {
+    let bounds = key.bounds(doc);
+    if bounds.len() > super::MAX_ROWS {
+        return None;
+    }
+    let mut members = Vec::new();
+    let mut list_previous = None::<super::ListKey>;
+    for physical in bounds {
+        let Some((next, has_preview, display)) = row(physical) else {
+            continue;
+        };
+        if next.member.list_start != key.member.list_start || next.revision != key.revision {
+            continue;
+        }
+        // Не принимаем недоступный, сложный или вложенный элемент за
+        // незаметную щель. В смешанном списке есть только локальные группы.
+        if list_previous
+            .is_some_and(|previous| previous.member.next_item_start != Some(next.member.item_start))
+        {
+            return None;
+        }
+        list_previous = Some(next);
+        members.push((display, next.range(doc, physical), has_preview));
+    }
+    if list_previous?.member.next_item_start.is_some()
+        || !members.iter().any(|&(_, _, has_preview)| has_preview)
+    {
+        return None;
+    }
+    let mut measure = None::<Measure>;
+    for (display, literal, has_preview) in members {
+        let member = Measure::new(display, edges(display, literal)?, has_preview);
+        measure = Some(measure.map_or(member, |prior| prior.merge(member)));
+    }
+    measure
+}
+
+struct Run {
+    first: Mark,
+    last: Mark,
+    width: Measure,
 }
 
 #[derive(Default)]
 pub(in crate::ui::editor) struct Backdrops {
-    run: Vec<Mark>,
+    run: Option<Run>,
     shapes: Vec<Shape>,
 }
 
 impl Backdrops {
     pub(in crate::ui::editor) fn push(
         &mut self,
-        line: usize,
-        row: Rect,
-        list: Option<(super::ListKey, Rect)>,
+        next: Mark,
+        drawn: &std::ops::Range<usize>,
+        clip: Rect,
+        extent: &mut impl FnMut(super::ListKey) -> Option<Measure>,
     ) {
-        let next = list.and_then(|(list, rect)| {
-            rect.is_positive().then_some(Mark {
-                line,
-                list,
-                row,
-                rect,
-            })
-        });
-        if self
-            .run
-            .last()
-            .is_some_and(|last| next.is_none_or(|next| !last.joins(next)))
+        let measure = Measure::new(next.display, next.edges, next.has_preview);
+        if let Some(run) = &mut self.run
+            && run.last.joins(next)
         {
-            self.close_run();
-        }
-        if let Some(next) = next {
-            self.run.push(next);
+            run.last = next;
+            run.width = run.width.merge(measure);
+        } else {
+            self.close(drawn, clip, extent);
+            self.run = Some(Run {
+                first: next,
+                last: next,
+                width: measure,
+            });
         }
     }
 
-    pub(in crate::ui::editor) fn finish(mut self) -> Shape {
-        self.close_run();
+    pub(in crate::ui::editor) fn finish(
+        mut self,
+        drawn: &std::ops::Range<usize>,
+        clip: Rect,
+        extent: &mut impl FnMut(super::ListKey) -> Option<Measure>,
+    ) -> Shape {
+        self.close(drawn, clip, extent);
         Shape::Vec(self.shapes)
     }
 
-    fn close_run(&mut self) {
-        match self.run.as_slice() {
-            [] => return,
-            [only] => self.shapes.push(pill(only.rect, tint())),
-            run => self.shapes.push(band(run, tint()).into()),
-        }
-        self.run.clear();
-    }
-}
-
-fn point(y: f32, left: f32, right: f32) -> BandPoint {
-    // BandShape ориентирован по x; поворот на 90° даёт продольную ось по y.
-    BandPoint::new(y, -right..=-left)
-}
-
-fn cap(points: &mut Vec<BandPoint>, rect: Rect, top: bool) {
-    let radius = f32::from(RADIUS)
-        .min(rect.height() / 2.)
-        .min(rect.width() / 2.);
-    let edge = |step: u8| {
-        let angle = std::f32::consts::FRAC_PI_2 * f32::from(step) / 4.;
-        let dy = radius * (1. - angle.cos());
-        let dx = radius * (1. - angle.sin());
-        let y = if top {
-            rect.top() + dy
-        } else {
-            rect.bottom() - dy
+    fn close(
+        &mut self,
+        drawn: &std::ops::Range<usize>,
+        clip: Rect,
+        extent: &mut impl FnMut(super::ListKey) -> Option<Measure>,
+    ) {
+        let Some(run) = self.run.take() else {
+            return;
         };
-        point(y, rect.left() + dx, rect.right() - dx)
-    };
-    if top {
-        points.extend((0..=4).map(edge));
-    } else {
-        points.extend((0..=4).rev().map(edge));
-    }
-}
-
-fn band(run: &[Mark], tint: Color32) -> BandShape {
-    let mut points = Vec::with_capacity(run.len() * 3 + 7);
-    cap(&mut points, run[0].rect, true);
-    for [above, below] in run.array_windows() {
-        let a = above.rect;
-        let b = below.rect;
-        // Соединяем только общую ширину в прежних вертикальных полях:
-        // фон длинного значения не растекается под кавычки короткого.
-        points.push(point(a.bottom(), a.left(), a.right()));
-        points.push(point(
-            above.row.bottom(),
-            a.left().max(b.left()),
-            a.right().min(b.right()),
+        let measured = extent(run.first.list).map_or(run.width, |extra| run.width.merge(extra));
+        if !measured.has_preview {
+            return;
+        }
+        let top = run.first.row.top() + INSET;
+        let bottom = run.last.row.bottom() - INSET;
+        // Кромка за границей viewport не превращается в видимый угол
+        // посреди списка. Координаты мыши по-прежнему принадлежат строкам.
+        let top = if measured.first < drawn.start && run.first.display == drawn.start {
+            top.min(clip.top() - CAP_HEIGHT)
+        } else {
+            top
+        };
+        let bottom = if measured.last >= drawn.end && run.last.display + 1 == drawn.end {
+            bottom.max(clip.bottom() + CAP_HEIGHT)
+        } else {
+            bottom
+        };
+        self.shapes.push(pill(
+            Rect::from_min_max(
+                eframe::egui::pos2(run.first.row.left() + measured.left, top),
+                eframe::egui::pos2(run.first.row.left() + measured.right, bottom),
+            ),
+            tint(),
         ));
-        points.push(point(b.top(), b.left(), b.right()));
     }
-    cap(
-        &mut points,
-        run.last().expect("непустая группа").rect,
-        false,
-    );
-    BandShape::filled(points, tint)
-        .with_angle_and_pivot(std::f32::consts::FRAC_PI_2, eframe::egui::Pos2::ZERO)
 }
 
 #[cfg(test)]
@@ -159,112 +267,83 @@ mod tests {
     use msstudio::editor_engine::EditorBuffer;
     use msstudio_app::workspace::color_preview_value::ListMember;
 
-    fn mark(line: usize, list: u32, left: f32, right: f32, gap: f32) -> Mark {
-        let y = line as f32 * 20.25 + gap;
-        let row = Rect::from_min_max(pos2(0., y), pos2(300., y + 20.25));
+    fn mark(revision: Revision, line: usize, list_start: u32, right: f32, format: bool) -> Mark {
+        let y = line as f32 * 20.25;
         Mark {
-            line,
+            display: line,
             list: super::super::ListKey {
-                revision: EditorBuffer::new_read_only(String::new())
-                    .unwrap()
-                    .revision(),
+                revision,
                 member: ListMember {
-                    list_start: list,
+                    list_start,
+                    list_end: 200,
+                    first_item_start: 0,
                     item_start: line as u32 * 10,
                     next_item_start: Some((line as u32 + 1) * 10),
                 },
+                literal: [2, 4],
             },
-            row,
-            rect: inset(
-                Rect::from_min_max(pos2(left, y), pos2(right, y + 20.25)),
-                row,
-            ),
+            row: Rect::from_min_max(pos2(0., y), pos2(300., y + 20.25)),
+            edges: (18., right),
+            has_preview: format,
         }
-    }
-
-    fn backdrop(marks: &[Mark]) -> Vec<Shape> {
-        let mut backdrops = Backdrops::default();
-        for m in marks {
-            backdrops.push(m.line, m.row, Some((m.list, m.rect)));
-        }
-        let Shape::Vec(shapes) = backdrops.finish() else {
-            panic!("слой подложек")
-        };
-        shapes
     }
 
     #[test]
-    fn list_backdrop_meets_at_shared_width_without_interior_aa_seams() {
-        let a = mark(0, 7, 18., 180., 0.);
-        let mut b = mark(1, 7, 32., 90., 0.);
-        let mut c = mark(2, 7, 30., 210., 0.);
-        b.list.revision = a.list.revision;
-        c.list.revision = a.list.revision;
-        let layer = backdrop(&[a, b, c]);
-        let [Shape::Band(shape)] = layer.as_slice() else {
-            panic!("ожидался один контур")
-        };
-        assert_eq!(shape.points[0].x, a.rect.top());
-        assert_eq!(shape.points.last().unwrap().x, c.rect.bottom());
-        assert!(shape.points.windows(2).all(|p| p[0].x < p[1].x));
-
-        for mark in [a, b] {
-            let join = shape
-                .points
-                .iter()
-                .find(|p| p.x == mark.row.bottom())
-                .unwrap();
-            assert_eq!(join.y.min, -90.);
-            assert_eq!(join.y.max, -32.);
+    fn list_backdrop_is_one_rectangle_including_plain_and_empty_rows() {
+        let revision = EditorBuffer::new_read_only(String::new())
+            .unwrap()
+            .revision();
+        let marks = [
+            mark(revision, 0, 7, 180., true),
+            mark(revision, 1, 7, 22., false),
+            mark(revision, 2, 7, 210., false),
+        ];
+        let drawn = 0..3;
+        let clip = Rect::from_min_max(pos2(0., 0.), pos2(300., 200.));
+        let mut layer = Backdrops::default();
+        for mark in marks {
+            layer.push(mark, &drawn, clip, &mut |_| None);
         }
-        let mut mesh = eframe::egui::epaint::Mesh::default();
-        let mut tessellator =
-            eframe::egui::epaint::Tessellator::new(1.5, Default::default(), [64, 64], Vec::new());
-        tessellator.tessellate_band(shape, &mut mesh);
-        assert!(mesh.is_valid() && !mesh.indices.is_empty());
-        // В точке соединения есть геометрия только общего контура,
-        // а не прозрачные кромки двух независимых прямоугольников.
-        assert!(mesh.vertices.iter().all(|v| {
-            v.color != Color32::TRANSPARENT
-                || (v.pos.x - 60.).abs() > 5.
-                || [a.row.bottom(), b.row.bottom()]
-                    .iter()
-                    .all(|y| (v.pos.y - y).abs() > 1.)
-        }));
+        let Shape::Vec(shapes) = layer.finish(&drawn, clip, &mut |_| None) else {
+            panic!("ожидался слой");
+        };
+        let [Shape::Rect(rect)] = shapes.as_slice() else {
+            panic!("ожидался ровно один прямоугольник");
+        };
+        assert_eq!(rect.rect.min, pos2(18., 2.));
+        assert_eq!(rect.rect.max, pos2(210., marks[2].row.bottom() - 2.));
     }
 
     #[test]
-    fn list_backdrop_splits_different_owners_revisions_or_unrendered_neighbors() {
-        let a = mark(0, 7, 18., 180., 0.);
-        let mut b = mark(1, 7, 32., 90., 0.);
-        assert!(matches!(
-            backdrop(&[a, b]).as_slice(),
-            [Shape::Rect(_), Shape::Rect(_)]
-        ));
-        b.list.revision = a.list.revision;
-        assert!(matches!(backdrop(&[a, b]).as_slice(), [Shape::Band(_)]));
-        b.list.member.list_start = 8;
-        assert!(matches!(
-            backdrop(&[a, b]).as_slice(),
-            [Shape::Rect(_), Shape::Rect(_)]
-        ));
-        b.list.member.list_start = 7;
-        b.list.member.item_start += 1;
-        assert!(matches!(
-            backdrop(&[a, b]).as_slice(),
-            [Shape::Rect(_), Shape::Rect(_)]
-        ));
-        b.list.member.item_start -= 1;
-        b.line += 1;
-        assert!(matches!(
-            backdrop(&[a, b]).as_slice(),
-            [Shape::Rect(_), Shape::Rect(_)]
-        ));
-        b.line -= 1;
-        b.row = b.row.translate(eframe::egui::vec2(0., 4.));
-        assert!(matches!(
-            backdrop(&[a, b]).as_slice(),
-            [Shape::Rect(_), Shape::Rect(_)]
-        ));
+    fn list_backdrop_through_viewport_keeps_widest_member_and_offscreen_color() {
+        let revision = EditorBuffer::new_read_only(String::new())
+            .unwrap()
+            .revision();
+        let marks = [
+            mark(revision, 2, 7, 140., false),
+            mark(revision, 3, 7, 100., false),
+            mark(revision, 4, 8, 205., false),
+        ];
+        let drawn = 2..4;
+        let clip = Rect::from_min_max(pos2(0., 40.5), pos2(300., 81.));
+        let mut full = |key: super::super::ListKey| {
+            (key.member.list_start == 7).then_some(
+                Measure::new(0, (17., 50.), true).merge(Measure::new(9, (18., 250.), false)),
+            )
+        };
+        let mut layer = Backdrops::default();
+        for mark in marks {
+            layer.push(mark, &drawn, clip, &mut full);
+        }
+        let Shape::Vec(shapes) = layer.finish(&drawn, clip, &mut full) else {
+            panic!("ожидался слой");
+        };
+        let [Shape::Rect(rect)] = shapes.as_slice() else {
+            panic!("другой список без цветов не должен получить фон");
+        };
+        assert_eq!(rect.rect.left(), 17.);
+        assert_eq!(rect.rect.right(), 250.);
+        assert!(rect.rect.top() < clip.top());
+        assert!(rect.rect.bottom() > clip.bottom());
     }
 }

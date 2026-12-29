@@ -450,14 +450,91 @@ impl Studio {
             } else {
                 Sense::click()
             };
-            let painter = content.painter();
+            let painter = content.painter().clone();
             // Общий фон списка проходит через несколько строк. Кладём его
             // поверх активной строки, но под поиском, выделением и текстом.
             let active_line_layer = painter.add(eframe::egui::Shape::Noop);
             let list_layer = painter.add(eframe::egui::Shape::Noop);
             let mut list_backdrops = color_preview::list_backdrop::Backdrops::default();
-            let first_row = rows.start;
             let drawn = rows.clone();
+            let list_clip = painter.clip_rect();
+            let list_epoch = color_preview::list_epoch(content.ctx());
+            let mut list_extent = |key: color_preview::ListKey| {
+                use color_preview::list_backdrop::{Stamp, measure_all, measured};
+                let bounds = key.bounds(&active.document);
+                // Целиком видимый список уже измерен его обычными строками.
+                if drawn.contains(&folding::visual(active, bounds.start))
+                    && drawn.contains(&folding::visual(active, bounds.end - 1))
+                {
+                    return None;
+                }
+                let caret = active.editor_buffer.as_ref()?.primary;
+                let stamp = Stamp {
+                    owner,
+                    revision: active.editor_buffer.as_ref()?.revision,
+                    preview_epoch: list_epoch,
+                    dpi: painter.ctx().pixels_per_point().to_bits(),
+                    font: typography.factor().to_bits(),
+                    folds: folding::projection(active)
+                        .map_or(0, |projection| std::sync::Arc::as_ptr(projection) as usize),
+                    reveal: (editor_focused
+                        && (bounds.contains(&active.document.line_index(caret.head))
+                            || bounds.contains(&active.document.line_index(caret.anchor))))
+                    .then_some((caret.head, caret.anchor)),
+                };
+                measured(painter.ctx(), stamp, key.member.list_start, || {
+                    let fallback = || {
+                        let summary = color_preview::list_summary(painter.ctx(), key)?;
+                        let raw_edges = |(physical, [start, end]): (usize, [u16; 2])| {
+                            let line = viewport::VisualLine::layout_source(
+                                &painter,
+                                &active.document,
+                                physical,
+                                None,
+                                &palette.editor,
+                                false,
+                                false,
+                            );
+                            let base = active.document.line_range(physical).start;
+                            line.list_edges(
+                                &active.document,
+                                &(base + usize::from(start)..base + usize::from(end)),
+                                cell_width,
+                            )
+                        };
+                        use color_preview::list_backdrop::Measure;
+                        Some(Measure {
+                            first: folding::visual(active, summary.first),
+                            last: folding::visual(active, summary.last),
+                            left: raw_edges(summary.left)?.0,
+                            right: raw_edges(summary.widest)?.1,
+                            has_preview: summary.has_preview,
+                        })
+                    };
+                    measure_all(
+                        key,
+                        &active.document,
+                        |physical| {
+                            let display = folding::visual(active, physical);
+                            if folding::physical(active, display) != physical {
+                                return None;
+                            }
+                            let (key, has_preview) =
+                                color_preview::list_row(painter.ctx(), active, physical)?;
+                            Some((key, has_preview, display))
+                        },
+                        |display, literal| {
+                            let line = layout_line(
+                                &painter,
+                                display,
+                                (display == caret_row).then_some(column),
+                            );
+                            line.list_edges(&active.document, &literal, cell_width)
+                        },
+                    )
+                    .or_else(fallback)
+                })
+            };
             for index in rows {
                 let physical = folding::physical(active, index);
                 let visual = layout_line(
@@ -508,29 +585,29 @@ impl Studio {
                     }
                     gutter.highlight(row);
                 }
-                let list = visual.decorate(painter, row, true);
-                // За верхней границей viewport берём один уже измеримый
-                // соседний ряд. Иначе при прокрутке посреди списка появится
-                // ложный закруглённый край на первом видимом элементе.
-                if list.is_some()
-                    && index == first_row
-                    && lens.is_none()
-                    && row.top() + color_preview::list_backdrop::CAP_HEIGHT
-                        >= painter.clip_rect().top()
-                    && let Some(previous) = index.checked_sub(1)
-                {
-                    let before =
-                        layout_line(painter, previous, (previous == caret_row).then_some(column));
-                    let before_row = row
-                        .with_min_y(row.top() - before.height())
-                        .with_max_y(row.top());
-                    list_backdrops.push(
-                        folding::physical(active, previous),
-                        before_row,
-                        before.list_backdrop(before_row),
-                    );
+                let list = (visual.last_source_row(physical) == physical)
+                    .then(|| color_preview::list_row(painter.ctx(), active, physical))
+                    .flatten();
+                let mut literal = None;
+                if let Some((key, has_preview)) = list {
+                    let range = key.range(&active.document, physical);
+                    if let Some(edges) = visual.list_edges(&active.document, &range, cell_width) {
+                        list_backdrops.push(
+                            color_preview::list_backdrop::Mark {
+                                display: index,
+                                list: key,
+                                row,
+                                edges,
+                                has_preview,
+                            },
+                            &drawn,
+                            list_clip,
+                            &mut list_extent,
+                        );
+                        literal = Some(range);
+                    }
                 }
-                list_backdrops.push(physical, row, list);
+                visual.decorate(painter, row, literal.as_ref());
                 gutter.number(physical + 1, row.center().y, active_row);
                 let number_response = ui.interact(
                     sticky_layout.clip(gutter.hit_rect(row)),
@@ -873,7 +950,10 @@ impl Studio {
                     gutter.diagnostic(row.center().y);
                 }
             }
-            content.painter().set(list_layer, list_backdrops.finish());
+            content.painter().set(
+                list_layer,
+                list_backdrops.finish(&drawn, list_clip, &mut list_extent),
+            );
             if let Some(surface) = &editor_surface {
                 surface.finish_selection(
                     content,

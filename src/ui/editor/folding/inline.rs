@@ -106,7 +106,6 @@ impl Composer<'_> {
 
 fn row_map(physical: usize, range: Range<usize>, typography: Typography) -> RowMap {
     RowMap {
-        list: None,
         last: physical,
         live: false,
         height: typography.line_height(),
@@ -225,7 +224,6 @@ pub(super) fn row(
     composer.source(&original, range.start, cursor..range.end, reveal, grouped);
     // Только существующий цветовой inlay может иметь нестандартную высоту.
     if colour_projected {
-        map.list = cached.and_then(|(row, _)| row.list);
         for section in &mut job.sections {
             section.format.valign = eframe::egui::Align::Center;
         }

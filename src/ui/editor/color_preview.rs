@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
 use msstudio::{minecraft_fonts::render::PreviewFallback, text_colors::Span};
-use msstudio_app::workspace::color_preview_value::{ListMember, SourceBoundary};
+use msstudio_app::workspace::color_preview_value::{ListMember, SourceBoundary, literal_list_at};
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -26,7 +26,7 @@ const CONFIG: &str = "color-preview-config";
 const CACHE: &str = "color-preview-rows";
 const REQUEST: &str = "color-preview-request";
 const CUSTOM_FONT: &str = "msstudio-color-preview-custom";
-const MAX_ROWS: usize = 128;
+pub(super) const MAX_ROWS: usize = 128;
 const MAX_ROW_BYTES: usize = 8192;
 const MAX_BITMAP_BYTES: usize = 4_000_000;
 
@@ -54,7 +54,24 @@ struct Batch {
     rows: BTreeSet<usize>,
     visible: BTreeSet<usize>,
     bitmap_budget: usize,
+    long_lists: Vec<LongList>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LongList {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ListSummary {
+    pub first: usize,
+    pub last: usize,
+    pub left: (usize, [u16; 2]),
+    pub widest: (usize, [u16; 2]),
+    pub has_preview: bool,
+}
+
 struct Styled {
     text: String,
     spans: Vec<Span>,
@@ -83,7 +100,20 @@ pub(super) struct Value {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListKey {
     revision: msstudio::editor_engine::Revision,
-    member: ListMember,
+    pub(super) member: ListMember,
+    literal: [u16; 2],
+}
+
+impl ListKey {
+    pub(super) fn bounds(self, doc: &PreviewText) -> Range<usize> {
+        doc.line_index(self.member.list_start as usize)
+            ..doc.line_index(self.member.list_end.saturating_sub(1) as usize) + 1
+    }
+
+    pub(super) fn range(self, doc: &PreviewText, line: usize) -> Range<usize> {
+        let start = doc.line_range(line).start;
+        start + self.literal[0] as usize..start + self.literal[1] as usize
+    }
 }
 
 pub(super) struct Row {
@@ -189,12 +219,64 @@ fn candidate(c: FrameConfig, active: &EditorDocument, physical: usize) -> bool {
         && (c.include_plain || raw.contains(['&', '§', '<', '#', '\\']))
 }
 
+fn list_at_line(document: &PreviewText, physical: usize) -> Option<LongList> {
+    let line = document.line_range(physical);
+    let source = &document.text[line.clone()];
+    let first = line.end - source.trim_start().len();
+    let list = literal_list_at(document, first)?;
+    Some(LongList {
+        start: list.start,
+        end: list.end,
+    })
+}
+
+impl LongList {
+    fn lines(self, doc: &PreviewText) -> Range<usize> {
+        doc.line_index(self.start)..doc.line_index(self.end - 1) + 1
+    }
+}
+
+// Документы не растеризуются целиком: только короткий список в пределах
+// уже действующего бюджета видимых строк. Видимый текст всегда приоритетен.
+fn preview_rows(
+    c: FrameConfig,
+    active: &EditorDocument,
+    physical: impl Iterator<Item = usize>,
+    cache: &Cache,
+) -> (BTreeSet<usize>, Vec<LongList>) {
+    let mut visible = BTreeSet::new();
+    let mut lists = BTreeSet::new();
+    for row in physical {
+        let list = list_at_line(&active.document, row);
+        if list.is_some() || candidate(c, active, row) || cache.pending_list(row) {
+            visible.insert(row);
+            lists.extend(list);
+            if visible.len() == MAX_ROWS {
+                break;
+            }
+        }
+    }
+    let mut long_lists = Vec::new();
+    for list in lists {
+        let lines = list.lines(&active.document);
+        if lines.len() <= MAX_ROWS
+            && visible.len() + lines.clone().filter(|line| !visible.contains(line)).count()
+                <= MAX_ROWS
+        {
+            visible.extend(lines);
+        } else if !cache.summarized(list) {
+            long_lists.push(list);
+        }
+    }
+    (visible, long_lists)
+}
+
 // Один набор кандидатов на viewport: с включённым предпросмотром
 // первый показ получает их вместе, прокрутка готовит только новые строки.
 pub(super) fn prepare_visible(
     ctx: &Context,
     active: &EditorDocument,
-    physical_rows: impl Iterator<Item = usize> + Clone,
+    physical_rows: impl Iterator<Item = usize>,
 ) -> bool {
     let c = config(ctx);
     if !c.enabled || !supported(active) {
@@ -211,16 +293,15 @@ pub(super) fn prepare_visible(
             return true;
         }
         let opening = cache.opening(frame);
-        let rows = physical_rows
-            .filter(|&row| candidate(c, active, row))
-            .take(MAX_ROWS);
-        if rows.clone().next().is_some() {
+        let (visible, long_lists) = preview_rows(c, active, physical_rows, &cache);
+        if !visible.is_empty() {
             let analyzed = active.document.analysis().is_some();
             if c.resources_pending || (!analyzed && c.analysis_pending == Some(owner)) {
                 return !opening;
             }
-            if analyzed && rows.clone().any(|row| !cache.confirmed(row)) {
-                let visible: BTreeSet<_> = rows.collect();
+            if analyzed
+                && (!long_lists.is_empty() || visible.iter().any(|&row| !cache.confirmed(row)))
+            {
                 // Первый пакет атомарно заменяет частично готовый экран,
                 // следующие сохраняют готовый растр той же видимой области.
                 let (rows, bitmap_budget) = if opening {
@@ -246,6 +327,7 @@ pub(super) fn prepare_visible(
                         rows,
                         visible,
                         bitmap_budget,
+                        long_lists,
                     },
                 );
                 return !opening;
@@ -285,10 +367,20 @@ fn accepts_batch(ctx: &Context, batch: &Batch) -> bool {
         })
 }
 
-fn publish(ctx: &Context, batch: &Batch, rows: Vec<(usize, Row)>) {
+fn publish(
+    ctx: &Context,
+    batch: &Batch,
+    rows: Vec<(usize, Row)>,
+    summaries: Vec<(u32, Option<ListSummary>)>,
+) {
     let visible = ctx
         .data(|d| d.get_temp::<SharedCache>(Id::unique(CACHE)))
-        .is_some_and(|cache| cache.lock().unwrap().publish(batch, rows));
+        .is_some_and(|cache| {
+            cache
+                .lock()
+                .unwrap()
+                .publish_with_summaries(batch, rows, summaries)
+        });
     if visible {
         ctx.request_repaint();
     }
@@ -311,6 +403,35 @@ pub(super) fn row(
         }
         cache.row(physical, active.document.line(physical))
     })
+}
+
+pub(super) fn list_epoch(ctx: &Context) -> (u64, u64) {
+    ctx.data(|d| {
+        let c = d
+            .get_temp::<FrameConfig>(Id::unique(CONFIG))
+            .unwrap_or_default();
+        let epoch = d
+            .get_temp::<SharedCache>(Id::unique(CACHE))
+            .map_or(0, |cache| cache.lock().unwrap().extent_epoch);
+        (c.generation, epoch)
+    })
+}
+
+pub(super) fn list_summary(ctx: &Context, key: ListKey) -> Option<ListSummary> {
+    ctx.data(|d| {
+        let cache = d.get_temp::<SharedCache>(Id::unique(CACHE))?;
+        let cache = cache.lock().unwrap();
+        cache.summary(key)
+    })
+}
+
+pub(super) fn list_row(
+    ctx: &Context,
+    active: &EditorDocument,
+    physical: usize,
+) -> Option<(ListKey, bool)> {
+    let (row, _) = row(ctx, active, physical)?;
+    Some((row.list?, !row.values.is_empty()))
 }
 
 impl Row {
