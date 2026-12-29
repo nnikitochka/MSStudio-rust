@@ -306,9 +306,6 @@ impl Workspace {
                         Some(id)
                     } else {
                         if indexed.is_none() {
-                            if *disk_kind == DiskKind::Hocon {
-                                index.hocon.push(id);
-                            }
                             self.retained_files.remove(&id);
                             self.files.remove(&id);
                         }
@@ -501,9 +498,6 @@ impl Workspace {
                 Some(id) => {
                     complete = false;
                     if indexed.is_none() {
-                        if *disk_kind == DiskKind::Hocon {
-                            index.hocon.push(id);
-                        }
                         self.retained_files.remove(&id);
                         self.files.remove(&id);
                     }
