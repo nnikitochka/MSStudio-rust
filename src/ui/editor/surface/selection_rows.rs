@@ -3,17 +3,17 @@
 
 use std::ops::Range;
 
-use eframe::egui::{Color32, Pos2, Rect, Shape, Ui, layers::ShapeIdx, vec2};
+use eframe::egui::{Color32, Pos2, Rect, Shape, Ui, layers::ShapeIdx};
 
-use crate::{theme::EditorPalette, workspace::PreviewText};
+use crate::workspace::PreviewText;
 
 use super::super::{selection, viewport::VisualLine};
 
 pub(super) struct Fill {
     index: usize,
-    row: Rect,
     rect: Rect,
     shape: ShapeIdx,
+    row_left: f32,
 }
 
 pub(super) fn bounds(
@@ -80,104 +80,90 @@ pub(super) fn contains(
     if !row.contains(position) {
         return false;
     }
-    if visual.is_mapped() {
+    if visual.is_markdown() {
         mapped_bounds(document, selected, visual, origin, index, cell_width)
             .iter()
             .any(|rect| rect.contains(position))
     } else {
-        bounds(document, selected, visual, (origin, row), index, cell_width)
+        band(document, selected, visual, (origin, row), index, cell_width)
             .is_some_and(|rect| rect.contains(position))
     }
 }
 
+/// В неразрывной строке проекция исходного диапазона непрерывна:
+/// скрытые коды и свёрнутые фрагменты уже учтены в карте. Берём X
+/// из неё, а Y из размещённой строки, включая выбранный перевод строки.
+pub(super) fn band(
+    document: &PreviewText,
+    selected: &Range<usize>,
+    visual: &VisualLine,
+    (origin, row): (Pos2, Rect),
+    index: usize,
+    cell_width: f32,
+) -> Option<Rect> {
+    if visual.is_markdown() {
+        return None;
+    }
+    if !visual.is_mapped() {
+        return bounds(document, selected, visual, (origin, row), index, cell_width);
+    }
+    mapped_bounds(document, selected, visual, origin, index, cell_width)
+        .into_iter()
+        .reduce(Rect::union)
+        .map(|glyphs| Rect::from_x_y_ranges(glyphs.x_range(), row.y_range()))
+        .filter(Rect::is_positive)
+}
+
 impl Fill {
-    pub(super) fn reserve(
-        ui: &Ui,
-        document: &PreviewText,
-        selected: &Range<usize>,
-        visual: &VisualLine,
-        geometry: (Pos2, Rect),
-        index: usize,
-        cell_width: f32,
-    ) -> Option<Self> {
-        let rect = bounds(document, selected, visual, geometry, index, cell_width)?;
-        Some(Self {
+    pub(super) fn reserve(ui: &Ui, index: usize, rect: Rect, row_left: f32) -> Self {
+        Self {
             index,
-            row: geometry.1,
             rect,
             shape: ui.painter().add(Shape::Noop),
-        })
+            row_left,
+        }
     }
 
     pub(super) fn draw(
         rows: &[Self],
         ui: &Ui,
-        document: &PreviewText,
-        selected: &Range<usize>,
-        cell_width: f32,
-        palette: &EditorPalette,
         color: Color32,
+        outside: impl Fn(usize, Rect, bool) -> Option<Rect>,
     ) {
         let painter = ui.painter();
-        let line_height =
-            super::super::typography::Typography::from_context(ui.ctx()).line_height();
-        if rows.is_empty() {
-            return;
-        }
-        let outside = |index: usize, row: Rect| {
-            if index >= document.line_count() {
-                return None;
-            }
-            let line = document.line_range(index);
-            if selected.start > line.end || selected.end <= line.start {
-                return None;
-            }
-            let visual = VisualLine::layout(painter, document, index, None, palette, false);
-            bounds(
-                document,
-                selected,
-                &visual,
-                (visual.origin(row, cell_width), row),
-                index,
-                cell_width,
-            )
+        let pixels_per_point = ui.pixels_per_point();
+        let same_edge = |upper: Rect, lower: Rect| {
+            (upper.bottom() * pixels_per_point).round() == (lower.top() * pixels_per_point).round()
         };
         for (i, current) in rows.iter().enumerate() {
+            let row = || current.rect.with_min_x(current.row_left);
             let previous = i
                 .checked_sub(1)
                 .and_then(|i| rows.get(i))
-                .filter(|other| other.index + 1 == current.index);
-            let next = rows
-                .get(i + 1)
-                .filter(|other| other.index == current.index + 1);
-            // У шва одна и та же абсолютная координата следующего
-            // размещённого ряда; не складываем округлённые высоты.
-            let rect = next.map_or(current.rect, |other| {
-                current.rect.with_max_y(other.rect.top())
-            });
-            let above = previous
-                .map(|other| other.rect.with_max_y(rect.top()))
+                .filter(|other| other.index + 1 == current.index)
+                .map(|other| other.rect)
                 .or_else(|| {
                     (i == 0)
                         .then(|| current.index.checked_sub(1))
                         .flatten()
-                        .and_then(|index| {
-                            outside(index, current.row.translate(vec2(0., -line_height)))
-                        })
-                        .map(|r| r.with_max_y(rect.top()))
-                });
-            let below = next.map(|other| other.rect).or_else(|| {
-                (i + 1 == rows.len())
-                    .then(|| {
-                        outside(
-                            current.index + 1,
-                            current.row.translate(vec2(0., line_height)),
-                        )
-                    })
-                    .flatten()
-            });
-            let mesh =
-                selection::rounded_row_mesh(rect, above, below, color, ui.pixels_per_point());
+                        .and_then(|index| outside(index, row(), true))
+                })
+                .filter(|&rect| same_edge(rect, current.rect));
+            let next = rows
+                .get(i + 1)
+                .filter(|other| other.index == current.index + 1)
+                .map(|other| other.rect)
+                .or_else(|| {
+                    (i + 1 == rows.len())
+                        .then(|| outside(current.index + 1, row(), false))
+                        .flatten()
+                })
+                .filter(|&rect| same_edge(current.rect, rect));
+
+            // У соседних полос одна физическая граница; не растягиваем
+            // выделение через отдельный ряд подсказки или пропуск.
+            let rect = next.map_or(current.rect, |other| current.rect.with_max_y(other.top()));
+            let mesh = selection::rounded_row_mesh(rect, previous, next, color, pixels_per_point);
             painter.set(current.shape, Shape::mesh(mesh));
         }
     }
@@ -190,6 +176,145 @@ mod tests {
     use crate::{localization::Localization, theme::ISLAND_DARK, ui::Studio};
     use eframe::egui::{Context, RawInput, ViewportId, pos2, vec2};
     use std::path::Path;
+
+    #[test]
+    fn plain_mapped_and_inlay_seams_respect_placed_rows() {
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let doc = PreviewText::for_path(
+            r#"plain = "ключ"
+amount = 1234567
+next = true"#
+                .into(),
+            Path::new("x.conf"),
+        );
+        let palette = &ISLAND_DARK.editor;
+        let selected = 0..doc.text.len();
+        let placed =
+            [51.2, 73.2, 117.2].map(|y| Rect::from_min_size(pos2(15.2, y), vec2(500., 22.)));
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.25);
+        let output = ctx.run_headless_ui(input, |ui| {
+            let cell = 8.;
+            let painter = ui.painter();
+            let raw = VisualLine::layout(painter, &doc, 1, None, palette, false);
+            let projected =
+                super::super::super::folding::grouped_line(painter, &doc, 1, &raw.galley.job)
+                    .expect("число отображается через карту строки");
+            assert!(projected.galley.text().ends_with("1,234,567"));
+            let top = VisualLine::layout(painter, &doc, 0, None, palette, false);
+            let bottom = VisualLine::layout(painter, &doc, 2, None, palette, false);
+            let rows = [top, projected, bottom]
+                .iter()
+                .zip(placed)
+                .enumerate()
+                .map(|(index, (visual, row))| {
+                    let origin = visual.origin(row, cell);
+                    let rect = band(&doc, &selected, visual, (origin, row), index, cell).unwrap();
+                    assert_eq!(rect.y_range(), row.y_range());
+                    assert!(contains(
+                        &doc,
+                        &selected,
+                        visual,
+                        (origin, row),
+                        index,
+                        cell,
+                        pos2(rect.center().x, row.top()),
+                    ));
+                    if index == 1 {
+                        assert!(
+                            (rect.right() - (origin.x + visual.galley.size().x + cell)).abs()
+                                < 0.001
+                        );
+                        let lf = doc.line_range(index).end;
+                        let lf_rect =
+                            band(&doc, &(lf..lf + 1), visual, (origin, row), index, cell).unwrap();
+                        assert!((lf_rect.width() - cell).abs() < 0.001);
+                    }
+                    Fill::reserve(ui, index, rect, row.left())
+                })
+                .collect::<Vec<_>>();
+            Fill::draw(&rows, ui, Color32::BLUE, |_, _, _| None);
+        });
+        let meshes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                Shape::Mesh(mesh) if !mesh.is_empty() => Some(mesh),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 3);
+
+        // Даже на дробном масштабе шов обычной и проецируемой строк
+        // делит одну непрерывную непрозрачную полосу.
+        let at_y = |i: usize, y: f32| {
+            meshes[i]
+                .vertices
+                .iter()
+                .filter(|v| v.pos.y == y && v.color == Color32::BLUE)
+                .map(|v| v.pos.x)
+                .collect::<Vec<_>>()
+        };
+        let above = at_y(0, placed[1].top());
+        let below = at_y(1, placed[1].top());
+        assert_eq!(above.len(), 2);
+        assert_eq!(below.len(), 2);
+        assert_eq!(above[0], below[0]);
+        assert!(above[1].min(below[1]) > above[0]);
+
+        // Виртуальная подсказка между вторым и третьим рядами не
+        // становится выделенной строкой, даже когда выбор продолжается.
+        assert_eq!(meshes[1].calc_bounds().bottom(), placed[1].bottom());
+        assert_eq!(meshes[2].calc_bounds().top(), placed[2].top());
+        assert!(at_y(1, placed[1].bottom())[0] > below[0]);
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn selected_lf_after_collapsed_range_belongs_to_last_source_row() {
+        use super::super::super::{folding, test_fixture};
+        let ctx = Context::default();
+        let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        let (mut workspace, mut active) =
+            test_fixture::editor("items:\n  - first\n  - second\nnext: true", "x.yml", true);
+        let view = workspace.editor_folding(active.id).unwrap();
+        assert!(workspace.toggle_editor_fold(
+            active.id,
+            active.epoch,
+            active.generation,
+            view.revision,
+            view.index.token(),
+            0
+        ));
+        active.folding = workspace.editor_folding(active.id);
+        let output = ctx.run_headless_ui(RawInput::default(), |ui| {
+            let doc = &active.document;
+            let visual = folding::layout(
+                ui.painter(),
+                &active,
+                0,
+                None,
+                None,
+                &ISLAND_DARK.editor,
+                Localization::russian(),
+            );
+            let tail = visual.last_source_row(0);
+            assert_eq!(tail, 2);
+            let row = Rect::from_min_size(Pos2::ZERO, vec2(500., visual.height()));
+            let cell = 8.;
+            let origin = visual.origin(row, cell);
+            let end = doc.line_range(tail).end;
+            let rect = band(doc, &(end..end + 1), &visual, (origin, row), 0, cell).unwrap();
+            assert!((rect.width() - cell).abs() < 0.001);
+            assert_eq!(rect.y_range(), row.y_range());
+        });
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn visible_rows_share_geometry_and_lf_uses_one_cell_at_125_percent() {
@@ -211,15 +336,15 @@ mod tests {
                     Rect::from_min_size(pos2(15.2, 51.2 + index as f32 * 22.), vec2(500., 22.));
                 let visual =
                     VisualLine::layout(ui.painter(), &doc, index, None, &ISLAND_DARK.editor, false);
-                let fill = Fill::reserve(
-                    ui,
+                let fill = band(
                     &doc,
                     &selected,
                     &visual,
                     (visual.origin(row, cell), row),
                     index,
                     cell,
-                );
+                )
+                .map(|rect| Fill::reserve(ui, index, rect, row.left()));
                 if index == 0 || index == 2 {
                     assert!((fill.as_ref().unwrap().rect.width() - cell).abs() < 0.01);
                 }
@@ -231,15 +356,7 @@ mod tests {
                 }
             }
             assert_eq!(rows.len(), 3);
-            Fill::draw(
-                &rows,
-                ui,
-                &doc,
-                &selected,
-                cell,
-                &ISLAND_DARK.editor,
-                Color32::BLUE,
-            );
+            Fill::draw(&rows, ui, Color32::BLUE, |_, _, _| None);
         });
         let meshes = output
             .shapes

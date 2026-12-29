@@ -470,65 +470,8 @@ impl Surface<'_> {
         &mut self,
         ui: &Ui,
         visual: &VisualLine,
-        geometry: (Pos2, Rect),
-        index: usize,
-        cell_width: f32,
-    ) {
-        let selected = self
-            .active
-            .editor_buffer
-            .as_ref()
-            .expect("virtual document")
-            .primary
-            .range();
-        if visual.is_mapped() || crate::ui::editor::folding::projection(self.active).is_some() {
-            let color = color(
-                if self.focused || crate::ui::editor::context_menu::owns(ui.ctx(), self.state.owner)
-                {
-                    crate::theme::ISLAND_DARK.editor.selection
-                } else {
-                    crate::theme::ISLAND_DARK.editor.inactive_selection
-                },
-            );
-            if visual.is_mapped() {
-                for r in selection_rows::mapped_bounds(
-                    &self.active.document,
-                    &selected,
-                    visual,
-                    geometry.0,
-                    index,
-                    cell_width,
-                ) {
-                    ui.painter().rect_filled(r, 2., color);
-                }
-            } else if let Some(r) = selection_rows::bounds(
-                &self.active.document,
-                &selected,
-                visual,
-                geometry,
-                index,
-                cell_width,
-            ) {
-                ui.painter().rect_filled(r, 2., color);
-            }
-            return;
-        }
-        if let Some(fill) = selection_rows::Fill::reserve(
-            ui,
-            &self.active.document,
-            &selected,
-            visual,
-            geometry,
-            index,
-            cell_width,
-        ) {
-            self.fills.push(fill);
-        }
-    }
-
-    pub(in crate::ui::editor) fn finish_selection(
-        &self,
-        ui: &Ui,
+        (origin, row): (Pos2, Rect),
+        (index, physical): (usize, usize),
         cell_width: f32,
         palette: &EditorPalette,
     ) {
@@ -539,21 +482,86 @@ impl Surface<'_> {
             .expect("virtual document")
             .primary
             .range();
-        let rgb =
+        if selected.is_empty() {
+            return;
+        }
+        let document = &self.active.document;
+        if visual.is_markdown() {
+            // Перенесённый Markdown сохраняет собственную геометрию строк
+            // и поля блока; его галлея не равна одной полосе исходника.
+            let color = self.selection_color(ui, palette);
+            for rect in selection_rows::mapped_bounds(
+                document, &selected, visual, origin, physical, cell_width,
+            ) {
+                ui.painter().rect_filled(rect, 2., color);
+            }
+        } else if let Some(rect) = selection_rows::band(
+            document,
+            &selected,
+            visual,
+            (origin, row),
+            physical,
+            cell_width,
+        ) {
+            self.fills
+                .push(selection_rows::Fill::reserve(ui, index, rect, row.left()));
+        }
+    }
+
+    pub(in crate::ui::editor) fn finish_selection(
+        &self,
+        ui: &Ui,
+        cell_width: f32,
+        palette: &EditorPalette,
+        drawn: std::ops::Range<usize>,
+        outside: impl Fn(usize, bool, &std::ops::Range<usize>) -> Option<(VisualLine, usize)>,
+    ) {
+        let selected = self
+            .active
+            .editor_buffer
+            .as_ref()
+            .expect("virtual document")
+            .primary
+            .range();
+        selection_rows::Fill::draw(
+            &self.fills,
+            ui,
+            self.selection_color(ui, palette),
+            |index, adjacent, above| {
+                if drawn.contains(&index) {
+                    return None;
+                }
+                let (visual, physical) = outside(index, above, &selected)?;
+                let row = if above {
+                    adjacent
+                        .with_min_y(adjacent.top() - visual.height())
+                        .with_max_y(adjacent.top())
+                } else {
+                    adjacent
+                        .with_min_y(adjacent.bottom())
+                        .with_max_y(adjacent.bottom() + visual.height())
+                };
+                let origin = visual.origin(row, cell_width);
+                selection_rows::band(
+                    &self.active.document,
+                    &selected,
+                    &visual,
+                    (origin, row),
+                    physical,
+                    cell_width,
+                )
+            },
+        );
+    }
+
+    fn selection_color(&self, ui: &Ui, palette: &EditorPalette) -> eframe::egui::Color32 {
+        color(
             if self.focused || crate::ui::editor::context_menu::owns(ui.ctx(), self.state.owner) {
                 palette.selection
             } else {
                 palette.inactive_selection
-            };
-        selection_rows::Fill::draw(
-            &self.fills,
-            ui,
-            &self.active.document,
-            &selected,
-            cell_width,
-            palette,
-            color(rgb),
-        );
+            },
+        )
     }
 
     pub(in crate::ui::editor) fn auto_scroll(&self, ui: &Ui) {

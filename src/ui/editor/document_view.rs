@@ -450,6 +450,7 @@ impl Studio {
             } else {
                 Sense::click()
             };
+            let drawn = rows.clone();
             for index in rows {
                 let physical = folding::physical(active, index);
                 let visual = layout_line(
@@ -778,7 +779,14 @@ impl Studio {
                         &number_response,
                         (physical, cell_width),
                     );
-                    surface.paint_selection(content, &visual, (origin, row), physical, cell_width);
+                    surface.paint_selection(
+                        content,
+                        &visual,
+                        (origin, row),
+                        (index, physical),
+                        cell_width,
+                        &palette.editor,
+                    );
                     if index == caret_row {
                         surface.set_caret_rect(&visual, origin, row);
                         if let Some(start) = self.completion.anchor_start(owner) {
@@ -830,7 +838,46 @@ impl Studio {
                 }
             }
             if let Some(surface) = &editor_surface {
-                surface.finish_selection(content, cell_width, &palette.editor);
+                surface.finish_selection(
+                    content,
+                    cell_width,
+                    &palette.editor,
+                    drawn,
+                    |index, above, selected| {
+                        if index >= count
+                            || geometry.as_ref().is_some_and(|g| {
+                                // Подсказка перед нижним из двух рядов разрывает контур.
+                                g.lock()
+                                    .unwrap()
+                                    .anchor(index + usize::from(above))
+                                    .is_some()
+                            })
+                        {
+                            return None;
+                        }
+                        let physical = folding::physical(active, index);
+                        let source = &active.document;
+                        let first = source.line_range(physical).start;
+                        let next = if index + 1 == count {
+                            source.text.len()
+                        } else {
+                            source
+                                .line_range(folding::physical(active, index + 1))
+                                .start
+                        };
+                        if selected.end <= first || selected.start >= next {
+                            return None;
+                        }
+                        Some((
+                            layout_line(
+                                content.painter(),
+                                index,
+                                (index == caret_row).then_some(column),
+                            ),
+                            physical,
+                        ))
+                    },
+                );
                 surface.auto_scroll(content);
             }
             content.set_clip_rect(original_clip);
