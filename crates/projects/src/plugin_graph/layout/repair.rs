@@ -130,6 +130,7 @@ impl Lane {
 }
 struct Rails<'a> {
     probes: &'a mut usize,
+    budget: usize,
     cards: &'a [R],
     e: LayoutEdge,
     other: Vec<Seg>,
@@ -138,7 +139,7 @@ struct Rails<'a> {
 }
 impl Rails<'_> {
     fn probe(&mut self, h: bool, f: i32, a: i32, b: i32) -> Option<u32> {
-        if *self.probes >= MAX_LANE_QUERIES {
+        if *self.probes >= self.budget {
             return None;
         }
         *self.probes += 1;
@@ -311,6 +312,7 @@ fn improve_one(
     let mut rails = Rails {
         cards: &board.cards,
         probes,
+        budget: MAX_LANE_QUERIES,
         e,
         other,
         index: [
@@ -575,5 +577,349 @@ mod tests {
                 assert!(a != p.along || b.abs_diff(p.axis) >= 8);
             }
         }
+    }
+}
+
+// После сжатия доски свободные полосы могут быть уже прежнего шага
+// портов. Проверяем характерные координаты границ карточек и линий.
+const MAX_REFINE_QUERIES: usize = 400_000;
+const MAX_REFINE_PAIRS: usize = 2_000_000;
+
+#[derive(Default)]
+struct RefineBudget {
+    probes: usize,
+    pairs: usize,
+}
+
+impl RefineBudget {
+    fn exhausted(&self) -> bool {
+        self.probes >= MAX_REFINE_QUERIES || self.pairs >= MAX_REFINE_PAIRS
+    }
+}
+
+fn boundary_ports(
+    c: R,
+    occupied: &[P],
+    old: P,
+    against: R,
+    cards: &[R],
+    other: &[Seg],
+) -> Vec<Port> {
+    let mut out = ports(c, occupied, old, against);
+    for (h, along, sign) in [
+        (true, c.x, -1),
+        (true, c.right(), 1),
+        (false, c.y, -1),
+        (false, c.bottom(), 1),
+    ] {
+        let (lo, hi) = if h {
+            (c.y + 8, c.bottom() - 8)
+        } else {
+            (c.x + 8, c.right() - 8)
+        };
+        let mut coords = Vec::new();
+        for r in cards {
+            let (a, b) = if h {
+                (r.y, r.bottom())
+            } else {
+                (r.x, r.right())
+            };
+            coords.extend([a - 4, b + 4]);
+        }
+        for s in other {
+            if s.h == h {
+                coords.extend([s.f - 6, s.f + 6]);
+            } else {
+                let m = if s.h {
+                    super::BRIDGE_TRIM
+                } else {
+                    super::BRIDGE_HALF_HEIGHT
+                };
+                coords.extend([s.l - m - 1, s.l + m + 1, s.r - m - 1, s.r + m + 1]);
+            }
+        }
+        for q in occupied {
+            let (a, b) = if h { (q.x, q.y) } else { (q.y, q.x) };
+            if a == along {
+                coords.extend([b - 8, b + 8]);
+            }
+        }
+        coords.retain(|&x| lo <= x && x <= hi);
+        coords.sort_unstable();
+        coords.dedup();
+        for axis in coords {
+            if occupied.iter().all(|q| {
+                let (a, b) = if h { (q.x, q.y) } else { (q.y, q.x) };
+                a != along || axis.abs_diff(b) >= 8
+            }) {
+                out.push(Port {
+                    h,
+                    along,
+                    axis,
+                    sign,
+                });
+            }
+        }
+    }
+    out.sort_unstable_by_key(|p| (p.h, p.along, p.axis, p.sign));
+    out.dedup_by_key(|p| (p.h, p.along, p.axis, p.sign));
+    out
+}
+
+// Избегаем добавления длинных тесных параллельных участков.
+fn near_parallel(path: &[P], other: &[Seg]) -> (u32, u32) {
+    let mut pairs = 0;
+    let mut total = 0;
+    for w in path.windows(2) {
+        let s = Seg::new(w[0], w[1]);
+        for &t in other {
+            if s.h == t.h && s.f.abs_diff(t.f) <= 8 && s.f != t.f {
+                let overlap = min(s.r, t.r) - max(s.l, t.l);
+                if overlap > 0 {
+                    pairs += 1;
+                    total += overlap as u32;
+                }
+            }
+        }
+    }
+    (pairs, total)
+}
+fn refine_one(
+    board: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    id: usize,
+    budget: &mut RefineBudget,
+    cancel: &impl Fn() -> bool,
+) -> bool {
+    let e = edges[id];
+    if e.source == e.target {
+        return false;
+    }
+    let oldp = &board.routes[id].points;
+    let src = board.cards[e.source];
+    let dst = board.cards[e.target];
+    let mut op = [vec![], vec![]];
+    let mut other = vec![];
+    for (r, oe) in board.routes.iter().zip(edges) {
+        if r.edge == id {
+            continue;
+        }
+        for (j, n) in [e.source, e.target].iter().enumerate() {
+            if oe.source == *n {
+                op[j].push(r.points[0]);
+            }
+            if oe.target == *n {
+                op[j].push(*r.points.last().unwrap());
+            }
+        }
+        other.extend(r.points.windows(2).map(|p| Seg::new(p[0], p[1])));
+    }
+    let old = measure(oldp, &other);
+    let ps = boundary_ports(src, &op[0], oldp[0], dst, &board.cards, &other);
+    let pt = boundary_ports(
+        dst,
+        &op[1],
+        *oldp.last().unwrap(),
+        src,
+        &board.cards,
+        &other,
+    );
+    let mut rails = Rails {
+        probes: &mut budget.probes,
+        budget: MAX_REFINE_QUERIES,
+        cards: &board.cards,
+        e,
+        other,
+        index: [
+            vec![u16::MAX; board.bounds.width as usize + 1],
+            vec![u16::MAX; board.bounds.height as usize + 1],
+        ],
+        lanes: Vec::new(),
+    };
+    let old_pressure = near_parallel(oldp, &rails.other);
+    let mut best = (old, old_pressure);
+    let consider = |score: Score,
+                    p: &[P],
+                    path: &mut Vec<P>,
+                    best: &mut (Score, (u32, u32)),
+                    other: &[Seg]| {
+        if score > best.0 {
+            return;
+        }
+        let pressure = near_parallel(p, other);
+        if pressure.0 <= old_pressure.0 && pressure.1 <= old_pressure.1 && (score, pressure) < *best
+        {
+            *best = (score, pressure);
+            path.clear();
+            path.extend_from_slice(p);
+        }
+    };
+    let mut path = Vec::new();
+    'ports: for &s in &ps {
+        if *rails.probes >= MAX_REFINE_QUERIES || cancel() {
+            break;
+        }
+        for &t in &pt {
+            if budget.pairs >= MAX_REFINE_PAIRS {
+                break 'ports;
+            }
+            budget.pairs += 1;
+            if s.h != t.h {
+                let l = (t.axis - s.along) * s.sign;
+                let r = (s.axis - t.along) * t.sign;
+                if l < 8 || r < 8 || (l + r) as u32 > old.1 {
+                    continue;
+                }
+                let optimistic = Score(0, (l + r) as u32, 1);
+                if optimistic > best.0 {
+                    continue;
+                }
+                if let Some(c) = rails.probe(s.h, s.axis, s.along, t.axis)
+                    && c <= best.0.0
+                    && let Some(d) = rails.probe(t.h, t.axis, t.along, s.axis)
+                {
+                    let score = Score(c + d, (l + r) as u32, 1);
+                    let mid = if s.h {
+                        P::new(t.axis, s.axis)
+                    } else {
+                        P::new(s.axis, t.axis)
+                    };
+                    consider(
+                        score,
+                        &[s.p(), mid, t.p()],
+                        &mut path,
+                        &mut best,
+                        &rails.other,
+                    );
+                }
+            } else if s.axis == t.axis {
+                let l = (t.along - s.along) * s.sign;
+                if s.sign != -t.sign || l < 8 || l as u32 > old.1 || Score(0, l as u32, 0) > best.0
+                {
+                    continue;
+                }
+                if let Some(c) = rails.probe(s.h, s.axis, s.along, t.along) {
+                    let score = Score(c, l as u32, 0);
+                    consider(score, &[s.p(), t.p()], &mut path, &mut best, &rails.other);
+                }
+            }
+        }
+    }
+    if path.is_empty() || cancel() {
+        return false;
+    }
+    let prior = std::mem::replace(&mut board.routes[id].points, path);
+    if !board.validate(board.cards.len(), edges) {
+        board.routes[id].points = prior;
+        return false;
+    }
+    true
+}
+
+pub(super) fn refine(
+    b: &mut BoardLayout,
+    edges: &[LayoutEdge],
+    cancel: &impl Fn() -> bool,
+) -> Result<(), LayoutError> {
+    if cancel() {
+        return Err(LayoutError::Cancelled);
+    }
+    if !(20..=160).contains(&edges.len())
+        || b.cards.len() > 90
+        || b.bounds.width > MAX_AXIS
+        || b.bounds.height > MAX_AXIS
+        || b.routes.iter().map(|r| r.points.len() - 1).sum::<usize>() > MAX_SEGMENTS
+    {
+        return Ok(());
+    }
+    let mut order = Vec::new();
+    for (i, r) in b.routes.iter().enumerate() {
+        let others: Vec<_> = b
+            .routes
+            .iter()
+            .filter(|t| t.edge != i)
+            .flat_map(|t| t.points.windows(2).map(|p| Seg::new(p[0], p[1])))
+            .collect();
+        let q = measure(&r.points, &others);
+        if q.0 != 0 || q.2 != 0 {
+            order.push((Reverse(q.0), Reverse(q.1), i));
+        }
+    }
+    order.sort_unstable();
+    let mut budget = RefineBudget::default();
+    for (_, _, i) in order {
+        if cancel() {
+            return Err(LayoutError::Cancelled);
+        }
+        if budget.exhausted() {
+            break;
+        }
+        refine_one(b, edges, i, &mut budget, cancel);
+    }
+    if cancel() {
+        return Err(LayoutError::Cancelled);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod refine_tests {
+    use super::super::Route;
+    use super::*;
+
+    #[test]
+    fn exact_boundary_port_reaches_narrow_channel_without_grid_dependency() {
+        let edges = [LayoutEdge {
+            source: 0,
+            target: 1,
+        }];
+        let mut b = BoardLayout {
+            bounds: R::new(0, 0, 500, 400),
+            cards: vec![
+                R::new(100, 300, 208, 60),
+                R::new(0, 100, 208, 60),
+                R::new(30, 200, 208, 60),
+                R::new(246, 200, 208, 60),
+            ],
+            routes: vec![Route {
+                edge: 0,
+                points: vec![
+                    P::new(308, 320),
+                    P::new(464, 320),
+                    P::new(464, 130),
+                    P::new(208, 130),
+                ],
+            }],
+        };
+        assert!(b.validate(4, &edges));
+        assert!(
+            ports(b.cards[0], &[], b.routes[0].points[0], b.cards[1])
+                .iter()
+                .all(|p| p.p() != P::new(242, 300))
+        );
+        assert!(refine_one(
+            &mut b,
+            &edges,
+            0,
+            &mut RefineBudget::default(),
+            &|| false
+        ));
+        assert_eq!(
+            b.routes[0].points,
+            [P::new(242, 300), P::new(242, 152), P::new(208, 152)]
+        );
+        assert!(b.validate(4, &edges));
+    }
+
+    #[test]
+    fn nearby_parallel_pressure_measures_only_shared_direction_and_overlap() {
+        let line = [P::new(10, 20), P::new(50, 20)];
+        let others = [
+            Seg::new(P::new(30, 28), P::new(80, 28)),
+            Seg::new(P::new(20, 29), P::new(50, 29)),
+            Seg::new(P::new(9, 12), P::new(10, 12)),
+            Seg::new(P::new(30, 0), P::new(30, 40)),
+        ];
+        assert_eq!(near_parallel(&line, &others), (1, 20));
     }
 }
