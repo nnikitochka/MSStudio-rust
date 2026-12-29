@@ -23,6 +23,23 @@ macro_rules! keys {
 }
 
 keys! {
+    CodeVisionIncomplete => "editor.code_vision.usages.incomplete",
+    CodeVisionAtLeast => "editor.code_vision.usages.at_least",
+    CodeVisionCurrentFile => "editor.code_vision.usages.current_file",
+    CodeVisionNone => "editor.code_vision.usage.none",
+    CodeVisionOne => "editor.code_vision.usage.one",
+    CodeVisionFew => "editor.code_vision.usage.few",
+    CodeVisionMany => "editor.code_vision.usage.many",
+    CodeVisionTitle => "editor.code_vision.usages.title",
+    CodeVisionScope => "editor.code_vision.usages.scope",
+    CodeVisionNotFound => "editor.code_vision.usages.none_in_project",
+    CodeVisionOnlyUsage => "editor.code_vision.usages.only_in_project",
+    CodeVisionSameLine => "editor.code_vision.usages.same_line",
+    CodeVisionPreview => "editor.code_vision.usages.preview",
+    CodeVisionSearch => "editor.code_vision.usages.search",
+    CodeVisionSettingsToggle => "editor.code_vision.settings.show",
+    CodeVisionHide => "editor.code_vision.settings.hide",
+    CodeVisionSettings => "editor.code_vision.settings.configure",
     SettingsKeymap => "keymap.page",
     SettingsKeymapSearch => "keymap.search",
     SettingsKeymapEdit => "keymap.edit",
