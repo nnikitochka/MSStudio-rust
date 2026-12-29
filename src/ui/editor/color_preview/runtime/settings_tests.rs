@@ -108,6 +108,8 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
         let mut runtime = Runtime {
             target_version: Some("26.2".into()),
             checked: true,
+            // Фикстура имитирует уже проверенный и опубликованный архив.
+            status: Status::Ready,
             bundle: Some(Arc::clone(&live)),
             ..Default::default()
         };
