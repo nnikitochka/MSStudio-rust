@@ -31,7 +31,9 @@ pub(super) fn show(
     let screen = ctx.content_rect();
     let size = screen.size().max(Vec2::splat(1.));
     let width = 612_f32.min(size.x);
-    let default_height = (CHROME + (def.usages.len().clamp(1, 12) as f32) * ROW).min(size.y);
+    let preview_space = if state.preview { 80. } else { 0. };
+    let default_height =
+        (CHROME + (state.rows.len().clamp(1, 12) as f32) * ROW + preview_space).min(size.y);
     // Как JBPopup: точка клика сохраняется, пока окно не упирается в край экрана.
     let anchor = pos2(
         state.anchor.x.clamp(
@@ -65,10 +67,10 @@ pub(super) fn show(
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         // Размер можно менять штатным grip, заголовок — перетаскивать.
         Resize::default()
-            .id(slot().with("size"))
+            .id(slot().with(("size", state.preview)))
             .resizable(true)
             .with_stroke(false)
-            .min_size(vec2(255., CHROME + ROW).min(size))
+            .min_size(vec2(255., CHROME + ROW + preview_space * 0.5).min(size))
             .max_size(size)
             .default_size(vec2(width, default_height))
             .show(ui, |ui| {
