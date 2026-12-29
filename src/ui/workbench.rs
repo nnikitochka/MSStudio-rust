@@ -122,6 +122,9 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         self.poll_project(ui.ctx());
+        if let Some(hint) = self.presentation.take_successful_hocon_usage_hint() {
+            editor::code_vision_popup::navigated(ui.ctx(), hint);
+        }
         if !project::drag::captured(ui.ctx()) {
             let effect = self.presentation.request_active_deferred();
             self.apply_effect(ui.ctx(), effect);

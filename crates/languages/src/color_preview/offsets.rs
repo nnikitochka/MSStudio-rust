@@ -34,7 +34,9 @@ pub fn decode_literal_with_offsets(kind: ValueKind, raw: &str) -> Option<Decoded
 }
 
 fn offsets(kind: ValueKind, raw: &str, text: String) -> Option<DecodedLiteral> {
-    let interior = if kind != ValueKind::Properties && is_simple_quoted(raw) {
+    let interior = if !matches!(kind, ValueKind::Properties | ValueKind::YamlBlockRow)
+        && is_simple_quoted(raw)
+    {
         1..raw.len() - 1
     } else {
         0..raw.len()

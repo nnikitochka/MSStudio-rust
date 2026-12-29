@@ -167,12 +167,12 @@ impl Plan {
             && let Some(g) = geometry
         {
             let g = g.lock().unwrap();
-            let y = (g.top(source_row)
+            let y = (g.text_top(source_row)
                 + source_visual.caret_y(source.head)
                 + height * motion.rows.signum() as f32)
                 .clamp(0., g.total());
             row = g.row_at(y) as i32;
-            Some(y - g.top(row as usize))
+            Some(y - g.text_top(row as usize))
         } else {
             None
         };

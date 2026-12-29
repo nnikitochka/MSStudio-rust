@@ -131,11 +131,30 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
                 return None;
             }
             let range = a.literal_at(byte)?;
-            if range != span.range
-                || a.diagnostics
-                    .iter()
-                    .any(|d| matches!(d.kind, YD::ResourceLimit | YD::Unavailable))
+            if a.diagnostics
+                .iter()
+                .any(|d| matches!(d.kind, YD::ResourceLimit | YD::Unavailable))
             {
+                return None;
+            }
+            if matches!(source.as_bytes().get(range.start), Some(b'|' | b'>')) {
+                // Проверяем одну строку внутри доказанного блокового скаляра.
+                // Индикатор, отступы и исходные переводы строк не часть проекции.
+                let line = document.line_range(document.line_index(byte));
+                if line.start <= range.start || line.end > range.end || span.kind != Y::Plain {
+                    return None;
+                }
+                let row = source.get(line.clone())?;
+                let body = line.end - row.trim_start_matches(' ').len()..line.end;
+                if !body.contains(&byte)
+                    || span.range.start > body.start
+                    || span.range.end < body.end
+                {
+                    return None;
+                }
+                return make(body, ValueKind::YamlBlockRow);
+            }
+            if range != span.range {
                 return None;
             }
             let raw = single_line(source, &range)?;
@@ -206,8 +225,15 @@ pub fn line_values(
             .take_while(|s| s.range().start < line.end)
             .take(128)
         {
-            let byte = span.range().start.max(line.start);
-            if byte < covered || !valid(span.kind()) {
+            let byte = if span.range().start < line.start {
+                // Один span YAML может охватывать весь блок. На следующей строке
+                // запрашиваем первый символ содержимого, а не отступ.
+                let text = &document.text[line.clone()];
+                line.end - text.trim_start_matches(' ').len()
+            } else {
+                span.range().start
+            };
+            if byte >= line.end || byte < covered || !valid(span.kind()) {
                 continue;
             }
             let candidate = if include_plain {
@@ -394,6 +420,43 @@ other = "&aHello"
         );
         assert!(decode(ValueKind::Yaml, "&foo '&a' ").is_none());
         assert!(decode(ValueKind::Yaml, "\"\\q&a\"").is_none());
+    }
+
+    #[test]
+    fn yaml_block_rows_follow_proven_value_boundaries_and_keep_raw_quotes() {
+        for indicator in ["|", ">", "|-", ">+", "|2-", ">-2"] {
+            let source = format!(
+                "notice: {indicator} # &cHeader\r\n  &6[☮]&e Радар %radar_limit%\r\n    \"&aA\\nЖ\"\r\n\r\n  plain value\r\nnext: '&bInline'\r\n# &dComment\r\n"
+            );
+            let d = doc("block.yml", &source);
+            rejected(&d, "&cHeader");
+            rejected(&d, "&dComment");
+            for (row, raw) in [(1, "&6[☮]&e Радар %radar_limit%"), (2, "\"&aA\\nЖ\"")] {
+                let found = line_values(&d, d.line_range(row), false);
+                assert_eq!(found.len(), 1, "{indicator} row {row}: {found:?}");
+                let val = &found[0];
+                assert_eq!(val.kind, ValueKind::YamlBlockRow);
+                assert_eq!(&source[val.range.clone()], raw);
+                let decoded = decode_literal_with_offsets(val.kind, raw).unwrap();
+                assert_eq!(decoded.text, raw);
+                assert_eq!(decoded.interior, 0..raw.len());
+                for (i, (byte, _)) in raw.char_indices().enumerate() {
+                    let pos = decoded.source_at(byte).unwrap();
+                    assert_eq!((usize::from(pos.byte), usize::from(pos.column)), (byte, i));
+                }
+            }
+            assert!(line_values(&d, d.line_range(3), true).is_empty());
+            assert!(line_values(&d, d.line_range(4), false).is_empty());
+            assert_eq!(line_values(&d, d.line_range(4), true).len(), 1);
+            value(&d, "&bInline", "'&bInline'", "&bInline");
+        }
+        let d = doc(
+            "block.yml",
+            "? |\n  &aKey\n: value\nlist:\n  - |\n    &bItem\n# &cComment\n",
+        );
+        rejected(&d, "&aKey");
+        value(&d, "&bItem", "&bItem", "&bItem");
+        rejected(&d, "&cComment");
     }
 
     #[test]

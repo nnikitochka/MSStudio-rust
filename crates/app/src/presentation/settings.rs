@@ -116,6 +116,8 @@ pub enum SettingsAction {
     EditorScale(AppearanceScale),
     HighlightSelectionOccurrences(bool),
     GroupNumericLiterals(bool),
+    HoconUsageLenses(bool),
+    CodeVision(bool),
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
@@ -161,6 +163,8 @@ const APPEARANCE_KEYS: &[Key] = &[
     Key::SettingsEditorScale,
     Key::SettingsHighlightSelectionOccurrences,
     Key::SettingsGroupNumericLiterals,
+    Key::CodeVisionSettingsToggle,
+    Key::CodeVisionGlobalToggle,
     Key::SettingsThemeValue,
     Key::SettingsLanguageValue,
     Key::SettingsInter,
@@ -512,6 +516,20 @@ impl Presentation {
                 dialog.draft.highlight_selection_occurrences = enabled;
                 Effect::Changed
             }
+            SettingsAction::CodeVision(enabled) => {
+                if dialog.draft.code_vision == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.code_vision = enabled;
+                Effect::Changed
+            }
+            SettingsAction::HoconUsageLenses(enabled) => {
+                if dialog.draft.hocon_usage_lenses == enabled {
+                    return Effect::None;
+                }
+                dialog.draft.hocon_usage_lenses = enabled;
+                Effect::Changed
+            }
             SettingsAction::GroupNumericLiterals(enabled) => {
                 if dialog.draft.group_numeric_literals == enabled {
                     return Effect::None;
@@ -640,6 +658,26 @@ impl Presentation {
 mod tests {
     use super::*;
     use crate::presentation::Action;
+
+    #[test]
+    fn hiding_usage_lenses_is_persistent_and_can_be_reversed_in_appearance() {
+        let mut state = Presentation::new(Localization::russian());
+        assert!(state.appearance().hocon_usage_lenses);
+        assert_eq!(
+            state.dispatch(Action::HideHoconUsageLenses),
+            Effect::AppearanceChanged
+        );
+        assert!(!state.appearance().hocon_usage_lenses);
+        assert_eq!(state.dispatch(Action::HideHoconUsageLenses), Effect::None);
+        state.dispatch(Action::OpenSettings);
+        state.dispatch_settings(SettingsAction::HoconUsageLenses(true));
+        assert!(!state.appearance().hocon_usage_lenses);
+        assert_eq!(
+            state.dispatch_settings(SettingsAction::Ok),
+            Effect::AppearanceChanged
+        );
+        assert!(state.appearance().hocon_usage_lenses);
+    }
 
     #[test]
     fn extension_settings_cancel_apply_and_show_pending_restart() {

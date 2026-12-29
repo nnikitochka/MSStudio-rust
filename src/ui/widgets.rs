@@ -15,6 +15,49 @@ pub(super) fn color(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+/// Информационная подсказка привязана к позиции, не принимает ввод
+/// и не отбирает у редактора фокус. Время её жизни определяет владелец.
+pub(in crate::ui) fn editor_hint(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: Pos2,
+    message: &str,
+    palette: &Palette,
+) -> Rect {
+    let width = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                message.to_owned(),
+                FontId::proportional(metrics::BODY_SIZE),
+                color(palette.primary),
+            )
+            .size()
+            .x
+            + 24.
+    });
+    let screen = ctx.content_rect();
+    let x = anchor
+        .x
+        .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .interactable(false)
+        .fixed_pos(egui::pos2(x, (anchor.y - 42.).max(screen.top())))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(color(palette.popup))
+                .stroke(Stroke::new(1., color(palette.completion_border)))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(12, 12))
+                .show(ui, |ui| {
+                    ui.label(message);
+                });
+        })
+        .response
+        .rect
+}
+
 fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     // Неизменённые OFL-шрифты; авторские права и лицензия в assets/fonts/OFL.txt.

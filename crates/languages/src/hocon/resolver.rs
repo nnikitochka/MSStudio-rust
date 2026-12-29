@@ -68,16 +68,76 @@ pub(in crate::hocon) fn resolve(
         return local.finish(source, tokens, deadline);
     }
     let facts = facts::from_builder(local, source, tokens, deadline)?;
+    resolve_facts(input.path, &facts, input.load, deadline, dependencies, None)
+        .map(|result| result.0)
+}
+
+/// Структурный поиск по индексированному файлу использует точно тот же выбор
+/// объявления, что Ctrl+клик при открытии этого файла. Не читает ФС.
+pub fn indexed_references(
+    root: &Path,
+    facts: &DocumentFacts,
+    also_imported: bool,
+    mut load: impl FnMut(&Path, usize) -> Load,
+) -> Option<IndexedReferences> {
+    if !root_path_ok(root) {
+        return None;
+    }
+    let mut dependencies = Vec::new();
+    let ((targets, _), uncertain) = resolve_facts(
+        root,
+        facts,
+        &mut load,
+        Instant::now() + crate::syntax::PHASE_BUDGET,
+        &mut dependencies,
+        Some(also_imported),
+    )?;
+    Some(IndexedReferences {
+        dependencies,
+        targets,
+        uncertain,
+    })
+}
+
+pub struct IndexedReferences {
+    dependencies: Vec<PathBuf>,
+    targets: Vec<ReferenceTarget>,
+    /// Имена неразрешённых частей. Не приписываем их одноимённому ключу.
+    pub uncertain: Vec<String>,
+}
+
+impl IndexedReferences {
+    pub fn targets<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> impl Iterator<Item = (&'a Path, &'a ReferenceTarget)> {
+        self.targets.iter().map(move |target| {
+            let path = usize::from(target.document())
+                .checked_sub(1)
+                .map_or(root, |index| self.dependencies[index].as_path());
+            (path, target)
+        })
+    }
+}
+
+fn resolve_facts(
+    root: &Path,
+    facts: &DocumentFacts,
+    load: &mut Loader<'_>,
+    deadline: Instant,
+    dependencies: &mut Vec<PathBuf>,
+    trace_uncertain: Option<bool>,
+) -> Option<(References, Vec<String>)> {
     let mut graph = Graph {
-        load: input.load,
-        root: input.path,
+        load,
+        root,
         deadline,
         dependencies,
         sources: Vec::new(),
         stack: vec![0],
         occurrences: 0,
         expanded_bytes: 0,
-        inspected_bytes: source.len(),
+        inspected_bytes: facts.source_bytes(),
         index: Builder::default(),
         addresses: Vec::new(),
         root_fields: facts
@@ -86,8 +146,8 @@ pub(in crate::hocon) fn resolve(
             .filter_map(|q| q.owner_at.map(|at| (at, None)))
             .collect(),
     };
-    graph.expand(&facts, 0, 0)?;
-    graph.finish(&facts)
+    graph.expand(facts, 0, 0)?;
+    graph.finish(facts, trace_uncertain)
 }
 
 #[derive(Clone)]
@@ -214,21 +274,8 @@ impl Graph<'_> {
         // ConfigFactory.parse{File,Resources}AnySyntax: при отсутствии суффикса
         // conf > json > properties. Если не понимаем нижний формат, он не скрывает
         // доказанное более позднее определение, но и не вызывает ложную ошибку.
-        let ext = local.extension().and_then(|e| e.to_str());
-        let exact = matches!(ext, Some("conf" | "hocon" | "json" | "properties"));
         let mut present = false;
-        for suffix in if exact {
-            &[""][..]
-        } else {
-            &[".properties", ".json", ".conf"][..]
-        } {
-            let path = if suffix.is_empty() {
-                local.clone()
-            } else {
-                let mut p = local.clone().into_os_string();
-                p.push(suffix);
-                PathBuf::from(p)
-            };
+        for path in include_candidates(&local) {
             if path == self.root {
                 self.opaque(scope)?;
                 present = true;
@@ -297,10 +344,15 @@ impl Graph<'_> {
         Some((self.dependencies.len() as u16, source))
     }
 
-    fn finish(mut self, facts: &DocumentFacts) -> Option<References> {
+    fn finish(
+        mut self,
+        facts: &DocumentFacts,
+        trace_uncertain: Option<bool>,
+    ) -> Option<(References, Vec<String>)> {
         self.index.prepare();
         let mut targets = Vec::new();
         let mut diagnostics = Vec::new();
+        let mut uncertain = Vec::new();
         for query in facts.queries() {
             if Instant::now() >= self.deadline {
                 return None;
@@ -316,7 +368,8 @@ impl Graph<'_> {
             let owner = query
                 .owner_at
                 .and_then(|at| self.root_fields.get(&at).copied().flatten());
-            self.index.collect(
+            let start = targets.len();
+            let definitely_missing = self.index.collect(
                 &parts,
                 owner,
                 query.optional,
@@ -324,14 +377,45 @@ impl Graph<'_> {
                 &mut targets,
                 &mut diagnostics,
             )?;
+            if trace_uncertain.is_some_and(|also_imported| also_imported || !definitely_missing)
+                && targets.len() - start != parts.len()
+            {
+                let mut proven = targets[start..].iter().peekable();
+                for part in &parts {
+                    if proven
+                        .next_if(|target| target.source() == part.range)
+                        .is_none()
+                    {
+                        uncertain.push(part.name.clone());
+                    }
+                }
+            }
         }
         for target in &mut targets {
             let address = self.addresses.get(target.declaration.start as usize)?;
             target.declaration = address.range.clone();
             target.document = address.document;
         }
-        Some((targets, diagnostics))
+        Some(((targets, diagnostics), uncertain))
     }
+}
+
+fn include_candidates(local: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let exact = matches!(
+        local.extension().and_then(|e| e.to_str()),
+        Some("conf" | "hocon" | "json" | "properties")
+    );
+    (if exact {
+        &[""][..]
+    } else {
+        &[".properties", ".json", ".conf"][..]
+    })
+    .iter()
+    .map(move |suffix| {
+        let mut path = local.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    })
 }
 
 fn root_path_ok(root: &Path) -> bool {

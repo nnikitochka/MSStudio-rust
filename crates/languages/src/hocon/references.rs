@@ -240,7 +240,7 @@ impl Builder {
         selectable: impl Fn(usize, &Range<usize>) -> bool,
         targets: &mut Vec<ReferenceTarget>,
         diagnostics: &mut Vec<HoconDiagnostic>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let (resolved, missing) = self.resolve(path, owner);
         if let Some(last) = resolved.last() {
             let anchor = last.selected.range.start;
@@ -283,7 +283,7 @@ impl Builder {
                 reason: None,
             });
         }
-        Some(())
+        Some(missing.is_some())
     }
 
     fn resolve<'a>(

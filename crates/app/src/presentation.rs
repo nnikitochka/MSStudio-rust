@@ -289,6 +289,12 @@ pub enum Action {
     ResizeServerConsole(u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
+    OpenHoconUsage {
+        file: FileId,
+        snapshot: u64,
+        declaration: usize,
+        usage: usize,
+    },
     NavigateStickyScope(
         FileId,
         u64,
@@ -340,6 +346,8 @@ pub enum Action {
     PluginBoard(ServerRootId, PluginBoardAction),
     OpenRunSettings(ServerRootId),
     OpenSettings,
+    HideHoconUsageLenses,
+    HideAllCodeVision,
     SearchLogs,
     MeasureLogDurations(u64, [usize; crate::domain::projects::DURATION_BATCH], usize),
     SelectLog(u64, usize),
@@ -466,6 +474,7 @@ pub struct Presentation {
     panel_history: Vec<PanelId>,
     build_live: build_live::BuildLive,
     hocon_active: Option<Box<hocon_graph::Active>>,
+    hocon_usage_hint: Option<(FileId, usize, usize)>,
     plugin_board: plugin_board::PluginBoard,
     sizes: PanelSizes,
     server_console_ratio: crate::domain::session::ServerConsoleRatio,
@@ -579,6 +588,7 @@ impl Presentation {
             panel_history: Vec::new(),
             build_live: build_live::BuildLive::default(),
             hocon_active: None,
+            hocon_usage_hint: None,
             plugin_board: Default::default(),
             sizes: PanelSizes::default(),
             server_console_ratio: crate::domain::session::ServerConsoleRatio::default(),
@@ -1362,6 +1372,14 @@ third: value
                 let changed = self.workspace.set_caret(file, line, column);
                 self.set_focus(FocusTarget::Editor) || changed
             }
+            Action::OpenHoconUsage {
+                file,
+                snapshot,
+                declaration,
+                usage,
+            } => {
+                return self.open_hocon_usage_by_stamp(file, snapshot, declaration, usage);
+            }
             Action::NavigateStickyScope(file, epoch, generation, revision, anchor) => {
                 if self.project_busy()
                     || self.project_is_modal()
@@ -1485,6 +1503,22 @@ third: value
             }
             Action::OpenRunSettings(root) => return self.open_run_settings(root),
             Action::OpenSettings => return self.open_settings(),
+            Action::HideAllCodeVision => {
+                if self.settings.current.code_vision {
+                    self.settings.current.code_vision = false;
+                    self.session_changed();
+                    return Effect::AppearanceChanged;
+                }
+                return Effect::None;
+            }
+            Action::HideHoconUsageLenses => {
+                if self.settings.current.hocon_usage_lenses {
+                    self.settings.current.hocon_usage_lenses = false;
+                    self.session_changed();
+                    return Effect::AppearanceChanged;
+                }
+                return Effect::None;
+            }
             Action::SearchLogs => return self.refresh_logs_search(),
             Action::MeasureLogDurations(generation, rows, count) => {
                 return self.measure_log_durations(generation, &rows[..count.min(rows.len())]);

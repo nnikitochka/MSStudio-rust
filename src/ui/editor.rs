@@ -30,6 +30,8 @@ use super::{
 mod brace_paint;
 pub(super) use brace_paint::BOLD_BRACE_FONT;
 mod caret;
+mod code_vision;
+pub(super) mod code_vision_popup;
 pub(super) mod color_preview;
 pub(super) mod completion;
 mod context_menu;
@@ -116,22 +118,21 @@ impl Studio {
             .nbt
             .as_ref()
             .filter(|_| model.log.as_ref().is_none_or(|log| !log.active));
-        context_menu::retain(
-            ui.ctx(),
-            model
-                .document
-                .as_ref()
-                .filter(|document| {
-                    ui.is_enabled()
-                        && document.editor_buffer.is_some()
-                        && model.log.as_ref().is_none_or(|log| !log.active)
-                        && model.large_text.is_none()
-                        && model.image.is_none()
-                        && nbt_model.is_none()
-                        && model.deferred.is_none()
-                })
-                .map(|d| surface::widget_id(d.epoch, d.id, d.generation)),
-        );
+        let active_owner = model
+            .document
+            .as_ref()
+            .filter(|document| {
+                ui.is_enabled()
+                    && document.editor_buffer.is_some()
+                    && model.log.as_ref().is_none_or(|log| !log.active)
+                    && model.large_text.is_none()
+                    && model.image.is_none()
+                    && nbt_model.is_none()
+                    && model.deferred.is_none()
+            })
+            .map(|d| surface::widget_id(d.epoch, d.id, d.generation));
+        context_menu::retain(ui.ctx(), active_owner);
+        code_vision_popup::retain(ui.ctx(), active_owner);
         nbt::retain(ui.ctx(), nbt_model);
         find::retain_large_viewer(
             ui.ctx(),

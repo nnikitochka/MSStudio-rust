@@ -764,81 +764,28 @@ pub(super) fn paint_task(painter: &Painter, rect: Rect, ch: char) {
     }
 }
 
-// One active Fenwick tree of measured/estimated logical row heights. Width,
-// owner, width and row count are part of the key; geometry is approximate
-// until a row is seen again after an edit; no retained Galley cache.
-// Estimates are corrected only by laying out visible rows. Prefix lookup and
-// individual corrections are O(log n), all offscreen rows remain unshaped.
-pub(super) struct Geometry {
-    heights: Vec<f32>,
-    tree: Vec<f32>,
+pub(super) use super::viewport::row_geometry::Geometry;
+fn markdown_heights(active: &EditorDocument, view: View, scale: f32) -> Geometry {
+    let doc = &active.document;
+    let count = super::folding::row_count(active);
+    let mut g = Geometry::measured(count);
+    for index in 0..count {
+        let physical = super::folding::physical(active, index);
+        let (block, cols) = doc
+            .markdown()
+            .and_then(|m| m.line(physical))
+            .map_or((Block::Literal, 0), |(line, _)| (line.block, line.columns));
+        let per_row =
+            ((view.width - SIDE * 2. - block_indent(block)) / (size(block) * 0.55 * scale)).max(1.);
+        let rows = (cols as f32 / per_row).ceil().max(1.);
+        g.set(
+            index,
+            (base_height(block) + (rows - 1.) * size(block) * 1.35) * scale,
+        );
+    }
+    g
 }
-impl Geometry {
-    fn new(active: &EditorDocument, view: View, scale: f32) -> Self {
-        let doc = &active.document;
-        let count = super::folding::row_count(active);
-        let mut g = Self {
-            heights: vec![0.; count],
-            tree: vec![0.; count + 1],
-        };
-        for index in 0..count {
-            let physical = super::folding::physical(active, index);
-            let (block, cols) = doc
-                .markdown()
-                .and_then(|m| m.line(physical))
-                .map_or((Block::Literal, 0), |(line, _)| (line.block, line.columns));
-            let per_row = ((view.width - SIDE * 2. - block_indent(block))
-                / (size(block) * 0.55 * scale))
-                .max(1.);
-            let rows = (cols as f32 / per_row).ceil().max(1.);
-            g.set(
-                index,
-                (base_height(block) + (rows - 1.) * size(block) * 1.35) * scale,
-            );
-        }
-        g
-    }
-    pub fn set(&mut self, index: usize, height: f32) {
-        let delta = height - self.heights[index];
-        if delta.abs() < 0.01 {
-            return;
-        }
-        self.heights[index] = height;
-        let mut i = index + 1;
-        while i < self.tree.len() {
-            self.tree[i] += delta;
-            i += i & (!i + 1);
-        }
-    }
-    pub fn count(&self) -> usize {
-        self.heights.len()
-    }
-    pub fn top(&self, index: usize) -> f32 {
-        let mut i = index.min(self.heights.len());
-        let mut y = 0.;
-        while i > 0 {
-            y += self.tree[i];
-            i &= i - 1;
-        }
-        y
-    }
-    pub fn total(&self) -> f32 {
-        self.top(self.heights.len())
-    }
-    pub fn row_at(&self, y: f32) -> usize {
-        let mut left = 0;
-        let mut right = self.heights.len();
-        while left < right {
-            let mid = (left + right) / 2;
-            if self.top(mid + 1) <= y {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-        left.min(self.heights.len().saturating_sub(1))
-    }
-}
+
 #[derive(Clone)]
 struct CachedGeometry {
     owner: Id,
@@ -874,7 +821,7 @@ pub(super) fn geometry(
         {
             return cache.data;
         }
-        let data = Arc::new(Mutex::new(Geometry::new(active, view, text_scale)));
+        let data = Arc::new(Mutex::new(markdown_heights(active, view, text_scale)));
         d.insert_temp(
             key,
             CachedGeometry {

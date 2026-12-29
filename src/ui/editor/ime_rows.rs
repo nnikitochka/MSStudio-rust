@@ -88,7 +88,7 @@ impl ImeRows<'_> {
                     );
                     content.painter().extend(shapes);
                 }
-                visual.paint(content.painter(), origin, row, self.palette);
+                visual.paint(content.painter(), origin, row, self.palette, None);
             } else {
                 let visual = if is_caret {
                     caret_line.take()

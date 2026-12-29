@@ -13,62 +13,7 @@ use crate::{
     projects::{artifact_stamp::FileStamp, artifact_zip},
 };
 
-const PATCH: &[u8] = b"patch.properties";
-const MAX_PATCH_METADATA: u64 = 16 * 1024;
-
-struct Declaration<'a> {
-    version: &'a str,
-    digest: [u8; 32],
-}
-
-fn declaration(bytes: &[u8]) -> Option<Declaration<'_>> {
-    let (mut version, mut digest) = (None, None);
-    for line in std::str::from_utf8(bytes).ok()?.lines() {
-        let line = line.trim_start_matches([' ', '\t', '\x0c']);
-        if line.is_empty() || line.starts_with(['#', '!']) {
-            continue;
-        }
-        // Только буквальная форма, записываемая Paperclip. Не интерпретируем
-        // экранированные ключи, продолжения строк и произвольные пути из JAR.
-        let (key, value) = line.split_once('=')?;
-        if key.is_empty()
-            || !key.bytes().all(|b| b.is_ascii_alphanumeric())
-            || value.ends_with('\\')
-        {
-            return None;
-        }
-        match key {
-            "version" if version.replace(value).is_some() => return None,
-            "patchedHash" if digest.replace(sources::parse_digest(value).ok()?).is_some() => {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    let version = version?;
-    if version.len() > 40
-        || !version.contains('.')
-        || !version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    Some(Declaration {
-        version,
-        digest: digest?,
-    })
-}
-
-fn require_default_settings(root: &Path) -> Result<(), MaterialError> {
-    match safe_open::open_regular_file(root, Path::new("paperclip.properties")) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        // Внешний файл может менять встроенные значения. Не подменяем его
-        // неподтверждённым кандидатом даже при совпадающем имени версии.
-        Ok(_) => Err(MaterialError::NoSource),
-        Err(_) => Err(MaterialError::InvalidSource),
-    }
-}
+use crate::projects::paperclip::{MAX_PATCH_METADATA, PATCH, declaration, has_default_settings};
 
 #[derive(Eq, PartialEq)]
 struct Runtime {
@@ -89,7 +34,9 @@ pub(super) fn read(
     remaining: &mut u64,
     kind: CatalogKind,
 ) -> Result<(MaterialSource, Vec<String>), MaterialError> {
-    require_default_settings(root)?;
+    if !has_default_settings(root).map_err(|_| MaterialError::InvalidSource)? {
+        return Err(MaterialError::NoSource);
+    }
     let entries = artifact_zip::read_selected(launcher, remaining, |name| {
         (name == PATCH).then_some((PATCH, MAX_PATCH_METADATA))
     })
@@ -156,7 +103,9 @@ pub(super) fn read(
     if stamp(&file)? != runtime.stamp || stamp(&open()?)? != runtime.stamp {
         return Err(MaterialError::InvalidSource);
     }
-    require_default_settings(root)?;
+    if !has_default_settings(root).map_err(|_| MaterialError::InvalidSource)? {
+        return Err(MaterialError::NoSource);
+    }
     let source = MaterialSource {
         kind: MaterialSourceKind::Core,
         jar: runtime.path.clone(),

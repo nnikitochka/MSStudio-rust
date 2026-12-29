@@ -41,7 +41,7 @@ pub(crate) fn is_build_cache_name(name: &OsStr) -> bool {
 }
 
 const CACHE_FILE: &str = "artifacts.json";
-const FORMAT_VERSION: u32 = 3; // v3 сохраняет provides и не принимает неполную старую схему
+const FORMAT_VERSION: u32 = 4; // v4 распознаёт декларацию версии старого Paperclip
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLUGIN_BYTES: usize = 768 * 1024;
 const MAX_PLUGIN_ENTRIES: usize = 4096;
@@ -231,9 +231,9 @@ impl Cache {
                 <= MAX_PLUGIN_BYTES
     }
 
-    fn artifacts(self) -> BuildArtifacts {
+    fn artifacts(self, root: &Path) -> BuildArtifacts {
         BuildArtifacts {
-            core: self.core.detection(),
+            core: self.core.detection().for_root(root),
             plugins: self
                 .plugin_jars
                 .into_iter()
@@ -257,9 +257,23 @@ struct CacheFormat {
 }
 
 fn decode(bytes: &[u8]) -> Option<Cache> {
-    serde_json::from_slice::<Cache>(bytes)
-        .ok()
-        .filter(Cache::valid)
+    let mut cache: Cache = serde_json::from_slice(bytes).ok()?;
+    if cache.version == 3 {
+        cache.version = FORMAT_VERSION;
+        if !cache.valid() {
+            return None;
+        }
+        // Остальные JAR уже были распознаны теми же правилами: не заставляем
+        // владельца большой сборки повторно разбирать каждый плагин.
+        cache.core.jars.retain(|jar| {
+            !jar.core
+                .as_ref()
+                .is_some_and(|c| c.kind == server_core::ServerCoreKind::Paperclip)
+        });
+        cache.version = 3;
+        return Some(cache);
+    }
+    cache.valid().then_some(cache)
 }
 
 fn supported_for_write(bytes: &[u8]) -> bool {
@@ -292,7 +306,7 @@ pub(super) fn refresh_cancellable(root: &Path, cancel: &AtomicBool) -> Option<Bu
     {
         let _ = write_cache(root, bytes, &encoded);
     }
-    Some(cache.artifacts())
+    Some(cache.artifacts(root))
 }
 
 /// Общая запись в защищённом каталоге .msstudio. Имена задают только
