@@ -6,7 +6,7 @@ use super::macos::Watches;
 #[cfg(windows)]
 use super::windows::Watches;
 use super::{
-    WatchDirectory, WatchEvent, WatchScope,
+    HoconChanges, WatchDirectory, WatchEvent, WatchScope,
     timing::{Debounce, Recovery},
 };
 use std::{
@@ -25,28 +25,40 @@ struct Desired {
     scope: Option<WatchScope>,
 }
 #[derive(Default)]
+struct Pending {
+    id: u64,
+    timing: Debounce,
+    renames: Vec<PathBuf>,
+    hocon: HoconChanges,
+    tree: bool,
+}
+#[derive(Default)]
 struct State {
     desired: Desired,
     stop: bool,
     event: Option<(u64, WatchEvent)>,
     next_source: u64,
-    sources: Vec<(u64, Debounce, Vec<PathBuf>)>,
+    sources: Vec<Pending>,
 }
 impl State {
     fn pending(&self) -> Debounce {
         let mut batch = Debounce::default();
-        for (_, pending, _) in &self.sources {
-            batch.merge(pending);
+        for source in &self.sources {
+            batch.merge(&source.timing);
         }
         batch
     }
-    fn take_candidates(&mut self) -> Vec<PathBuf> {
+    fn take_candidates(&mut self) -> (Vec<PathBuf>, HoconChanges, bool) {
         let mut candidates = Vec::new();
-        for (_, pending, names) in &mut self.sources {
-            *pending = Debounce::default();
-            candidates.append(names);
+        let mut changes = HoconChanges::None;
+        let mut tree = false;
+        for pending in &mut self.sources {
+            pending.timing = Debounce::default();
+            candidates.append(&mut pending.renames);
+            changes.merge(std::mem::take(&mut pending.hocon));
+            tree |= std::mem::take(&mut pending.tree);
         }
-        candidates
+        (candidates, changes, tree)
     }
 }
 pub(super) struct Shared {
@@ -97,7 +109,10 @@ impl Signal {
         let id = state.next_source;
         state.next_source = state.next_source.wrapping_add(1);
         if !state.stop && state.desired.serial == serial {
-            state.sources.push((id, Debounce::default(), Vec::new()));
+            state.sources.push(Pending {
+                id,
+                ..Default::default()
+            });
         }
         Self {
             shared: shared.clone(),
@@ -105,27 +120,26 @@ impl Signal {
             id,
         }
     }
+    #[cfg(test)]
     pub fn send(&self, hint: Hint) {
-        self.send_renames(hint, Vec::new());
+        self.queue(hint, Vec::new(), HoconChanges::Rescan);
     }
-    pub fn send_renames(&self, mut hint: Hint, renames: Vec<PathBuf>) {
-        if !hint.dirty {
+    pub fn queue(&self, mut hint: Hint, renames: Vec<PathBuf>, changes: HoconChanges) {
+        if !hint.dirty && matches!(changes, HoconChanges::None) {
             return;
         }
         let mut state = self.shared.state.lock().unwrap();
         if state.stop || state.desired.serial != self.serial {
             return;
         }
-        let was_empty = state
-            .sources
-            .iter()
-            .all(|(_, pending, _)| pending.deadline().is_none());
-        let Some((_, pending, candidates)) =
-            state.sources.iter_mut().find(|(id, _, _)| *id == self.id)
-        else {
+        let was_empty = state.sources.iter().all(|p| p.timing.deadline().is_none());
+        let Some(pending) = state.sources.iter_mut().find(|p| p.id == self.id) else {
             return;
         };
         const MAX_RENAMES: usize = 128;
+        pending.hocon.merge(changes);
+        pending.tree |= hint.dirty;
+        let candidates = &mut pending.renames;
         for name in renames {
             if candidates.contains(&name) {
                 continue;
@@ -136,7 +150,9 @@ impl Signal {
             }
             candidates.push(name);
         }
-        pending.push(Instant::now(), hint.rearm, hint.artifacts, hint.failure);
+        pending
+            .timing
+            .push(Instant::now(), hint.rearm, hint.artifacts, hint.failure);
         // A nonempty batch can only move its deadline later. No token storm.
         if was_empty {
             let _ = self.shared.signal.try_send(());
@@ -146,11 +162,11 @@ impl Signal {
         let state = self.shared.state.lock().unwrap();
         !state.stop
             && state.desired.serial == self.serial
-            && state.sources.iter().any(|(id, _, _)| *id == self.id)
+            && state.sources.iter().any(|p| p.id == self.id)
     }
     pub fn close(&self) {
         let mut state = self.shared.state.lock().unwrap();
-        state.sources.retain(|(id, _, _)| *id != self.id);
+        state.sources.retain(|p| p.id != self.id);
     }
 }
 
@@ -233,7 +249,14 @@ impl Drop for DirectoryWatcher {
     }
 }
 
-fn publish(shared: &Shared, desired: &Desired, available: bool, artifacts: bool) {
+fn publish(
+    shared: &Shared,
+    desired: &Desired,
+    available: bool,
+    artifacts: bool,
+    mut hocon: HoconChanges,
+    mut hocon_only: bool,
+) {
     let Some(scope) = desired.scope.clone() else {
         return;
     };
@@ -242,17 +265,20 @@ fn publish(shared: &Shared, desired: &Desired, available: bool, artifacts: bool)
         return;
     }
     let wake = state.event.is_none();
-    let artifacts = artifacts
-        || state
-            .event
-            .as_ref()
-            .is_some_and(|(_, event)| event.artifacts);
+    let mut artifacts = artifacts;
+    if let Some((_, prev)) = state.event.take() {
+        artifacts |= prev.artifacts;
+        hocon.merge(prev.hocon);
+        hocon_only &= prev.hocon_only;
+    }
     state.event = Some((
         desired.serial,
         WatchEvent {
             scope,
             available,
             artifacts,
+            hocon,
+            hocon_only,
         },
     ));
     drop(state);
@@ -267,7 +293,7 @@ fn arm(
     kind: WatchDirectory,
     watches: &mut Option<Watches>,
     recovery: &mut Recovery,
-    force_artifacts: bool,
+    refresh: (bool, HoconChanges),
     arm_once: &mut impl FnMut(
         &Path,
         WatchDirectory,
@@ -279,6 +305,7 @@ fn arm(
     let Some(scope) = &desired.scope else {
         return;
     };
+    let (force_artifacts, changes) = refresh;
     let mut retryable = true;
     let make_signal = || Signal::register(shared, desired.serial);
     for _ in 0..4 {
@@ -301,14 +328,34 @@ fn arm(
                 let artifacts =
                     kind == WatchDirectory::Build && (force_artifacts || next.artifacts);
                 retryable = next.retryable;
+                // При замене content stream событие могло ещё находиться в очереди
+                // старого backend. Не объявляем сохранённый дисковый индекс точным.
+                #[cfg(target_os = "linux")]
+                let contiguous = watches
+                    .as_ref()
+                    .is_some_and(|old| next.retains_content(old));
+                #[cfg(not(target_os = "linux"))]
+                let contiguous = false;
+                let changes = if !contiguous && kind == WatchDirectory::Build {
+                    HoconChanges::Rescan
+                } else {
+                    changes
+                };
                 // New notifications overlap the old. Content subscriptions on Linux can
                 // be retained unchanged for a directory-name-only rearm.
                 *watches = Some(next);
                 if available {
                     recovery.installed(Instant::now());
-                    publish(shared, desired, true, artifacts);
+                    publish(shared, desired, true, artifacts, changes, false);
                 } else if recovery.failed(Instant::now(), retryable) {
-                    publish(shared, desired, false, kind == WatchDirectory::Build);
+                    publish(
+                        shared,
+                        desired,
+                        false,
+                        kind == WatchDirectory::Build,
+                        HoconChanges::Rescan,
+                        false,
+                    );
                 }
                 return;
             }
@@ -328,7 +375,14 @@ fn arm(
         old.available = false;
     }
     if recovery.failed(Instant::now(), retryable) {
-        publish(shared, desired, false, kind == WatchDirectory::Build);
+        publish(
+            shared,
+            desired,
+            false,
+            kind == WatchDirectory::Build,
+            HoconChanges::Rescan,
+            false,
+        );
     }
 }
 
@@ -363,7 +417,7 @@ fn run(
                 kind,
                 &mut watches,
                 &mut recovery,
-                true,
+                (true, HoconChanges::Rescan),
                 &mut arm_once,
             );
             continue;
@@ -371,10 +425,10 @@ fn run(
         let now = Instant::now();
         let mut pending = state.pending();
         let mut batch = pending.take_due(now);
-        let candidates = if batch.is_some() {
+        let (candidates, mut changes, tree) = if batch.is_some() {
             state.take_candidates()
         } else {
-            Vec::new()
+            Default::default()
         };
         drop(state);
         if let Some(batch) = &mut batch
@@ -394,6 +448,9 @@ fn run(
             {
                 batch.rearm = true;
             }
+            if batch.rearm {
+                changes = HoconChanges::Rescan;
+            }
         }
         let retry = recovery.deadline();
         let retry_due = retry.is_some_and(|deadline| deadline <= now);
@@ -405,7 +462,14 @@ fn run(
                 .is_some_and(|w| std::mem::replace(&mut w.available, false));
             let first = recovery.failed(now, true);
             if first || was_available {
-                publish(shared, &desired, false, kind == WatchDirectory::Build);
+                publish(
+                    shared,
+                    &desired,
+                    false,
+                    kind == WatchDirectory::Build,
+                    HoconChanges::Rescan,
+                    false,
+                );
             }
             continue;
         }
@@ -415,13 +479,16 @@ fn run(
                 recovery = Recovery::default();
             }
             let refresh_all = retry_due || batch.is_some_and(|b| b.artifacts);
+            if retry_due || matches!(changes, HoconChanges::None) {
+                changes = HoconChanges::Rescan;
+            }
             arm(
                 shared,
                 &desired,
                 kind,
                 &mut watches,
                 &mut recovery,
-                refresh_all,
+                (refresh_all, changes),
                 &mut arm_once,
             );
             continue;
@@ -435,6 +502,8 @@ fn run(
                 &desired,
                 watches.available,
                 kind == WatchDirectory::Build && batch.artifacts,
+                changes,
+                !tree,
             );
             continue;
         }

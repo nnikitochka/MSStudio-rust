@@ -49,7 +49,7 @@ mod undo;
 pub use deletion::{
     DeleteFailure, DeleteRequest, FileDeletion, MAX_DELETE_ALIAS_CANDIDATES, PreparedDelete,
 };
-pub use directory_watch::{DirectoryWatcher, WatchDirectory, WatchEvent, WatchScope};
+pub use directory_watch::{DirectoryWatcher, HoconChanges, WatchDirectory, WatchEvent, WatchScope};
 pub use file_copy::{CopiedFile, CopyRequest, FileCopy, PasteRequest, PreparedCopy};
 pub use file_entry::same_name as same_entry_name;
 pub use import::{ImportConflicts, ImportMode};
@@ -431,6 +431,34 @@ impl Project {
     /// Возвращает также фактически прочитанные байты, даже при ошибке текста:
     /// вызывающий сможет ограничить весь объём чтения без обхода reader.
     pub fn read_text_metered(&self, id: &ProjectFileId) -> (Result<String, ProjectError>, usize) {
+        self.read_text_with_budget(id, MAX_FILE_BYTES)
+    }
+
+    /// Ограничивает фактическое чтение остатком бюджета вызывающего. Как и обычный
+    /// документ, возвращает исходный UTF-8 без преобразования BOM и переводов строк.
+    pub fn read_text_limited(
+        &self,
+        id: &ProjectFileId,
+        limit: usize,
+    ) -> Result<String, ProjectError> {
+        self.read_text_limited_metered(id, limit).0
+    }
+
+    /// Для общего бюджета нескольких зависимостей учитывает и отвергнутые
+    /// не-UTF-8/двоичные данные, уже прочитанные до проверки формата.
+    pub fn read_text_limited_metered(
+        &self,
+        id: &ProjectFileId,
+        limit: usize,
+    ) -> (Result<String, ProjectError>, usize) {
+        self.read_text_with_budget(id, MAX_FILE_BYTES.min(limit as u64))
+    }
+
+    fn read_text_with_budget(
+        &self,
+        id: &ProjectFileId,
+        limit: u64,
+    ) -> (Result<String, ProjectError>, usize) {
         let mut bytes = Vec::new();
         let read = (|| {
             let root = self.root(&id.root_id)?;
@@ -439,12 +467,12 @@ impl Project {
                 return Err(ProjectError::InvalidFilePath);
             }
             let file = safe_open::open_regular_file(root.path(), relative)?;
-            if file.metadata()?.len() > MAX_FILE_BYTES {
+            if file.metadata()?.len() > limit {
                 return Err(ProjectError::FileTooLarge);
             }
             // Размер мог измениться между проверкой и чтением.
-            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_FILE_BYTES {
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
                 return Err(ProjectError::FileTooLarge);
             }
             Ok(())

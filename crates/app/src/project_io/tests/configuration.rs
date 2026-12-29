@@ -175,6 +175,8 @@ fn configuration_groups_aggregate_and_reject_stale_root_and_deleted_file() {
     state.build_watch_event(WatchEvent {
         scope,
         available: true,
+        hocon_only: false,
+        hocon: Default::default(),
         artifacts: false,
     });
     let request = state.take_build_request().unwrap();

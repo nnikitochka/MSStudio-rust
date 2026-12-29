@@ -139,6 +139,8 @@ impl DirectorySubscription {
                         return scope.map(|(_, scope)| WatchEvent {
                             scope,
                             available: false,
+                            hocon_only: false,
+                            hocon: crate::domain::projects::HoconChanges::Rescan,
                             artifacts: directory == WatchDirectory::Build,
                         });
                     }
