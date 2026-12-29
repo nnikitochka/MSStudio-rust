@@ -666,7 +666,11 @@ impl Studio {
                 let find_link = |position| {
                     folding::link_hit(
                         &visual,
-                        active.document.links(),
+                        if editor_surface.is_some() && authoritative {
+                            active.document.interactive_links()
+                        } else {
+                            active.document.links()
+                        },
                         origin,
                         painter.clip_rect(),
                         position,
@@ -677,11 +681,15 @@ impl Studio {
                     && let Some(position) = response.hover_pos()
                     && let Some(hit) = find_link(position)
                 {
-                    links::underline(painter, hit.rect, color(palette.editor.link));
-                    if editor_surface.as_ref().map_or(authoritative, |surface| {
-                        surface.links_current()
-                            && (!active.editable || ui.input(|input| input.modifiers.ctrl))
-                    }) {
+                    let reference = active.document.reference_declaration(hit.range).is_some();
+                    let ctrl = ui.input(|input| input.modifiers.ctrl);
+                    let can_open = editor_surface.as_ref().map_or(authoritative, |surface| {
+                        surface.links_current() && (ctrl || !active.editable && !reference)
+                    });
+                    if !reference || can_open {
+                        links::underline(painter, hit.rect, color(palette.editor.link));
+                    }
+                    if can_open {
                         ui.ctx()
                             .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
                     }

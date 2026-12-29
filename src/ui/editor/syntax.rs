@@ -138,6 +138,7 @@ fn hocon_text_format(kind: HoconHighlightKind, palette: &EditorPalette) -> TextF
         Keyword | Escape | InvalidEscape | Include => palette.keyword,
         Comment => palette.comment,
         Substitution => palette.yaml_reference,
+        UnresolvedSubstitution => palette.error,
         Punctuation => palette.text,
     };
     TextFormat {

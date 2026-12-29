@@ -1,7 +1,13 @@
-//! Локальный анализ синтаксиса HOCON без чтения include и разрешения подстановок.
+//! Локальный анализ HOCON без чтения include и вычисления подстановок.
 
 mod grammar;
 mod lexer;
+mod material;
+mod path;
+mod references;
+
+pub use material::material_value_context;
+pub use references::ReferenceTarget;
 
 use std::time::Instant;
 
@@ -10,7 +16,69 @@ use crate::syntax::{
     PHASE_BUDGET, Structure, disjoint_ranges,
 };
 
-pub type HoconAnalysis = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
+type Syntax = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
+
+#[derive(Debug, Default)]
+pub struct HoconAnalysis {
+    syntax: Syntax,
+    references: Vec<ReferenceTarget>,
+}
+
+impl std::ops::Deref for HoconAnalysis {
+    type Target = Syntax;
+
+    fn deref(&self) -> &Self::Target {
+        &self.syntax
+    }
+}
+
+impl std::ops::DerefMut for HoconAnalysis {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.syntax
+    }
+}
+
+impl HoconAnalysis {
+    pub fn reference_targets(&self) -> &[ReferenceTarget] {
+        &self.references
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.syntax.bytes() + self.references.capacity() * size_of::<ReferenceTarget>()
+    }
+
+    pub fn project_visuals(&self, before: &str, after: &str) -> Option<Self> {
+        use HoconHighlightKind as H;
+        self.syntax
+            .project_highlights_with_visuals(
+                before,
+                after,
+                |kind| {
+                    matches!(
+                        kind,
+                        H::Key
+                            | H::String
+                            | H::Number
+                            | H::Comment
+                            | H::Substitution
+                            | H::UnresolvedSubstitution
+                    )
+                },
+                |kind| match kind {
+                    H::InvalidEscape => H::Escape,
+                    H::UnresolvedSubstitution => H::Substitution,
+                    _ => kind,
+                },
+                H::Number,
+                |_| false,
+            )
+            .map(|syntax| Self {
+                syntax,
+                references: Vec::new(),
+            })
+    }
+}
+
 pub type HoconHighlight = Highlight<HoconHighlightKind>;
 pub type HoconDiagnostic = Diagnostic<HoconDiagnosticKind>;
 
@@ -24,6 +92,7 @@ pub enum HoconHighlightKind {
     Escape,
     InvalidEscape,
     Substitution,
+    UnresolvedSubstitution,
     Include,
     Punctuation,
 }
@@ -32,6 +101,7 @@ pub enum HoconHighlightKind {
 pub enum HoconDiagnosticKind {
     Syntax,
     InvalidEscape,
+    UnresolvedReference,
     ResourceLimit,
     Unavailable,
 }
@@ -74,7 +144,7 @@ pub fn analyze(source: &str) -> HoconAnalysis {
     let Ok(mut lexical) = lexer::scan(source, deadline) else {
         return limited();
     };
-    let Ok(parsed) = grammar::check(source, &mut lexical.tokens, deadline) else {
+    let Ok(parsed) = grammar::check(source, &mut lexical.tokens, deadline, None) else {
         return limited();
     };
 
@@ -123,6 +193,9 @@ pub fn analyze(source: &str) -> HoconAnalysis {
         .map(|token| token.range())
         .chain(parsed.recovered)
         .collect();
+    let references = complete
+        .then(|| parsed.references?.finish(source, &lexical.tokens, deadline))
+        .flatten();
     for token in lexical.tokens {
         if let Some(kind) = token.style {
             if lexical.spans.len() == MAX_HIGHLIGHTS {
@@ -156,6 +229,16 @@ pub fn analyze(source: &str) -> HoconAnalysis {
             })
             .map(|span| span.range.clone()),
     );
+    if let Some((_, diagnostics)) = &references
+        && lexical.spans.len() + diagnostics.len() <= MAX_HIGHLIGHTS
+    {
+        lexical
+            .spans
+            .extend(diagnostics.iter().map(|diagnostic| HoconHighlight {
+                range: diagnostic.range.clone(),
+                kind: HoconHighlightKind::UnresolvedSubstitution,
+            }));
+    }
     match disjoint_ranges(&lexical.spans, priority) {
         Ok(spans) if Instant::now() < deadline => result.highlights = spans,
         Ok(_) | Err(HighlightError::ResourceLimit) => return limited(),
@@ -173,12 +256,17 @@ pub fn analyze(source: &str) -> HoconAnalysis {
     }
     if result.diagnostics.is_empty() {
         result.set_numeric_values(parsed.numbers);
+        if let Some((targets, diagnostics)) = references {
+            result.references = targets;
+            result.diagnostics.extend(diagnostics);
+        }
     }
     result
 }
 
 fn priority(kind: HoconHighlightKind) -> u8 {
     match kind {
+        HoconHighlightKind::UnresolvedSubstitution => 4,
         HoconHighlightKind::InvalidEscape => 3,
         HoconHighlightKind::Escape => 2,
         _ => 1,
@@ -186,14 +274,13 @@ fn priority(kind: HoconHighlightKind) -> u8 {
 }
 
 fn limited() -> HoconAnalysis {
-    HoconAnalysis {
-        diagnostics: vec![HoconDiagnostic {
-            range: 0..0,
-            kind: HoconDiagnosticKind::ResourceLimit,
-            reason: None,
-        }],
-        ..HoconAnalysis::default()
-    }
+    let mut result = HoconAnalysis::default();
+    result.diagnostics.push(HoconDiagnostic {
+        range: 0..0,
+        kind: HoconDiagnosticKind::ResourceLimit,
+        reason: None,
+    });
+    result
 }
 
 #[cfg(test)]

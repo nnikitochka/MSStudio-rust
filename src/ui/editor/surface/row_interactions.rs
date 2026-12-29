@@ -238,7 +238,7 @@ impl Surface<'_> {
                     {
                         hit.link = crate::ui::editor::folding::link_hit(
                             visual,
-                            self.active.document.links(),
+                            self.active.document.interactive_links(),
                             origin,
                             text_area,
                             hit.pos,

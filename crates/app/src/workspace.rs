@@ -155,12 +155,34 @@ pub struct FileMetadata {
 struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
+    interactive_links: Option<Box<[std::ops::Range<usize>]>>,
 }
 
 impl SyntaxSnapshot {
     fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
         let links = analysis.detect_links(text).into_boxed_slice();
-        Arc::new(Self { analysis, links })
+        let interactive_links = match &analysis {
+            SyntaxAnalysis::Hocon(hocon) if !hocon.reference_targets().is_empty() => {
+                let mut ranges: Vec<_> = links
+                    .iter()
+                    .cloned()
+                    .chain(
+                        hocon
+                            .reference_targets()
+                            .iter()
+                            .map(|target| target.source()),
+                    )
+                    .collect();
+                ranges.sort_unstable_by_key(|range| range.start);
+                Some(ranges.into_boxed_slice())
+            }
+            _ => None,
+        };
+        Arc::new(Self {
+            analysis,
+            links,
+            interactive_links,
+        })
     }
 }
 
@@ -252,7 +274,14 @@ impl PreviewMetadata {
         let syntax = match &self.analysis {
             Some(
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
-            ) => snapshot.analysis.bytes() + std::mem::size_of_val(snapshot.links.as_ref()),
+            ) => {
+                snapshot.analysis.bytes()
+                    + std::mem::size_of_val(snapshot.links.as_ref())
+                    + snapshot
+                        .interactive_links
+                        .as_deref()
+                        .map_or(0, std::mem::size_of_val)
+            }
             None => 0,
         };
         syntax
@@ -542,6 +571,25 @@ impl PreviewText {
             ) => &snapshot.links,
             None => &[],
         }
+    }
+
+    /// Общая геометрия жеста для URL комментария и локального объявления.
+    /// При проекции прежнего анализа доступна только визуальная подсветка URL.
+    pub fn interactive_links(&self) -> &[std::ops::Range<usize>] {
+        match &self.metadata.analysis {
+            Some(AnalysisSnapshot::Authoritative(snapshot)) => snapshot
+                .interactive_links
+                .as_deref()
+                .unwrap_or(&snapshot.links),
+            _ => self.links(),
+        }
+    }
+
+    pub fn reference_declaration(
+        &self,
+        source: &std::ops::Range<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.analysis()?.reference_declaration(source)
     }
 
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {

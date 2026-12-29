@@ -129,6 +129,7 @@ pub enum SyntaxDiagnosticKind {
     Syntax,
     DuplicateKey,
     UnknownAlias,
+    UnresolvedReference,
     InvalidUnicodeEscape,
     InvalidEscape,
     Uncertain,
@@ -145,6 +146,7 @@ impl SyntaxDiagnosticKind {
             Self::Syntax
                 | Self::DuplicateKey
                 | Self::UnknownAlias
+                | Self::UnresolvedReference
                 | Self::InvalidUnicodeEscape
                 | Self::InvalidEscape
                 | Self::Extension
@@ -366,6 +368,16 @@ impl SyntaxAnalysis {
         }
     }
 
+    pub(super) fn reference_declaration(&self, source: &Range<usize>) -> Option<Range<usize>> {
+        let Self::Hocon(analysis) = self else {
+            return None;
+        };
+        let targets = analysis.reference_targets();
+        let index = targets.partition_point(|target| target.source().start < source.start);
+        let target = targets.get(index)?;
+        (target.source() == *source).then(|| target.declaration())
+    }
+
     pub fn bytes(&self) -> usize {
         match self {
             Self::Yaml(analysis) => analysis.bytes(),
@@ -384,9 +396,8 @@ impl SyntaxAnalysis {
     /// ошибка могла уже исчезнуть, а новый парсер ещё не ответил.
     pub(crate) fn project_highlights(&self, before: &str, after: &str) -> Option<Self> {
         use crate::domain::{
-            hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
-            properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
-            yaml::YamlHighlightKind as Y,
+            json::JsonHighlightKind as J, properties::PropertiesHighlightKind as P,
+            toml::TomlHighlightKind as T, yaml::YamlHighlightKind as Y,
         };
         match self {
             Self::Yaml(a) => a
@@ -447,27 +458,7 @@ impl SyntaxAnalysis {
                     |_| false,
                 )
                 .map(Self::Json),
-            Self::Hocon(a) => a
-                .project_highlights_with_visuals(
-                    before,
-                    after,
-                    |kind| {
-                        matches!(
-                            kind,
-                            H::Key | H::String | H::Number | H::Comment | H::Substitution
-                        )
-                    },
-                    |kind| {
-                        if kind == H::InvalidEscape {
-                            H::Escape
-                        } else {
-                            kind
-                        }
-                    },
-                    H::Number,
-                    |_| false,
-                )
-                .map(Self::Hocon),
+            Self::Hocon(a) => a.project_visuals(before, after).map(Self::Hocon),
             Self::Snbt(a) => a
                 .project_highlights_with_visuals(
                     before,
@@ -688,6 +679,9 @@ impl SyntaxAnalysis {
                 kind: match diagnostic.kind {
                     HoconDiagnosticKind::Syntax => SyntaxDiagnosticKind::Syntax,
                     HoconDiagnosticKind::InvalidEscape => SyntaxDiagnosticKind::InvalidEscape,
+                    HoconDiagnosticKind::UnresolvedReference => {
+                        SyntaxDiagnosticKind::UnresolvedReference
+                    }
                     HoconDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
                     HoconDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },

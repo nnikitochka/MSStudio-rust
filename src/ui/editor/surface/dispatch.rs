@@ -126,7 +126,10 @@ impl Surface<'_> {
                 model.revision,
                 &self.pointer,
                 distance,
-                self.active.editable,
+                |range| {
+                    self.active.editable
+                        || self.active.document.reference_declaration(range).is_some()
+                },
             )
         {
             // Один явный переход не меняет диапазон и не делит пакет
@@ -137,7 +140,13 @@ impl Surface<'_> {
             self.state.skip_reveal = true;
             if let comment_link::Outcome::Open(range) = link {
                 commands.clear();
-                commands.push(EditorInput::OpenCommentLink { range });
+                commands.push(
+                    if self.active.document.reference_declaration(&range).is_some() {
+                        EditorInput::NavigateReference { range }
+                    } else {
+                        EditorInput::OpenCommentLink { range }
+                    },
+                );
             }
         } else if self.enabled {
             if !self.links_current() {

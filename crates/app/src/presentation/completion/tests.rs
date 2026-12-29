@@ -401,3 +401,47 @@ fn only_key_edit_and_horizontal_caret_changes_keep_the_session() {
         None
     );
 }
+
+#[test]
+fn material_plans_use_confirmed_context_in_each_config_format() {
+    for (kind, with_cursor, prefix, quote) in [
+        (FileKind::Yaml, "Material: di|", "di", false),
+        (FileKind::Hocon, "item.MATERIAL = \"DI|RT\"", "DI", false),
+        (FileKind::Json, r#"{"material": DI|RT}"#, "DI", true),
+        (FileKind::Toml, "material = |", "", true),
+        (FileKind::Properties, "Material=di|rt\n", "di", false),
+    ] {
+        let caret = with_cursor.find('|').unwrap();
+        let text = with_cursor.replacen('|', "", 1);
+        let plan = material_plan(kind, &text, caret).expect(with_cursor);
+        assert_eq!(plan.prefix, prefix);
+        assert_eq!(plan.needs_quotes, quote);
+        let mut candidate = CompletionCandidate::from("DIAMOND");
+        if quote {
+            candidate.insertion = CandidateInsertion::QuotedMaterial;
+        }
+        let range = plan.range.clone();
+        let items = CompletionItems {
+            range: plan.range,
+            needs_colon: plan.needs_colon,
+            candidates: vec![candidate],
+            prefix: plan.prefix,
+            case: CompletionCase::FollowLastAsciiLetter {
+                default_lowercase: false,
+            },
+        };
+        let expected = if prefix == "di" { "diamond" } else { "DIAMOND" };
+        for replace_suffix in [false, true] {
+            let (replaced, inserted) = items.replacement(0, caret, replace_suffix).unwrap();
+            if quote {
+                assert_eq!(replaced, range);
+                assert_eq!(inserted, format!("\"{expected}\""));
+            } else {
+                assert_eq!(inserted, expected);
+                let mut applied = text.clone();
+                applied.replace_range(replaced, &inserted);
+                assert_eq!(applied.matches('"').count(), text.matches('"').count());
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Контекстная подсказка YAML. Запрос привязан к документу, ревизии и корню.
+//! Контекстная подсказка конфигураций. Запрос привязан к документу, ревизии и корню.
 use std::{
     borrow::Cow,
     ops::Range,
@@ -16,12 +16,13 @@ use super::{EditorBatch, EditorInput, Presentation};
 use crate::{
     domain::{
         editor_engine::Revision,
+        hocon, json,
         project_files::FileKind,
         projects::{
             BuildArtifacts, CatalogKind, CoreDetection, MaterialCatalog, MaterialError, PluginJar,
             ProjectId, ProjectRepository, RootBinding,
         },
-        yaml,
+        properties, toml, yaml,
     },
     localization::Key,
     workspace::{FileId, TextSource},
@@ -60,6 +61,7 @@ impl Eq for CatalogPin {}
 pub struct CompletionRequest {
     pub target: CompletionTarget,
     provider: CompletionProvider<'static>,
+    file_kind: FileKind,
     text: TextSource,
     catalog_pin: Option<CatalogPin>,
     sound_catalog: Option<SoundCatalog>,
@@ -166,6 +168,7 @@ struct CompletionPlan<'a> {
     range: Range<usize>,
     prefix: String,
     needs_colon: bool,
+    needs_quotes: bool,
     source: CompletionSource<'a>,
 }
 
@@ -206,6 +209,7 @@ impl<'a> CompletionProvider<'a> {
                         range: context.range,
                         prefix: context.prefix,
                         needs_colon: false,
+                        needs_quotes: false,
                         source,
                     });
                 }
@@ -231,22 +235,40 @@ impl<'a> CompletionProvider<'a> {
                     range,
                     prefix: context.prefix,
                     needs_colon: context.needs_colon,
+                    needs_quotes: false,
                     source,
                 })
             }
-            Self::MaterialValue => {
-                let context = yaml::material_value_context(text, caret)?;
-                Some(CompletionPlan {
-                    range: context.range,
-                    prefix: context.prefix,
-                    needs_colon: false,
-                    source: CompletionSource::Materials {
-                        default_lowercase: false,
-                    },
-                })
-            }
+            Self::MaterialValue => material_plan(FileKind::Yaml, text, caret),
         }
     }
+}
+
+fn material_plan(kind: FileKind, text: &str, caret: usize) -> Option<CompletionPlan<'static>> {
+    let context = match kind {
+        FileKind::Yaml => {
+            let context = yaml::material_value_context(text, caret)?;
+            msstudio_languages::MaterialValueContext {
+                range: context.range,
+                prefix: context.prefix,
+                needs_quotes: false,
+            }
+        }
+        FileKind::Hocon => hocon::material_value_context(text, caret)?,
+        FileKind::Json => json::material_value_context(text, caret)?,
+        FileKind::Toml => toml::material_value_context(text, caret)?,
+        FileKind::Properties => properties::material_value_context(text, caret)?,
+        _ => return None,
+    };
+    Some(CompletionPlan {
+        range: context.range,
+        prefix: context.prefix,
+        needs_colon: false,
+        needs_quotes: context.needs_quotes,
+        source: CompletionSource::Materials {
+            default_lowercase: false,
+        },
+    })
 }
 
 /// Регистр зависит от источника, а не от редактора или механизма lookup.
@@ -270,6 +292,7 @@ pub struct CompletionCandidate {
 /// Способ записи и способ сравнения не смешиваются с регистром.
 enum CandidateInsertion {
     LegacyMaterial,
+    QuotedMaterial,
     Literal(Box<str>),
     Catalog {
         source: CatalogSource,
@@ -369,7 +392,14 @@ impl CompletionRequest {
         self,
         repository: Result<ProjectRepository, crate::domain::projects::ProjectError>,
     ) -> CompletionOutcome {
-        let Some(context) = self.provider.plan(&self.text, self.target.caret) else {
+        let plan = if self.file_kind == FileKind::Yaml {
+            self.provider.plan(&self.text, self.target.caret)
+        } else if matches!(self.provider, CompletionProvider::MaterialValue) {
+            material_plan(self.file_kind, &self.text, self.target.caret)
+        } else {
+            None
+        };
+        let Some(context) = plan else {
             return CompletionOutcome::NoContext;
         };
         let (source, default_lowercase, filter, legacy) = match context.source {
@@ -467,7 +497,13 @@ impl CompletionRequest {
                 CompletionCase::Preserve
             };
             let candidates = if legacy {
-                catalog_candidates(names)
+                let mut candidates = catalog_candidates(names);
+                if context.needs_quotes {
+                    for candidate in &mut candidates {
+                        candidate.insertion = CandidateInsertion::QuotedMaterial;
+                    }
+                }
+                candidates
             } else {
                 dynamic_candidates(names, source, filter.as_ref())
             };
@@ -649,6 +685,10 @@ impl CompletionItems {
                     text.push_str(": ");
                 }
                 return Some((self.range.clone(), text));
+            }
+            CandidateInsertion::QuotedMaterial => {
+                let name = self.display_name(index)?;
+                return Some((self.range.clone(), format!("\"{name}\"")));
             }
             CandidateInsertion::LegacyMaterial => {}
         }
@@ -893,7 +933,14 @@ impl Presentation {
             return None;
         }
         let (project, root, source) = self.registered_file(target.id)?;
-        if FileKind::from_path(source.relative_path()) != FileKind::Yaml {
+        if !matches!(
+            FileKind::from_path(source.relative_path()),
+            FileKind::Yaml
+                | FileKind::Hocon
+                | FileKind::Json
+                | FileKind::Toml
+                | FileKind::Properties
+        ) {
             return None;
         }
         Some(CompletionTarget {
@@ -946,6 +993,7 @@ impl Presentation {
         Some(CompletionRequest {
             target,
             provider,
+            file_kind: FileKind::from_path(source.relative_path()),
             text,
             catalog_pin,
             sound_catalog,

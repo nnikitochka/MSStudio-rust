@@ -17,7 +17,10 @@ fn matches_lightbend_1_4_9_synthetic_fixture() {
     for case in cases {
         let analyzed = analyze(&case.source);
         assert_eq!(
-            analyzed.diagnostics.is_empty(),
+            analyzed
+                .diagnostics
+                .iter()
+                .all(|finding| finding.kind == HoconDiagnosticKind::UnresolvedReference),
             case.valid,
             "{:?} => {:?}",
             case.source,
@@ -315,5 +318,125 @@ fn precise_parser_branch_reasons() {
             .first()
             .unwrap_or_else(|| panic!("{source}"));
         assert_eq!(first.reason, Some(Hocon(reason)), "{source}");
+    }
+}
+
+#[test]
+fn hocon_references_use_proven_segments_forward_and_previous_self() {
+    let source = concat!(
+        "forward = ${root.\"а.б\".count}\n",
+        "root { \"а.б\" { count = 1 } }\n",
+        "root.other = 2\n",
+        "setting = 3\n",
+        "setting = ${setting}\n",
+        "setting = 4\n",
+        "exact = ${setting}\n",
+        "root.\"а.б\".count = 9\n",
+    );
+    let analysis = analyze(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let at = |needle: &str| source.find(needle).unwrap();
+    let mapped: Vec<_> = analysis
+        .reference_targets()
+        .iter()
+        .map(|r| (&source[r.source()], r.declaration().start))
+        .collect();
+    assert_eq!(
+        mapped,
+        [
+            ("root", at("root.\"а.б\".count = 9")),
+            ("а.б", at("\"а.б\".count = 9") + 1),
+            ("count", at("count = 9")),
+            ("setting", at("setting = 3")),
+            ("setting", at("setting = 4")),
+        ]
+    );
+}
+
+#[test]
+fn hocon_missing_references_stop_at_external_or_opaque_scopes() {
+    let source = concat!(
+        "normal = ${missing_key}\n",
+        "optional = ${?another_missing}\n",
+        "external = ${FIXTURE_UNAVAILABLE_ENV}\n",
+        "literal = \"${not_a_reference}\"\n",
+        "# ${neither}\n",
+        "items = [{ hidden = 1 }]\n",
+        "cannot_see = ${hidden}\n",
+        "prefix.a = 1\n",
+        "prefix = ${?external_value}\n",
+        "prefix.b = 2\n",
+        "not_proven = ${prefix.a}\n",
+        "independent { include file(\"fixture.conf\") }\n",
+        "maybe_external = ${independent.unknown}\n",
+    );
+    let analysis = analyze(source);
+    assert_eq!(
+        analysis
+            .diagnostics
+            .iter()
+            .map(|d| (&source[d.range.clone()], d.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("missing_key", HoconDiagnosticKind::UnresolvedReference),
+            ("hidden", HoconDiagnosticKind::UnresolvedReference),
+        ]
+    );
+    assert!(analysis.reference_targets().iter().all(|target| {
+        let start = source.find("not_proven = ").unwrap();
+        !(target.source().start > start && &source[target.source()] == "a")
+    }));
+    assert!(
+        analyze("include file(\"fixture.conf\")\nvalue = ${missing}")
+            .diagnostics
+            .is_empty()
+    );
+    assert!(
+        analyze("value = ${missing}\ninvalid = {")
+            .reference_targets()
+            .is_empty()
+    );
+}
+
+#[test]
+fn hocon_material_only_proposes_actual_single_values_and_preserves_quotes() {
+    for (with_caret, value, prefix) in [
+        ("root { \"MATERIAL\" = \"di|A\" # keep\n}", "diA", "di"),
+        ("first.second.Material: DI|A", "DIA", "DI"),
+        ("items = [{material=di|}]", "di", "di"),
+        ("material = | # keep\nother = 1", "", ""),
+        ("{ material = |, other = 1 }", "", ""),
+        ("material = \"|\"", "", ""),
+    ] {
+        let caret = with_caret.find('|').unwrap();
+        let source = with_caret.replacen('|', "", 1);
+        let context = material_value_context(&source, caret).expect(with_caret);
+        assert_eq!(&source[context.range], value, "{with_caret}");
+        assert_eq!(context.prefix, prefix, "{with_caret}");
+        assert!(!context.needs_quotes);
+    }
+    for with_caret in [
+        "material = ${di|}",
+        "material = di| tail",
+        "material = [di|]",
+        "material = \"\"\"di|\"\"\"",
+        "other = \"material = di|\"",
+        "\"root.material\" = di|",
+        "material_type = di|",
+        "is_material = di|",
+        "material += di|",
+        "# material = di|",
+        "material = |\n DIAMOND",
+        "material = DIAMOND # |",
+    ] {
+        let caret = with_caret.find('|').unwrap();
+        assert!(
+            material_value_context(&with_caret.replacen('|', "", 1), caret).is_none(),
+            "{with_caret}"
+        );
     }
 }

@@ -81,6 +81,9 @@ pub enum EditorInput {
     OpenCommentLink {
         range: Range<usize>,
     },
+    NavigateReference {
+        range: Range<usize>,
+    },
     DropSelection {
         source: Selection,
         target: usize,
@@ -154,6 +157,7 @@ impl EditorInput {
                 | Self::Diagnostic(_)
                 | Self::FindJump { .. }
                 | Self::OpenCommentLink { .. }
+                | Self::NavigateReference { .. }
                 | Self::Move { .. }
                 | Self::MoveVertical { .. }
                 | Self::ScrollRows(_)
@@ -1209,6 +1213,7 @@ impl Workspace {
                     command,
                     EditorInput::DropSelection { .. }
                         | EditorInput::OpenCommentLink { .. }
+                        | EditorInput::NavigateReference { .. }
                         | EditorInput::PastePrimaryAt { .. }
                 )
             })
@@ -1355,6 +1360,22 @@ impl Workspace {
                         }
                         if outcome == Ok(EditOutcome::TextChanged) {
                             feedback.find_resume = Some(editor.buffer.selections().primary().head);
+                        }
+                        outcome
+                    }
+                    EditorInput::NavigateReference { range } => {
+                        let Some(AnalysisSnapshot::Authoritative(snapshot)) =
+                            &editor.metadata.analysis
+                        else {
+                            continue;
+                        };
+                        let Some(target) = snapshot.analysis.reference_declaration(&range) else {
+                            continue;
+                        };
+                        let outcome = editor.find_jump(target, false);
+                        if outcome.is_ok() {
+                            feedback.reveal_caret = true;
+                            feedback.changed = true;
                         }
                         outcome
                     }

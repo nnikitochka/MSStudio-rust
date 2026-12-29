@@ -1,4 +1,4 @@
-//! Проверка структуры HOCON. Объекты не материализуются, ссылки не разрешаются.
+//! Проверка структуры HOCON и сбор доказательств, без вычисления значений.
 
 use std::{ops::Range, time::Instant};
 
@@ -8,6 +8,8 @@ use crate::syntax::{DiagnosticReason, Structure};
 use super::{
     HoconDiagnostic, HoconDiagnosticKind, HoconDiagnosticReason as R, HoconHighlightKind as H,
     lexer::{Kind, Token},
+    path,
+    references::{Builder, Field, Shape},
 };
 
 const MAX_DEPTH: usize = 128;
@@ -27,9 +29,19 @@ pub(super) struct Parsed {
     pub(super) numbers: Vec<Range<usize>>,
     pub(super) error: Option<HoconDiagnostic>,
     pub(super) recovered: Vec<Range<usize>>,
+    pub(super) references: Option<Builder>,
+    pub(super) material: Option<Range<usize>>,
 }
 
-pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Result<Parsed> {
+pub(super) fn check(
+    source: &str,
+    tokens: &mut [Token],
+    deadline: Instant,
+    material_at: Option<usize>,
+) -> Result<Parsed> {
+    let references = (material_at.is_none()
+        && tokens.iter().any(|token| token.kind == Kind::Substitution))
+    .then(Builder::default);
     let mut parser = Parser {
         source,
         tokens,
@@ -41,6 +53,11 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
         numbers: Vec::new(),
         recovered: Vec::new(),
         folds: FoldBuilder::default(),
+        references,
+        scope: Some(0),
+        owner: None,
+        material_at,
+        material: None,
     };
     let completed = (|| {
         parser.newlines();
@@ -85,6 +102,8 @@ pub(super) fn check(source: &str, tokens: &mut [Token], deadline: Instant) -> Re
         numbers: parser.numbers,
         error,
         recovered,
+        references: parser.references,
+        material: parser.material,
     })
 }
 
@@ -102,6 +121,7 @@ struct ValueEvidence {
     number: Option<Range<usize>>,
     sticky: Option<Range<usize>>,
     recovered: bool,
+    shape: Shape,
 }
 
 struct Parser<'a> {
@@ -115,6 +135,11 @@ struct Parser<'a> {
     numbers: Vec<Range<usize>>,
     recovered: Vec<HoconDiagnostic>,
     folds: FoldBuilder,
+    references: Option<Builder>,
+    scope: Option<usize>,
+    owner: Option<Field>,
+    material_at: Option<usize>,
+    material: Option<Range<usize>>,
 }
 
 impl Parser<'_> {
@@ -174,12 +199,26 @@ impl Parser<'_> {
             let mut evidence = ValueEvidence::default();
             if self.include_keyword() {
                 self.include()?;
+                if let Some((references, scope)) = self.references.as_mut().zip(self.scope) {
+                    references.include(scope, start);
+                }
             } else {
-                let key_start = self.position;
-                self.path(H::Key)?;
-                let valid_key = self.tokens[key_start..self.position]
-                    .iter()
-                    .all(|token| token.valid);
+                let key = self.path(H::Key)?;
+                let valid_key = self.tokens[key.clone()].iter().all(|token| token.valid);
+                let scope = self.scope;
+                let owner = self.owner;
+                let field = if let Some((index, scope)) = self.references.as_mut().zip(scope) {
+                    let field = index.declare(scope, self.source, &self.tokens[key.clone()]);
+                    if field.is_none() {
+                        // Неполный индекс не доказывает отсутствия ключа.
+                        self.references = None;
+                    }
+                    field
+                } else {
+                    None
+                };
+                self.scope = field.map(|field| field.node);
+                self.owner = field.or(owner);
                 self.newlines();
                 match self.kind() {
                     Some(Kind::OpenObject) => {
@@ -189,6 +228,7 @@ impl Parser<'_> {
                         self.object(true, depth + 1)?;
                         self.record(object);
                         evidence.sticky = self.sticky_range(start);
+                        evidence.shape = Shape::Object;
                     }
                     Some(Kind::Colon | Kind::Equals | Kind::Append) => {
                         if self.kind() == Some(Kind::Append) && self.arrays > 0 {
@@ -196,9 +236,33 @@ impl Parser<'_> {
                             // списка не имеют такого HOCON-пути в Lightbend.
                             return Err(self.error(R::AppendInsideArray));
                         }
+                        let material = self.material_at.filter(|&caret| {
+                            valid_key
+                                && self.kind() != Some(Kind::Append)
+                                && self.tokens[key.end - 1].end <= caret
+                                && self.range().end <= caret
+                                && !self.source[self.tokens[key.end - 1].end..caret]
+                                    .contains(['\r', '\n'])
+                        });
+                        let append = self.kind() == Some(Kind::Append);
                         self.advance()?;
                         self.newlines();
                         evidence = self.object_value(depth, start, end)?;
+                        if let Some(caret) = material
+                            && let Some(literal) = evidence.literal.as_ref()
+                            && literal.start <= caret
+                            && caret <= literal.end
+                            && path::segments(self.source, &self.tokens[key])
+                                .and_then(|mut segments| segments.pop())
+                                .is_some_and(|segment| {
+                                    segment.name.eq_ignore_ascii_case("material")
+                                })
+                        {
+                            self.material = Some(literal.clone());
+                        }
+                        if append {
+                            evidence.shape = Shape::Leaf;
+                        }
                     }
                     _ => {
                         return Err(self.error(if self.kind().is_none() && braced {
@@ -207,6 +271,11 @@ impl Parser<'_> {
                             R::ExpectedAssignment
                         }));
                     }
+                }
+                self.scope = scope;
+                self.owner = owner;
+                if let Some((index, field)) = self.references.as_mut().zip(field) {
+                    index.shape(field, evidence.shape);
                 }
                 if !valid_key {
                     evidence.literal = None;
@@ -270,6 +339,7 @@ impl Parser<'_> {
         self.check_depth(depth)?;
         let open = self.tokens[self.position - 1].start;
         self.arrays += 1;
+        let scope = self.scope.take();
         self.newlines();
         while self.kind() != Some(Kind::CloseArray) {
             if self.kind().is_none() {
@@ -281,6 +351,7 @@ impl Parser<'_> {
         }
         self.advance()?;
         self.arrays -= 1;
+        self.scope = scope;
         self.fold_container(open, FoldKind::Array, "[...]");
         Ok(())
     }
@@ -329,10 +400,13 @@ impl Parser<'_> {
         let mut only_compounds = true;
         let mut literal = None;
         let mut number = None;
+        let mut shape = None;
         loop {
             let at = self.range();
             let quoted = self.kind() == Some(Kind::Quoted);
             let token = self.current();
+            let optional =
+                self.kind() == Some(Kind::Substitution) && self.source[at.clone()].ends_with('?');
             let kind = match self.kind() {
                 Some(Kind::OpenObject) => {
                     self.advance()?;
@@ -387,6 +461,16 @@ impl Parser<'_> {
             } else {
                 self.record(at.start);
             }
+            let next_shape = match kind {
+                ValueKind::Object => Shape::Object,
+                ValueKind::Array | ValueKind::Simple => Shape::Leaf,
+                ValueKind::Unknown if optional => Shape::Optional,
+                ValueKind::Unknown => Shape::Opaque,
+            };
+            shape = Some(match shape {
+                Some(previous) if previous != next_shape => Shape::Opaque,
+                _ => next_shape,
+            });
             compound |= matches!(kind, ValueKind::Object | ValueKind::Array);
             only_compounds &= matches!(kind, ValueKind::Object | ValueKind::Array);
             previous = Some(kind);
@@ -402,11 +486,13 @@ impl Parser<'_> {
                     .then(|| self.sticky_range(anchor))
                     .flatten(),
                 recovered: false,
+                shape: shape.unwrap_or_default(),
             })
         }
     }
 
-    fn path(&mut self, style: H) -> Result {
+    fn path(&mut self, style: H) -> Result<Range<usize>> {
+        let first = self.position;
         let start = self.range().start;
         let mut segment = false;
         let mut previous_end = None;
@@ -444,12 +530,13 @@ impl Parser<'_> {
             ));
         }
         self.record(start);
-        Ok(())
+        Ok(first..self.position)
     }
 
     fn substitution(&mut self) -> Result {
+        let optional = self.source[self.range()].ends_with('?');
         self.advance()?;
-        self.path(H::Substitution)?;
+        let path = self.path(H::Substitution)?;
         // Lightbend Config 1.4.9: список можно подставить с суффиксом [].
         if self.kind() == Some(Kind::OpenArray) {
             let end = self.current().expect("kind checked").end;
@@ -467,6 +554,9 @@ impl Parser<'_> {
             return Err(self.error(R::UnclosedSubstitution));
         }
         self.mark(H::Substitution);
+        if let Some(index) = &mut self.references {
+            index.reference(path, self.owner, optional);
+        }
         self.advance()
     }
 

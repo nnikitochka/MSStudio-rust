@@ -1316,6 +1316,7 @@ keys! {
     JsonStatusPartial => "workspace.editor.inspection.json.partial",
     JsonStatusPartialErrors => "workspace.editor.inspection.json.partial_errors",
     HoconSyntaxError => "workspace.editor.hocon.error.syntax",
+    HoconUnresolvedReference => "workspace.editor.hocon.error.unresolved_reference",
     HoconEscapeError => "workspace.editor.hocon.error.escape",
     HoconResourceLimit => "workspace.editor.hocon.warning.limit",
     HoconUnavailable => "workspace.editor.hocon.warning.unavailable",

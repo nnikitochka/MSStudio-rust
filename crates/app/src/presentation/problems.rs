@@ -183,6 +183,7 @@ pub fn diagnostic_error_key(
         (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
         (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
         (_, UnknownAlias) => Key::YamlUnknownAlias,
+        (_, UnresolvedReference) => Key::HoconUnresolvedReference,
         (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
         (SyntaxFormat::Hocon, InvalidEscape) => Key::HoconEscapeError,
         (_, InvalidEscape) => Key::JsonEscapeError,

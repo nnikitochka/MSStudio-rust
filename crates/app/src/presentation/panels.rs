@@ -601,6 +601,7 @@ impl SyntaxStatus {
                 SyntaxDiagnosticKind::Syntax
                 | SyntaxDiagnosticKind::DuplicateKey
                 | SyntaxDiagnosticKind::UnknownAlias
+                | SyntaxDiagnosticKind::UnresolvedReference
                 | SyntaxDiagnosticKind::InvalidUnicodeEscape
                 | SyntaxDiagnosticKind::InvalidEscape
                 | SyntaxDiagnosticKind::Extension => status.errors += 1,
