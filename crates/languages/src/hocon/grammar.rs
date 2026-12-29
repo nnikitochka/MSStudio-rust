@@ -3,7 +3,7 @@
 use std::{ops::Range, time::Instant};
 
 use crate::folding::{FoldBuilder, FoldKind, FoldLabel};
-use crate::syntax::{DiagnosticReason, Structure};
+use crate::syntax::{DiagnosticReason, LiteralEvidence, Structure};
 
 use super::{
     HoconDiagnostic, HoconDiagnosticKind, HoconDiagnosticReason as R, HoconHighlightKind as H,
@@ -25,7 +25,8 @@ type Result<T = ()> = std::result::Result<T, Failure>;
 pub(super) struct Parsed {
     pub(super) ranges: Vec<(Range<usize>, bool)>,
     pub(super) folds: FoldBuilder,
-    pub(super) literals: Vec<Range<usize>>,
+    pub(super) literals: Vec<LiteralEvidence>,
+    pub(super) lists: Vec<Range<usize>>,
     pub(super) numbers: Vec<Range<usize>>,
     pub(super) error: Option<HoconDiagnostic>,
     pub(super) recovered: Vec<Range<usize>>,
@@ -61,6 +62,7 @@ pub(super) fn check_mode(
         arrays: 0,
         ranges: Vec::new(),
         literals: Vec::new(),
+        lists: Vec::new(),
         numbers: Vec::new(),
         recovered: Vec::new(),
         folds: FoldBuilder::default(),
@@ -111,6 +113,7 @@ pub(super) fn check_mode(
         ranges: parser.ranges,
         folds: parser.folds,
         literals: parser.literals,
+        lists: parser.lists,
         numbers: parser.numbers,
         error,
         recovered,
@@ -144,7 +147,8 @@ struct Parser<'a> {
     deadline: Instant,
     arrays: usize,
     ranges: Vec<(Range<usize>, bool)>,
-    literals: Vec<Range<usize>>,
+    literals: Vec<LiteralEvidence>,
+    lists: Vec<Range<usize>>,
     numbers: Vec<Range<usize>>,
     recovered: Vec<HoconDiagnostic>,
     folds: FoldBuilder,
@@ -302,7 +306,7 @@ impl Parser<'_> {
                 self.record(start);
             }
             self.separate(end)?;
-            self.publish_value(evidence);
+            self.publish_value(evidence, None);
         }
     }
 
@@ -362,9 +366,13 @@ impl Parser<'_> {
             }
             let evidence = self.value(depth, self.range().start)?;
             self.separate(Some(Kind::CloseArray))?;
-            self.publish_value(evidence);
+            self.publish_value(evidence, Some(open));
         }
+        let end = self.range().end;
         self.advance()?;
+        if self.lists.len() < crate::syntax::MAX_HIGHLIGHTS {
+            self.lists.push(open..end);
+        }
         self.arrays -= 1;
         self.scope = scope;
         self.fold_container(open, FoldKind::Array, "[...]");
@@ -392,14 +400,15 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn publish_value(&mut self, evidence: ValueEvidence) {
+    fn publish_value(&mut self, evidence: ValueEvidence, list_start: Option<usize>) {
         if let Some(sticky) = evidence.sticky {
             self.folds.push_sticky(sticky);
         }
         if let Some(literal) = evidence.literal
             && self.literals.len() < crate::syntax::MAX_HIGHLIGHTS
         {
-            self.literals.push(literal);
+            self.literals
+                .push(LiteralEvidence::new(literal, list_start));
         }
         if let Some(number) = evidence.number
             && self.numbers.len() < crate::syntax::MAX_HIGHLIGHTS

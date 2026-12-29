@@ -37,6 +37,23 @@ pub(crate) fn range(node: Node<'_>, source: &str) -> Option<Range<usize>> {
     standalone_range(node, source, false)
 }
 
+/// Только прямой однострочный элемент: поле объекта внутри списка и
+/// строки многострочного блока не получают общую подложку со списком.
+pub(crate) fn list_start(node: Node<'_>) -> Option<usize> {
+    if node.kind() == "block_scalar" {
+        return None;
+    }
+    let owner = node.parent()?.parent()?;
+    match owner.kind() {
+        "block_sequence_item" => owner
+            .parent()
+            .filter(|list| list.kind() == "block_sequence"),
+        "flow_sequence" => Some(owner),
+        _ => None,
+    }
+    .map(|list| list.start_byte())
+}
+
 /// Числовая роль уже подтверждена типом полного токена подсветки.
 /// Проверяем ту же грамматическую цепочку значения, не требуя полного индекса
 /// структурного выделения. Корневой скаляр также является числом.

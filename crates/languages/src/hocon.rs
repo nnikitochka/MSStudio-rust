@@ -274,6 +274,7 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
         }
     }
     result.structure = Structure::from_inspected_ranges(parsed.ranges, complete);
+    result.structure.mark_lists(parsed.lists);
     result.structure.mark_literals(parsed.literals);
     result.structure.set_folds(parsed.folds.finish(source));
     result.exclude_folds_at_ranges(source, invalid);

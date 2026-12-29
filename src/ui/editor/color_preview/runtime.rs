@@ -1,7 +1,7 @@
 //! Явные загрузки/выбор файла и короткая подготовка подсказки вне рендера.
 use super::{
-    Batch, BitmapView, CUSTOM_FONT, FrameConfig, PreviewMode, Row, Styled, Value, accepts_batch,
-    advance_generation, publish, release_unseen, set_config, take_request,
+    Batch, BitmapView, CUSTOM_FONT, FrameConfig, ListKey, PreviewMode, Row, Styled, Value,
+    accepts_batch, advance_generation, publish, release_unseen, set_config, take_request,
 };
 use crate::{
     localization::{Key, Localization},
@@ -22,7 +22,7 @@ use msstudio::{
     text_colors::{FormatPolicy, parse_with_map},
 };
 use msstudio_app::workspace::color_preview_value::{
-    SourceBoundary, decode_literal_with_offsets, line_values,
+    SourceBoundary, decode_literal_with_offsets, line_values, literal_list_member,
 };
 use std::{
     path::{Path, PathBuf},
@@ -100,6 +100,7 @@ struct PreviewJob {
 struct PreparedRow {
     raw: String,
     values: Vec<Prepared>,
+    list: Option<ListKey>,
 }
 struct Prepared {
     range: std::ops::Range<usize>,
@@ -610,6 +611,7 @@ impl Runtime {
                             Row {
                                 raw: row.raw,
                                 values,
+                                list: row.list,
                             },
                         )
                     })
@@ -702,6 +704,7 @@ impl Runtime {
                         Row {
                             raw: String::new(),
                             values: Vec::new(),
+                            list: None,
                         },
                     )
                 })
@@ -758,7 +761,20 @@ fn prepare_row(
             bitmap: None,
         });
     }
+    // Временный перенос использует эту же готовую картинку и её контур,
+    // но никогда не соединяет строки, подтверждённые разными разборами.
+    let list = match (values.as_slice(), &doc.text) {
+        ([only], TextSource::Buffer(source)) => {
+            let raw = line.start + only.range.start..line.start + only.range.end;
+            literal_list_member(doc, &raw).map(|member| ListKey {
+                revision: source.revision(),
+                member,
+            })
+        }
+        _ => None,
+    };
     PreparedRow {
+        list,
         raw: if values.is_empty() {
             String::new()
         } else {

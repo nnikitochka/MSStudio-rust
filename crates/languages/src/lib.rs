@@ -1,5 +1,5 @@
 use msstudio_editor::folding;
-pub use syntax::{DiagnosticReason, decimal_integer_range};
+pub use syntax::{DiagnosticReason, ListMember, decimal_integer_range};
 pub mod color_preview;
 pub mod hocon;
 pub mod json;

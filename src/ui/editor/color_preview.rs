@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Id, Painter, Rect, TextureHandle, pos2, vec2,
 };
 use msstudio::{minecraft_fonts::render::PreviewFallback, text_colors::Span};
-use msstudio_app::workspace::color_preview_value::SourceBoundary;
+use msstudio_app::workspace::color_preview_value::{ListMember, SourceBoundary};
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -18,6 +18,7 @@ use std::{
 };
 
 mod cache;
+pub(super) mod list_backdrop;
 mod runtime;
 use cache::Cache;
 pub(in crate::ui) use runtime::Runtime;
@@ -79,9 +80,16 @@ pub(super) struct Value {
     pub boundaries: Arc<[SourceBoundary]>,
     bitmap: Option<Arc<BitmapView>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListKey {
+    revision: msstudio::editor_engine::Revision,
+    member: ListMember,
+}
+
 pub(super) struct Row {
     raw: String,
     values: Vec<Value>,
+    pub(super) list: Option<ListKey>,
 }
 type SharedCache = Arc<Mutex<Cache>>;
 fn set_config(ctx: &Context, config: FrameConfig) {

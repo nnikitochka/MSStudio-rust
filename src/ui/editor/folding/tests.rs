@@ -229,7 +229,7 @@ fn grouped_number_backdrop_matches_inline_preview_and_disappears_only_with_proje
             if inline_only {
                 line.decorate_inline_previews(ui.painter(), row);
             } else {
-                line.decorate(ui.painter(), row);
+                line.decorate(ui.painter(), row, false);
             }
         });
         let mut marks = Vec::new();

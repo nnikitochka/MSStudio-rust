@@ -145,6 +145,7 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
             vec![(
                 0,
                 Row {
+                    list: None,
                     raw: row.raw,
                     values: vec![Value {
                         range: prepared.range,

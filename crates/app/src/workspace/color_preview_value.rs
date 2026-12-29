@@ -10,6 +10,7 @@ use crate::domain::{
 };
 
 use super::{PreviewText, SyntaxAnalysis};
+pub use msstudio_languages::ListMember;
 use msstudio_languages::color_preview::{
     MAX_VALUE_BYTES, is_simple_quoted as quoted, may_contain_markup,
 };
@@ -202,6 +203,18 @@ fn literal_at(document: &PreviewText, byte: usize) -> Option<ValueRange> {
     }
 }
 
+/// Идентификатор списка принадлежит только текущему синтаксическому
+/// снимку. Визуальный перенос старой строки не подтверждает её родителя.
+pub fn literal_list_member(document: &PreviewText, literal: &Range<usize>) -> Option<ListMember> {
+    match document.analysis()? {
+        SyntaxAnalysis::Yaml(analysis) => analysis.literal_list_member(literal),
+        SyntaxAnalysis::Hocon(analysis) => analysis.literal_list_member(literal),
+        SyntaxAnalysis::Json(analysis) => analysis.literal_list_member(literal),
+        SyntaxAnalysis::Toml(analysis) => analysis.literal_list_member(literal),
+        _ => None,
+    }
+}
+
 /// По уже готовой подсветке перебираем только строковые токены видимой
 /// строки. Отдельный шрифт применяется также к обычным строкам, не
 /// только к значениям с цветовыми маркерами.
@@ -326,6 +339,92 @@ mod tests {
             at(document, point(document, needle)).is_none(),
             "false candidate at {needle:?}"
         );
+    }
+
+    #[test]
+    fn list_membership_uses_real_direct_siblings_in_supported_arrays() {
+        let cases = [
+            (
+                "list.yml",
+                "list: [\n  '&aFirst', 'plain',\n  '&bSecond',\n  ['&cNested'],\n  '&dLast'\n]\nother: '&eField'\n",
+            ),
+            (
+                "list.conf",
+                "list = [\n  \"&aFirst\", \"plain\",\n  \"&bSecond\",\n  [\"&cNested\"],\n  \"&dLast\"\n]\nother = \"&eField\"\n",
+            ),
+            (
+                "list.toml",
+                "list = [\n  '&aFirst', 'plain',\n  '&bSecond',\n  ['&cNested'],\n  '&dLast'\n]\nother = '&eField'\n",
+            ),
+            (
+                "list.json",
+                "{\"list\": [\n  \"&aFirst\", \"plain\",\n  \"&bSecond\",\n  [\"&cNested\"],\n  \"&dLast\"\n],\"other\": \"&eField\"}\n",
+            ),
+        ];
+        for (path, source) in cases {
+            let d = doc(path, source);
+            let member = |needle| {
+                let value =
+                    literal_at(&d, point(&d, needle)).unwrap_or_else(|| panic!("{path}: {needle}"));
+                literal_list_member(&d, &value.range)
+            };
+            let first = member("&aFirst").unwrap_or_else(|| panic!("{path}: first"));
+            let plain = member("plain").unwrap_or_else(|| panic!("{path}: plain"));
+            let second = member("&bSecond").unwrap_or_else(|| panic!("{path}: second"));
+            let nested = member("&cNested").unwrap_or_else(|| panic!("{path}: nested"));
+            let last = member("&dLast").unwrap_or_else(|| panic!("{path}: last"));
+            assert_eq!(first.list_start, second.list_start, "{path}");
+            assert_eq!(second.list_start, last.list_start, "{path}");
+            assert_ne!(second.list_start, nested.list_start, "{path}");
+            assert_eq!(first.next_item_start, Some(plain.item_start), "{path}");
+            assert_eq!(plain.next_item_start, Some(second.item_start), "{path}");
+            assert_ne!(second.next_item_start, Some(last.item_start), "{path}");
+            assert_eq!(last.next_item_start, None, "{path}");
+            assert!(member("&eField").is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn list_membership_keeps_yaml_blocks_separate_and_rejects_stale_analysis() {
+        let d = doc(
+            "list.yml",
+            "list:\n  - '&aFirst'\n  - '&bSecond'\n  - name: '&cField'\n  - |\n    &dBlock\n  - - '&eNested'\n    - '&fMore'\n  - '&1Last'\n",
+        );
+        let member = |needle| {
+            let value = literal_at(&d, point(&d, needle)).unwrap();
+            literal_list_member(&d, &value.range)
+        };
+        let first = member("&aFirst").unwrap();
+        let second = member("&bSecond").unwrap();
+        let nested = member("&eNested").unwrap();
+        let more = member("&fMore").unwrap();
+        assert_eq!(first.next_item_start, Some(second.item_start));
+        assert_eq!(nested.next_item_start, Some(more.item_start));
+        assert_ne!(first.list_start, nested.list_start);
+        assert!(member("&cField").is_none());
+        assert!(member("&dBlock").is_none());
+        assert_eq!(first.list_start, member("&1Last").unwrap().list_start);
+        let value = literal_at(&d, point(&d, "&aFirst")).unwrap();
+        let projected = d.projected_for_test(Arc::from(d.text.replace("&aFirst", "&aOther")));
+        assert!(literal_list_member(&projected, &value.range).is_none());
+    }
+
+    #[test]
+    fn list_membership_does_not_promote_an_unclosed_hocon_array() {
+        let d = doc(
+            "list.conf",
+            "ready = [\"&aFirst\", \"&bSecond\"]\nunfinished = [\n  \"&cThird\",\n  \"&dFourth\",\n",
+        );
+        let member = |needle| {
+            let value = literal_at(&d, point(&d, needle)).unwrap();
+            literal_list_member(&d, &value.range)
+        };
+        assert_eq!(
+            member("&aFirst").unwrap().next_item_start,
+            Some(member("&bSecond").unwrap().item_start)
+        );
+        assert!(member("&cThird").is_none());
+        assert!(member("&dFourth").is_none());
     }
 
     #[test]

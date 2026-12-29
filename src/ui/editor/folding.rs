@@ -137,6 +137,7 @@ enum PartKind {
 /// One row only. Keep sparse segments, not the hidden text or one entry per
 /// hidden byte. The Galley owns rendered fragments shared with existing UI.
 pub(super) struct RowMap {
+    list: Option<super::color_preview::ListKey>,
     pub last: usize,
     pub live: bool,
     pub height: f32,
@@ -264,6 +265,7 @@ impl RowMap {
             let PartKind::Preview {
                 bitmap: Some(bitmap),
                 boundaries,
+                ..
             } = &p.kind
             else {
                 continue;
@@ -293,6 +295,7 @@ impl RowMap {
             let PartKind::Preview {
                 bitmap: Some(bitmap),
                 boundaries,
+                ..
             } = &p.kind
             else {
                 continue;
@@ -350,37 +353,55 @@ impl RowMap {
             .filter(|p| matches!(p.kind, PartKind::Placeholder))
             .map(|p| (p.source.clone(), p.glyphs.clone()))
     }
+    pub(super) fn list_backdrop(
+        &self,
+        galley: &Galley,
+        origin: Pos2,
+        row: Rect,
+    ) -> Option<(super::color_preview::ListKey, Rect)> {
+        let list = self.list?;
+        let part = self
+            .parts
+            .iter()
+            .find(|p| matches!(p.kind, PartKind::Preview { .. }))?;
+        let rects = glyph_rects(galley, part.glyphs.clone(), origin);
+        let [mark] = rects.as_slice() else {
+            return None;
+        };
+        Some((list, super::color_preview::list_backdrop::inset(*mark, row)))
+    }
+
     pub(super) fn decorate_previews(
         &self,
         painter: &Painter,
         galley: &Galley,
         origin: Pos2,
         row: Rect,
-        palette: &EditorPalette,
-    ) {
-        let background = color(crate::theme::ISLAND_DARK.island);
-        let foreground = color(palette.text);
-        let mix = |a: u8, b: u8| (f32::from(a) * 0.92 + f32::from(b) * 0.08).round() as u8;
-        let tint = egui::Color32::from_rgb(
-            mix(background.r(), foreground.r()),
-            mix(background.g(), foreground.g()),
-            mix(background.b(), foreground.b()),
-        );
+        allow_list: bool,
+    ) -> Option<(super::color_preview::ListKey, Rect)> {
+        use super::color_preview::list_backdrop::{inset, pill, tint};
+        let mut list_mark = None;
         for part in self.parts.iter().filter(|p| {
             matches!(
                 p.kind,
                 PartKind::Preview { .. } | PartKind::GroupedNumber(_)
             )
         }) {
-            for mark in glyph_rects(galley, part.glyphs.clone(), origin) {
-                painter.rect_filled(
-                    mark.with_min_y(row.top() + 2.)
-                        .with_max_y(row.bottom() - 2.),
-                    4.,
-                    tint,
-                );
+            let rects = glyph_rects(galley, part.glyphs.clone(), origin);
+            let inset = |mark: Rect| inset(mark, row);
+            if allow_list
+                && let Some(list) = self.list
+                && matches!(part.kind, PartKind::Preview { .. })
+                && let [mark] = rects.as_slice()
+            {
+                list_mark = Some((list, inset(*mark)));
+            } else {
+                for mark in rects {
+                    painter.add(pill(inset(mark), tint()));
+                }
             }
         }
+        list_mark
     }
     pub(super) fn paint_previews(&self, painter: &Painter, galley: &Galley, origin: Pos2) {
         for part in &self.parts {
@@ -586,6 +607,7 @@ fn layout_mode(
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let mut map = RowMap {
+        list: None,
         last: projected.last,
         live: live.is_some(),
         height: typography.line_height(),

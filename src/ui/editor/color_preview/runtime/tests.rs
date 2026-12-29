@@ -1,6 +1,40 @@
 use super::*;
 use std::path::Path;
 #[test]
+fn list_backdrop_obeys_rendered_plain_policy_and_ignores_non_list_rows() {
+    use crate::ui::editor::test_fixture;
+    let (_, active) = test_fixture::editor(
+        "title: '&eHeading'\nlore:\n  - '&aFirst'\n  - 'plain'\n  - '&bThird'\n  # &cComment\n  - '&dLast'\n",
+        "list.yml",
+        true,
+    );
+    let ready = |line, plain| prepare_row(&active.document, line, plain);
+    let first = ready(2, false).list.unwrap();
+    let plain = ready(3, true).list.unwrap();
+    let third = ready(4, false).list.unwrap();
+    assert!(ready(0, true).list.is_none());
+    assert!(ready(1, true).list.is_none());
+    assert!(ready(3, false).values.is_empty());
+    assert!(ready(3, false).list.is_none());
+    assert!(ready(5, true).list.is_none());
+    assert_eq!(first.member.next_item_start, Some(plain.member.item_start));
+    assert_eq!(plain.member.next_item_start, Some(third.member.item_start));
+    assert!(!ready(6, false).values.is_empty());
+
+    let (_, mixed) = test_fixture::editor(
+        "lore = [\n  \"&aFirst\", \"plain\",\n  \"&bLast\"\n]",
+        "mixed.conf",
+        true,
+    );
+    let a = prepare_row(&mixed.document, 1, false).list.unwrap();
+    let b = prepare_row(&mixed.document, 2, false).list.unwrap();
+    assert_ne!(a.member.next_item_start, Some(b.member.item_start));
+    let mixed = prepare_row(&mixed.document, 1, true);
+    assert_eq!(mixed.values.len(), 2);
+    assert!(mixed.list.is_none());
+}
+
+#[test]
 fn new_tab_waits_for_its_local_font_even_while_another_version_is_read() {
     let (_tx, rx) = mpsc::channel();
     let mut runtime = Runtime {
@@ -75,6 +109,7 @@ fn same_tall_viewport_does_not_request_rows_outside_the_budget() {
             (
                 line,
                 Row {
+                    list: None,
                     raw: String::new(),
                     values: Vec::new(),
                 },
@@ -203,6 +238,7 @@ fn color_click_reveals_on_press_and_ignores_jitter() {
                         vec![(
                             0,
                             Row {
+                                list: None,
                                 raw: active.document.line(0).to_owned(),
                                 values: vec![Value {
                                     range: prepared.range,
@@ -433,6 +469,7 @@ fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
                     vec![(
                         0,
                         Row {
+                            list: None,
                             raw: source.to_owned(),
                             values: vec![Value {
                                 range: prepared.range,
@@ -552,6 +589,7 @@ fn first_document_paint_waits_for_projection_and_warm_tabs_do_not_wait() {
                             (
                                 line,
                                 Row {
+                                    list: None,
                                     raw: row.raw,
                                     values: row
                                         .values
@@ -676,6 +714,7 @@ fn inline_layout_maps_clicks_and_restores_original_under_caret() {
             vec![(
                 0,
                 Row {
+                    list: None,
                     raw: active.document.line(0).to_owned(),
                     values: vec![Value {
                         range: prepared.range,

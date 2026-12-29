@@ -429,7 +429,7 @@ impl Studio {
             };
             let visible = sticky_layout
                 .visible_rows()
-                .chain(rows.clone())
+                .chain(rows.start.saturating_sub(1)..rows.end)
                 .map(|visual| folding::physical(active, visual));
             if !color_preview::prepare_visible(content.ctx(), active, visible) {
                 // Полный размер уже зарезервирован. Не рисуем исходник и
@@ -450,6 +450,13 @@ impl Studio {
             } else {
                 Sense::click()
             };
+            let painter = content.painter();
+            // Общий фон списка проходит через несколько строк. Кладём его
+            // поверх активной строки, но под поиском, выделением и текстом.
+            let active_line_layer = painter.add(eframe::egui::Shape::Noop);
+            let list_layer = painter.add(eframe::egui::Shape::Noop);
+            let mut list_backdrops = color_preview::list_backdrop::Backdrops::default();
+            let first_row = rows.start;
             for index in rows {
                 let physical = folding::physical(active, index);
                 let visual = layout_line(
@@ -489,11 +496,40 @@ impl Studio {
                 let active_row = editor_focused && index == caret_row;
                 if active_row {
                     if !visual.is_markdown() {
-                        painter.rect_filled(row, 0, color(palette.editor.current_line));
+                        painter.set(
+                            active_line_layer,
+                            eframe::egui::Shape::rect_filled(
+                                row,
+                                0,
+                                color(palette.editor.current_line),
+                            ),
+                        );
                     }
                     gutter.highlight(row);
                 }
-                visual.decorate(painter, row);
+                let list = visual.decorate(painter, row, true);
+                // За верхней границей viewport берём один уже измеримый
+                // соседний ряд. Иначе при прокрутке посреди списка появится
+                // ложный закруглённый край на первом видимом элементе.
+                if list.is_some()
+                    && index == first_row
+                    && lens.is_none()
+                    && row.top() + color_preview::list_backdrop::CAP_HEIGHT
+                        >= painter.clip_rect().top()
+                    && let Some(previous) = index.checked_sub(1)
+                {
+                    let before =
+                        layout_line(painter, previous, (previous == caret_row).then_some(column));
+                    let before_row = row
+                        .with_min_y(row.top() - before.height())
+                        .with_max_y(row.top());
+                    list_backdrops.push(
+                        folding::physical(active, previous),
+                        before_row,
+                        before.list_backdrop(before_row),
+                    );
+                }
+                list_backdrops.push(physical, row, list);
                 gutter.number(physical + 1, row.center().y, active_row);
                 let number_response = ui.interact(
                     sticky_layout.clip(gutter.hit_rect(row)),
@@ -829,6 +865,7 @@ impl Studio {
                     gutter.diagnostic(row.center().y);
                 }
             }
+            content.painter().set(list_layer, list_backdrops.finish());
             if let Some(surface) = &editor_surface {
                 surface.finish_selection(content, cell_width, &palette.editor);
                 surface.auto_scroll(content);

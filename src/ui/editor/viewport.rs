@@ -628,28 +628,45 @@ impl VisualLine {
     /// Общая подложка визуальных фрагментов до выделения и текста.
     /// Закреплённые строки и строки вне IME-вставки используют тот же слой.
     pub(super) fn decorate_inline_previews(&self, painter: &Painter, row: Rect) {
-        if let Some(map) = &self.folded {
-            map.decorate_previews(
-                painter,
-                &self.galley,
-                self.origin(row, 0.),
-                row,
-                &crate::theme::ISLAND_DARK.editor,
-            );
-        }
+        self.inline_backdrop(painter, row, false);
     }
 
-    pub(super) fn decorate(&self, painter: &Painter, row: Rect) {
-        self.decorate_inline_previews(painter, row);
+    pub(super) fn list_backdrop(&self, row: Rect) -> Option<(super::color_preview::ListKey, Rect)> {
+        self.folded
+            .as_ref()?
+            .list_backdrop(&self.galley, self.origin(row, 0.), row)
+    }
+
+    fn inline_backdrop(
+        &self,
+        painter: &Painter,
+        row: Rect,
+        allow_list: bool,
+    ) -> Option<(super::color_preview::ListKey, Rect)> {
+        self.folded.as_ref()?.decorate_previews(
+            painter,
+            &self.galley,
+            self.origin(row, 0.),
+            row,
+            allow_list,
+        )
+    }
+
+    pub(super) fn decorate(
+        &self,
+        painter: &Painter,
+        row: Rect,
+        allow_list: bool,
+    ) -> Option<(super::color_preview::ListKey, Rect)> {
+        let list = self.inline_backdrop(painter, row, allow_list);
         if let Some(table) = &self.table {
             table.paint(painter, row, self.layout_inset());
-            return;
-        }
-        if let Some((_, block, _, _)) = &self.markdown
+        } else if let Some((_, block, _, _)) = &self.markdown
             && (*block != msstudio::markdown::Block::Rule || self.galley.text().trim().is_empty())
         {
             markdown::decorate(painter, *block, row);
         }
+        list
     }
 
     pub(super) fn source_caret_x(

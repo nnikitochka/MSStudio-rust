@@ -11,7 +11,7 @@ mod folds;
 pub(crate) use folds::FoldLanguage;
 mod literal;
 mod selection;
-pub(crate) use selection::Structure;
+pub(crate) use selection::{LiteralEvidence, Structure};
 
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range};
@@ -24,6 +24,14 @@ use tree_sitter::{
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub(crate) const PHASE_BUDGET: Duration = Duration::from_millis(250);
 pub(crate) const MAX_HIGHLIGHTS: usize = 16_384;
+
+/// Доказанные границы прямого элемента списка и его следующего соседа.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListMember {
+    pub list_start: u32,
+    pub item_start: u32,
+    pub next_item_start: Option<u32>,
+}
 
 /// Диапазоны всегда считаются в байтах UTF-8 исходного снимка.
 #[derive(Debug)]
@@ -141,6 +149,11 @@ impl<H, D> Analysis<H, D> {
                 }
             })
         })
+    }
+
+    /// Ближайший список и реальный следующий сосед непосредственного литерала.
+    pub fn literal_list_member(&self, range: &Range<usize>) -> Option<ListMember> {
+        self.structure.literal_list_member(range)
     }
 
     /// Подтверждённые границы скаляров для визуальных направляющих,

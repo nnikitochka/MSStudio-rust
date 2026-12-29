@@ -5,12 +5,19 @@ use std::{cmp::Reverse, ops::Range, time::Instant};
 
 use tree_sitter::Node;
 
-use super::folds::{Collector, FoldLanguage};
+use super::{
+    ListMember,
+    folds::{Collector, FoldLanguage},
+};
 use crate::folding::FoldIndex;
 
 const MAX_NODES: usize = 16_384;
 const NO_PARENT: u32 = u32::MAX;
 const MAX_LITERAL_ANCESTORS: usize = 32;
+const NO_LIST: u16 = u16::MAX;
+const LIST_CONTAINER: u16 = u16::MAX - 1;
+const _: () = assert!(MAX_NODES < LIST_CONTAINER as usize);
+const _: () = assert!(size_of::<Span>() == 16);
 
 #[derive(Debug, Default)]
 pub(crate) struct Structure {
@@ -29,8 +36,29 @@ struct Span {
     start: u32,
     end: u32,
     parent: u32,
+    list: u16,
     quoted: bool,
     literal: bool,
+}
+
+pub(crate) struct LiteralEvidence {
+    range: Range<usize>,
+    list_start: u32,
+}
+
+impl LiteralEvidence {
+    pub(crate) fn new(range: Range<usize>, list_start: Option<usize>) -> Self {
+        Self {
+            range,
+            list_start: list_start.map_or(NO_PARENT, |start| start as u32),
+        }
+    }
+}
+
+impl From<Range<usize>> for LiteralEvidence {
+    fn from(range: Range<usize>) -> Self {
+        Self::new(range, None)
+    }
 }
 
 impl Structure {
@@ -57,6 +85,7 @@ impl Structure {
         let mut escapes = Vec::new();
         let mut multiline_plain = Vec::new();
         let mut literals = Vec::new();
+        let mut lists = Vec::new();
         let mut recovery_depth = None;
         let mut walk = root.walk();
         loop {
@@ -82,7 +111,21 @@ impl Structure {
                 folds.visit(source, node);
                 if let Some(range) = super::literal::range(language, node, source, invalid_literals)
                 {
-                    literals.push(range);
+                    let list = match language {
+                        FoldLanguage::Yaml => crate::yaml::literal_value::list_start(node),
+                        FoldLanguage::Json | FoldLanguage::Toml => node
+                            .parent()
+                            .filter(|parent| parent.kind() == "array")
+                            .map(|parent| parent.start_byte()),
+                    };
+                    literals.push(LiteralEvidence::new(range, list));
+                }
+                let list = match language {
+                    FoldLanguage::Yaml => matches!(node.kind(), "block_sequence" | "flow_sequence"),
+                    FoldLanguage::Json | FoldLanguage::Toml => node.kind() == "array",
+                };
+                if list {
+                    lists.push(node.byte_range());
                 }
             }
             if reliable
@@ -110,6 +153,7 @@ impl Structure {
                     structure.complete = complete;
                     structure.set_escapes(escapes);
                     structure.multiline_plain = multiline_plain;
+                    structure.mark_lists(lists);
                     structure.mark_literals(literals);
                     if Instant::now() >= deadline {
                         return Self::default();
@@ -158,6 +202,7 @@ impl Structure {
                 parent,
                 quoted,
                 literal: false,
+                list: NO_LIST,
             });
             parent = index;
         }
@@ -170,18 +215,83 @@ impl Structure {
         }
     }
 
-    // Один бит в уже существующем Span: дополнительный индекс значений
-    // не удерживается между анализами и не увеличивает размер узла.
-    pub(crate) fn mark_literals(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
-        for range in ranges {
-            let key = (range.start as u32, Reverse(range.end as u32));
-            if let Ok(index) = self
-                .nodes
-                .binary_search_by_key(&key, |node| (node.start, Reverse(node.end)))
-            {
-                self.nodes[index].literal = true;
+    fn range_index(&self, range: &Range<usize>) -> Option<usize> {
+        let key = (range.start as u32, Reverse(range.end as u32));
+        self.nodes
+            .binary_search_by_key(&key, |node| (node.start, Reverse(node.end)))
+            .ok()
+    }
+
+    // Роли используют свободное место в уже существующем Span;
+    // отдельного индекса списков между разборами не остаётся.
+    pub(crate) fn mark_literals(
+        &mut self,
+        ranges: impl IntoIterator<Item = impl Into<LiteralEvidence>>,
+    ) {
+        for evidence in ranges {
+            let evidence = evidence.into();
+            if let Some(index) = self.range_index(&evidence.range) {
+                let owner = self
+                    .list_owner(self.nodes[index].parent, evidence.list_start)
+                    .unwrap_or(NO_LIST);
+                let node = &mut self.nodes[index];
+                node.literal = true;
+                node.list = owner;
             }
         }
+    }
+
+    fn list_owner(&self, mut index: u32, start: u32) -> Option<u16> {
+        if start == NO_PARENT {
+            return None;
+        }
+        // Точный контейнер дал парсер; нельзя подставить внешний список,
+        // если границы внутреннего не подтвердились после восстановления.
+        for _ in 0..MAX_LITERAL_ANCESTORS {
+            let node = self.nodes.get(index as usize)?;
+            if node.start < start {
+                return None;
+            }
+            if node.start == start && node.list == LIST_CONTAINER {
+                return Some(index as u16);
+            }
+            index = node.parent;
+        }
+        None
+    }
+
+    pub(crate) fn mark_lists(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+        for range in ranges {
+            if let Some(index) = self.range_index(&range) {
+                self.nodes[index].list = LIST_CONTAINER;
+            }
+        }
+    }
+
+    pub(super) fn literal_list_member(&self, range: &Range<usize>) -> Option<ListMember> {
+        let literal = &self.nodes[self.range_index(range)?];
+        let list = u32::from(literal.list);
+        let container = self.nodes.get(list as usize)?;
+        let mut item = literal;
+        for _ in 0..MAX_LITERAL_ANCESTORS {
+            if item.parent == list {
+                // Уходим за всё поддерево, в том числе за составную
+                // обёртку YAML. Если сосед не был разобран как литерал,
+                // его позиция всё равно не даст перескочить через него.
+                let next = self.nodes.partition_point(|node| node.start < item.end);
+                return Some(ListMember {
+                    list_start: container.start,
+                    item_start: item.start,
+                    next_item_start: self
+                        .nodes
+                        .get(next)
+                        .filter(|node| node.parent == list)
+                        .map(|node| node.start),
+                });
+            }
+            item = self.nodes.get(item.parent as usize)?;
+        }
+        None
     }
 
     pub(super) fn literal_at(&self, offset: usize) -> Option<Range<usize>> {

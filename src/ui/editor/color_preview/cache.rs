@@ -371,6 +371,7 @@ mod tests {
 
     fn row(raw: &str) -> Row {
         Row {
+            list: None,
             raw: raw.into(),
             values: vec![Value {
                 range: 0..raw.len(),
@@ -426,6 +427,60 @@ mod tests {
         cache.begin(1, &b, SyntaxFormat::Yaml, 5, true);
         cache.begin(1, &a, SyntaxFormat::Yaml, 6, true);
         assert!(cache.row(0, &raw).is_none());
+    }
+
+    #[test]
+    fn list_backdrop_is_retained_with_pixels_not_as_current_structure() {
+        use super::super::ListKey;
+        use msstudio_app::workspace::color_preview_value::{line_values, literal_list_member};
+
+        let (mut workspace, mut doc) = test_fixture::editor(
+            "list:\n  - '&aFirst'\n  - '&bSecond'\nother: 'unchanged'\n",
+            "list.yml",
+            true,
+        );
+        let make = |doc: &EditorDocument, line| {
+            let raw = doc.document.line(line);
+            let mut row = row(raw);
+            let value = line_values(&doc.document, doc.document.line_range(line), false)
+                .pop()
+                .unwrap();
+            row.list = Some(ListKey {
+                revision: doc.editor_buffer.as_ref().unwrap().revision,
+                member: literal_list_member(&doc.document, &value.range).unwrap(),
+            });
+            row
+        };
+        let mut cache = Cache::new(1);
+        let before = batch(&doc, [1, 2]);
+        let old = [make(&doc, 1), make(&doc, 2)];
+        let old_markers = old.each_ref().map(|row| row.list);
+        cache.begin(1, &doc, SyntaxFormat::Yaml, 1, false);
+        assert!(cache.publish(&before, (1..=2).zip(old).collect()));
+
+        let at = doc.document.text.find("unchanged").unwrap();
+        let change = workspace.apply_editor_batch(
+            EditorBatch {
+                id: doc.id,
+                epoch: doc.epoch,
+                generation: doc.generation,
+                revision: doc.editor_buffer.as_ref().unwrap().revision,
+                commands: vec![EditorInput::ReplaceRange {
+                    range: at..at + 9,
+                    text: "edited".into(),
+                }],
+            },
+            Instant::now(),
+        );
+        assert!(change.changed);
+        test_fixture::sync(&workspace, &mut doc);
+        cache.begin(1, &doc, SyntaxFormat::Yaml, 2, false);
+        for (line, previous) in (1..=2).zip(old_markers) {
+            assert!(!cache.confirmed(line));
+            let (retained, _) = cache.row(line, doc.document.line(line)).unwrap();
+            assert!(retained.list == previous);
+        }
+        assert!(!cache.accepts(before.generation, before.owner, &before.document));
     }
 
     #[test]
