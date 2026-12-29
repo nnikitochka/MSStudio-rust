@@ -57,7 +57,7 @@ impl<'a> Input<'a> {
 
     /// Позволено читать лишь настоящие токены либо саму малую вставку,
     /// но не произвольное склеенное значение из разных сегментов.
-    fn token(&self, range: Range<usize>) -> Option<&'a str> {
+    pub(super) fn token(&self, range: Range<usize>) -> Option<&'a str> {
         let end = self.at + self.inserted.len();
         if range.end <= self.at {
             self.source.get(range)
