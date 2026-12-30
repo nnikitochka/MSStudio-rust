@@ -14,8 +14,8 @@ use eframe::egui::{self, Context, Id};
 use msstudio::minecraft_fonts::render::{GlyphSamples, ObfuscationCatalog};
 
 const MAX_KEYS: usize = 512;
-const MAX_SAMPLE_BYTES: usize = 48_000;
-const MAX_ROWS: usize = 160;
+const MAX_SAMPLE_BYTES: usize = 32_000;
+const MAX_ROWS: usize = 144;
 
 type GlyphKey = (i32, usize);
 
@@ -101,22 +101,23 @@ impl Worker {
 /// общего лимита отрезаем целые строки, а длинную строку — по границе глифа.
 /// Смещения остальных строк обслуживаются круговым планировщиком.
 fn sample_visible(rows: &[Request]) -> Vec<Answer> {
-    let mut groups = Vec::<Vec<&Request>>::new();
-    for row in rows {
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|group| Arc::ptr_eq(&group[0].catalog, &row.catalog))
-        {
-            group.push(row);
-        } else {
-            groups.push(vec![row]);
-        }
-    }
-
-    let mut results = Vec::new();
+    let mut group = Vec::with_capacity(rows.len());
+    let mut results = Vec::with_capacity(rows.len());
     let mut remaining = MAX_SAMPLE_BYTES;
     let mut keys = Vec::with_capacity(MAX_KEYS);
-    for group in groups {
+    for (index, row) in rows.iter().enumerate() {
+        if rows[..index]
+            .iter()
+            .any(|previous| Arc::ptr_eq(&previous.catalog, &row.catalog))
+        {
+            continue;
+        }
+        group.clear();
+        group.extend(
+            rows[index..]
+                .iter()
+                .filter(|candidate| Arc::ptr_eq(&candidate.catalog, &row.catalog)),
+        );
         let mut start = 0;
         while start < group.len() && remaining > 0 {
             let mut rows = group.len() - start;
@@ -505,6 +506,30 @@ mod tests {
             answer.glyphs.as_ref().unwrap()
         )));
         assert!(answers[0].glyphs.as_ref().unwrap().bytes() <= MAX_SAMPLE_BYTES);
+    }
+
+    #[test]
+    fn sampler_round_robin_admits_all_owners_under_overload() {
+        let (catalog, bucket) = fixture();
+        let mut owners = (0..5)
+            .map(|row| Id::unique(("sampler-fair", row)))
+            .collect::<Vec<_>>();
+        let mut state = Sampler::default();
+        let mut served = Vec::new();
+        // Каждая строка в одиночку занимает всю пачку.
+        for phase in 1..=5 {
+            for &owner in &owners {
+                state.ready(&catalog, owner, &[(bucket, 0); MAX_KEYS], phase);
+            }
+            assert_eq!(state.requests.len(), 1);
+            let owner = state.requests[0].owner;
+            served.push(owner);
+            state.cursor = owner.value().wrapping_add(1);
+            state.requests.clear();
+        }
+        owners.sort_unstable_by_key(|owner| owner.value());
+        served.sort_unstable_by_key(|owner| owner.value());
+        assert_eq!(owners, served);
     }
 
     #[test]
