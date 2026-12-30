@@ -484,6 +484,39 @@ impl PopupTab {
     }
 }
 
+/// Общая оболочка всплывающих окон Islands Dark, без отступов содержимого.
+pub(super) fn island_popup_frame(palette: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .corner_radius(metrics::POPUP_CORNER_RADIUS)
+        .fill(color(palette.popup))
+        .stroke(Stroke::new(1., color(palette.outline)))
+        .shadow(egui::Shadow {
+            offset: [0, 0],
+            blur: metrics::POPUP_SHADOW_BLUR,
+            spread: 0,
+            color: Color32::from_black_alpha(metrics::POPUP_SHADOW_ALPHA),
+        })
+}
+
+/// JBR Wayland обрезает прямоугольную рамку границей RoundedWindow.
+/// Стандартный круглый stroke рисует лишнюю светлую дугу внутри каждого угла.
+fn paint_wayland_style_frame(p: &Painter, outer: Rect, inner: Rect, frame: egui::Frame) {
+    let radius = frame.corner_radius;
+    p.add(frame.shadow.as_shape(outer, radius));
+    let middle = outer.with_min_y(inner.top()).with_max_y(inner.bottom());
+    // Непересекающиеся области одного силуэта: сглаженные пиксели смешиваются
+    // с фоном ровно один раз, даже там, где пересекаются две стороны рамки.
+    for (clip, fill) in [
+        (inner, frame.fill),
+        (outer.with_max_y(inner.top()), frame.stroke.color),
+        (outer.with_min_y(inner.bottom()), frame.stroke.color),
+        (middle.with_max_x(inner.left()), frame.stroke.color),
+        (middle.with_min_x(inner.right()), frame.stroke.color),
+    ] {
+        p.with_clip_rect(clip).rect_filled(outer, radius, fill);
+    }
+}
+
 pub(super) const FLOATING_POPUP_HEADER: f32 = 39.;
 
 pub(super) struct FloatingPopupChrome {
@@ -501,12 +534,12 @@ pub(super) fn floating_popup_chrome(
     hide_hint: &str,
     palette: &Palette,
 ) -> FloatingPopupChrome {
-    let inner = outer.shrink(1.);
+    let frame = island_popup_frame(palette);
+    let inner = outer.shrink(frame.stroke.width);
     let header = inner.with_max_y(inner.top() + FLOATING_POPUP_HEADER.min(inner.height()));
     let body = inner.with_min_y(header.bottom());
     let p = ui.painter();
-    p.rect_filled(outer, 0, color(0x33353B));
-    p.rect_filled(inner, 0, color(palette.popup));
+    paint_wayland_style_frame(p, outer, inner, frame);
     let hide = header
         .with_min_x(header.right() - 30.)
         .with_max_x(header.right() - 14.)

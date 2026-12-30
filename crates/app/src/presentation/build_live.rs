@@ -1,6 +1,7 @@
 //! Scope и очередь автообновления активной сборки, без файлового ввода-вывода.
 use crate::domain::projects::{
-    BuildArtifacts, BuildSnapshot, BuildTreeInspection, ProjectError, WatchEvent, WatchScope,
+    BuildArtifacts, BuildSnapshot, BuildTreeInspection, ProjectError, ServerRootId, WatchEvent,
+    WatchScope,
 };
 use std::sync::{
     Arc,
@@ -107,15 +108,47 @@ impl Presentation {
             .any(|panel| self.panel_visible(panel))
     }
 
+    fn build_watch_root(&self) -> Option<ServerRootId> {
+        if self.needs_build_watch() {
+            return self.workspace.active_root();
+        }
+        if self.virtual_editor_active() {
+            return None;
+        }
+        let file = self.workspace.active_file()?;
+        let source = self.workspace.file(file)?.source.as_ref()?;
+        let root = source.root_id();
+        let needed = self.workspace.hocon_include_watch(file).unwrap_or_else(|| {
+            self.build_live
+                .scope
+                .as_ref()
+                .is_some_and(|(epoch, scope)| {
+                    *epoch == self.workspace.epoch() && scope.binding.id() == root
+                })
+        });
+        needed.then_some(root)
+    }
+
+    pub(super) fn observes_hocon_root(&self, root: ServerRootId) -> bool {
+        self.build_watch_root() == Some(root)
+            && self.workspace.root_health(root) != Some(RootHealth::Pending)
+            && !self
+                .build_live
+                .scope
+                .as_ref()
+                .is_some_and(|(epoch, scope)| {
+                    *epoch == self.workspace.epoch()
+                        && scope.binding.id() == root
+                        && self.build_live.available == Some(false)
+                })
+    }
+
     /// Scope подписки учитывает и логическую привязку, и конкретное
     /// открытие workspace (даже при переоткрытии того же проекта).
     pub fn sync_build_watch(&mut self) -> Option<(u64, WatchScope)> {
         let scope = (|| {
-            if !self.needs_build_watch() {
-                return None;
-            }
+            let root = self.build_watch_root()?;
             let project = self.workspace.project_id()?;
-            let root = self.workspace.active_root()?;
             // Сначала показываем запрошенное дерево; установка подписки
             // сама перечисляет каталоги, не должна задерживать первую сцену.
             if self.workspace.root_health(root) == Some(RootHealth::Pending) {
@@ -225,7 +258,7 @@ impl Presentation {
         // Сразу после публикации ленивого дерева scope ещё не пересчитан.
         // Видимая панель на следующем пробуждении установит подписку;
         // проверка JAR до её первого события была бы лишней.
-        if self.needs_build_watch()
+        if self.build_watch_root() == Some(root.id())
             && !self
                 .build_live
                 .scope

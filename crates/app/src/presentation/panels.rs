@@ -578,6 +578,7 @@ pub struct TerminalModel {
 pub struct SyntaxStatus {
     pub format: SyntaxFormat,
     pub errors: usize,
+    pub warnings: usize,
     pub pending: bool,
     pub limited: bool,
     pub unavailable: bool,
@@ -590,6 +591,7 @@ impl SyntaxStatus {
         let mut status = Self {
             format: analysis.format(),
             errors: 0,
+            warnings: 0,
             pending: false,
             limited: false,
             unavailable: false,
@@ -605,6 +607,7 @@ impl SyntaxStatus {
                 | SyntaxDiagnosticKind::InvalidUnicodeEscape
                 | SyntaxDiagnosticKind::InvalidEscape
                 | SyntaxDiagnosticKind::Extension => status.errors += 1,
+                SyntaxDiagnosticKind::UnusedInclude => status.warnings += 1,
                 SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
                 SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
                 SyntaxDiagnosticKind::Uncertain | SyntaxDiagnosticKind::ExtensionPartial => {
@@ -617,7 +620,9 @@ impl SyntaxStatus {
 
     pub fn from_document(document: &PreviewText) -> Option<Self> {
         if let Some(analysis) = document.analysis() {
-            return Some(Self::from_analysis(analysis, document.first_error()));
+            let mut status = Self::from_analysis(analysis, document.first_error());
+            status.pending = document.needs_hocon_forward_graph();
+            return Some(status);
         }
         let format = document.syntax_format()?;
         let errors = document.highlight_analysis().map_or(0, |analysis| {
@@ -629,6 +634,7 @@ impl SyntaxStatus {
         Some(Self {
             format,
             errors,
+            warnings: 0,
             pending: true,
             limited: false,
             unavailable: false,

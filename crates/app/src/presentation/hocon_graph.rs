@@ -22,6 +22,7 @@ pub(crate) struct Active {
     pub(crate) scope: WatchScope,
     pub(crate) file: FileId,
     pin: HoconDocumentPin,
+    inspect_unused: bool,
     inventory_revision: Option<(u64, RootHealth)>,
     cancel: Arc<AtomicBool>,
 }
@@ -39,6 +40,7 @@ pub(crate) struct Request {
     pub(crate) origin: HoconDependencyVersion,
     pub(crate) inventory: Vec<PathBuf>,
     pub(crate) inventory_complete: bool,
+    pub(crate) inspect_unused: bool,
     pub(crate) overlays: HoconOverlays,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -57,6 +59,7 @@ impl Presentation {
                     .workspace
                     .hocon_inventory_revision(active.scope.binding.id())
                     == active.inventory_revision
+                && self.observes_hocon_root(active.scope.binding.id()) == active.inspect_unused
                 && !self.virtual_editor_active()
             {
                 return;
@@ -216,11 +219,13 @@ impl Presentation {
             }
         }
         let inventory_revision = self.workspace.hocon_inventory_revision(source.root_id());
+        let inspect_unused = self.observes_hocon_root(source.root_id());
         self.hocon_active = Some(Box::new(Active {
             scope: scope.clone(),
             epoch: self.workspace.epoch(),
             file,
             pin,
+            inspect_unused,
             inventory_revision,
             cancel: cancel.clone(),
         }));
@@ -231,6 +236,7 @@ impl Presentation {
             origin,
             inventory,
             inventory_complete,
+            inspect_unused,
             overlays,
             cancel,
         })
@@ -249,19 +255,21 @@ impl Presentation {
             return false;
         }
         let file = active.file;
-        fn has_missing(preview: &PreviewText) -> bool {
-            preview.analysis().is_some_and(|analysis| {
-                analysis
-                    .diagnostics()
-                    .any(|d| d.kind == crate::workspace::SyntaxDiagnosticKind::UnresolvedReference)
-            })
+        fn has(preview: &PreviewText, kind: crate::workspace::SyntaxDiagnosticKind) -> bool {
+            preview
+                .analysis()
+                .is_some_and(|analysis| analysis.diagnostics().any(|d| d.kind == kind))
         }
-        let missing = has_missing(&preview)
-            && !self
-                .workspace
-                .document(file)
-                .as_ref()
-                .is_some_and(has_missing);
+        let previous = self.workspace.document(file);
+        let appeared =
+            |kind| has(&preview, kind) && !previous.as_ref().is_some_and(|doc| has(doc, kind));
+        let missing = appeared(crate::workspace::SyntaxDiagnosticKind::UnresolvedReference);
+        let identity = (active.epoch, file);
+        let unused = has(
+            &preview,
+            crate::workspace::SyntaxDiagnosticKind::UnusedInclude,
+        );
+        let verified = preview.analysis().is_some() && !preview.hocon_forward_incomplete();
         let changed = self
             .workspace
             .publish_hocon_graph(file, &active.pin, preview);
@@ -270,6 +278,15 @@ impl Presentation {
                 super::NotificationSource::Files,
                 crate::localization::Key::HoconUnresolvedReference,
             );
+        }
+        if changed && verified {
+            if unused && self.hocon_unused_notice != Some(identity) {
+                self.notify_warning(
+                    super::NotificationSource::Files,
+                    crate::localization::Key::HoconUnusedInclude,
+                );
+            }
+            self.hocon_unused_notice = unused.then_some(identity);
         }
         changed
     }

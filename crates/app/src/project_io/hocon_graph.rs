@@ -112,13 +112,18 @@ fn execute_with_forward(
         .ok()?;
     let mut loader = HoconLoader::new(&scope.binding, overlays);
     let analysis = document.needs_hocon_forward_graph().then(|| {
-        resolver::analyze(source.relative_path(), &document.text, |path, remaining| {
-            if cancel.load(Ordering::Relaxed) {
-                Load::Unknown
-            } else {
-                loader.load(&project, path, remaining)
-            }
-        })
+        resolver::analyze_with_inspections(
+            source.relative_path(),
+            &document.text,
+            request.inspect_unused,
+            |path, remaining| {
+                if cancel.load(Ordering::Relaxed) {
+                    Load::Unknown
+                } else {
+                    loader.load(&project, path, remaining)
+                }
+            },
+        )
     });
     let versions = loader.versions;
     if cancel.load(Ordering::Relaxed) {
@@ -910,6 +915,133 @@ mod tests {
             dest.editor_buffer.unwrap().primary.head,
             changed.rfind("alpha").unwrap()
         );
+    }
+
+    #[test]
+    fn hocon_unused_include_reaches_problems_and_invalidates_with_dependency() {
+        use crate::presentation::PanelId;
+        let mut f = EditingFixture::for_file("screen.conf", "include \"defaults.conf\"\n");
+        let dependency = f.root.join("defaults.conf");
+        fs::write(&dependency, "# пусто\n").unwrap();
+        resolve(&mut f);
+        let status = f.state.model().editor.syntax().unwrap();
+        assert_eq!((status.errors, status.warnings), (0, 1));
+        f.state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        let problems = f.state.model().problems.unwrap().file.unwrap();
+        assert_eq!(problems.rows.len(), 1);
+        assert!(problems.rows[0].warning);
+        assert!(problems.rows[0].message == crate::localization::Key::HoconEmptyInclude);
+        assert_eq!(problems.rows[0].line, 1);
+        assert_ne!(f.state.dispatch(problems.rows[0].action), Effect::None);
+        let origin = "include \"defaults.conf\"\n";
+        replace(&mut f, origin.len()..origin.len(), "# комментарий");
+        analyze(&mut f);
+        resolve(&mut f);
+        f.state
+            .dispatch(Action::ActivatePanel(PanelId::Notifications));
+        let notices = f.state.model().notifications.unwrap();
+        assert_eq!(
+            notices
+                .entries()
+                .filter(|n| n.detail == crate::localization::Key::HoconUnusedInclude)
+                .map(|n| n.count)
+                .sum::<u32>(),
+            1
+        );
+        f.state.dispatch(Action::HidePanel(PanelId::Project));
+        f.state.dispatch(Action::HidePanel(PanelId::Notifications));
+        let (_, scope) = f
+            .state
+            .sync_build_watch()
+            .expect("редактор всё ещё использует include");
+        fs::write(&dependency, "port=25565\n").unwrap();
+        f.state
+            .build_watch_event(crate::domain::projects::WatchEvent {
+                scope,
+                available: true,
+                hocon_only: true,
+                hocon: crate::domain::projects::HoconChanges::Paths(vec!["defaults.conf".into()]),
+                artifacts: false,
+            });
+        assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 0);
+        resolve(&mut f);
+        let status = f.state.model().editor.syntax().unwrap();
+        assert_eq!((status.errors, status.warnings), (0, 0));
+    }
+
+    #[test]
+    fn hidden_tree_hocon_watch_is_leased_only_for_include_and_survives_pending_edits() {
+        use crate::presentation::PanelId;
+        let src = "include \"defaults.conf\"\n";
+        let mut f = EditingFixture::for_file("observed.conf", src);
+        fs::write(f.root.join("defaults.conf"), "port = 25565\n").unwrap();
+        resolve(&mut f);
+        f.state.dispatch(Action::HidePanel(PanelId::Project));
+        let scope = f.state.sync_build_watch();
+        assert!(
+            scope.is_some(),
+            "даже у полезного include может измениться цель"
+        );
+        replace(&mut f, src.len()..src.len(), "# правка");
+        assert_eq!(f.state.sync_build_watch(), scope);
+        analyze(&mut f);
+        resolve(&mut f);
+        assert_eq!(f.state.sync_build_watch(), scope);
+        replace(&mut f, 0..src.len(), "port = 25565\n");
+        analyze(&mut f);
+        assert!(f.state.sync_build_watch().is_none());
+        let mut plain = EditingFixture::for_file("simple.properties", "port=25565");
+        plain.state.dispatch(Action::HidePanel(PanelId::Project));
+        assert!(plain.state.sync_build_watch().is_none());
+    }
+
+    #[test]
+    fn hocon_unused_is_not_published_for_another_watched_root() {
+        use crate::presentation::{Presentation, ProjectAction};
+        use crate::project_io::fixtures::project_action;
+        use crate::workspace::TreeId;
+        let mut f = EditingFixture::for_file("screen.conf", "include \"defaults.conf\"\n");
+        fs::write(f.root.join("defaults.conf"), "# empty").unwrap();
+        let other_path = f.root.with_file_name("other-root");
+        fs::create_dir(&other_path).unwrap();
+        let project = f
+            .repo
+            .add_root(&f.project_id, "other", &other_path)
+            .unwrap();
+        let first = project.roots()[0].id();
+        let second = project.roots()[1].id();
+        f.state = Presentation::new(crate::localization::Localization::russian());
+        action(&mut f.state, &f.repo, Action::ManageProjects);
+        project_action(
+            &mut f.state,
+            &f.repo,
+            ProjectAction::Open(f.project_id.clone()),
+        );
+        let rows = f.state.model().project.unwrap().rows;
+        let TreeId::File(file) = rows
+            .iter()
+            .find(|row| row.label.as_ref() == "screen.conf")
+            .unwrap()
+            .id
+        else {
+            unreachable!()
+        };
+        f.file = file;
+        action(&mut f.state, &f.repo, Action::OpenFile(file));
+        resolve(&mut f);
+        assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 1);
+        action(&mut f.state, &f.repo, Action::SelectRoot(second));
+        assert_eq!(f.state.model().editor.document.unwrap().id, file);
+        resolve(&mut f);
+        assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 0);
+        let document = graphed_document(&f);
+        let Some(crate::workspace::SyntaxAnalysis::Hocon(hocon)) = document.analysis() else {
+            unreachable!()
+        };
+        assert_eq!(hocon.include_targets().len(), 1);
+        action(&mut f.state, &f.repo, Action::SelectRoot(first));
+        resolve(&mut f);
+        assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 1);
     }
 
     #[test]

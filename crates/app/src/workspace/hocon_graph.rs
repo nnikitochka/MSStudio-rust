@@ -361,6 +361,22 @@ impl PreviewText {
 }
 
 impl Workspace {
+    /// None означает ожидающий анализ HOCON: существующую подписку не снимаем
+    /// на каждый символ, но новую до подтверждения локальных зависимостей не заводим.
+    pub(crate) fn hocon_include_watch(&self, id: FileId) -> Option<bool> {
+        let Some(metadata) = self.editor_metadata(id) else {
+            return Some(false);
+        };
+        if metadata.syntax_format != Some(SyntaxFormat::Hocon) {
+            return Some(false);
+        }
+        let snapshot = metadata.exact_hocon()?;
+        let SyntaxAnalysis::Hocon(analysis) = &snapshot.analysis else {
+            return Some(false);
+        };
+        Some(analysis.needs_graph())
+    }
+
     pub(crate) fn hocon_pin(&self, id: FileId) -> Option<HoconDocumentPin> {
         let metadata = self.editor_metadata(id)?;
         let snapshot = metadata.exact_hocon()?;

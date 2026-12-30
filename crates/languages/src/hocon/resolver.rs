@@ -17,6 +17,8 @@ use crate::{
 };
 #[path = "resolver/facts.rs"]
 mod facts;
+#[path = "resolver/unused_includes.rs"]
+mod unused_includes;
 pub use facts::{DocumentFacts, FACTS_VERSION, parse_facts};
 use facts::{Event, Local};
 
@@ -39,25 +41,38 @@ type Loader<'a> = dyn FnMut(&Path, usize) -> Load + 'a;
 
 pub(in crate::hocon) struct Input<'a> {
     path: &'a Path,
+    inspect_unused: bool,
     load: &'a mut Loader<'a>,
 }
 
 pub fn analyze(
     root_relative: &Path,
     source: &str,
+    load: impl FnMut(&Path, usize) -> Load,
+) -> HoconAnalysis {
+    analyze_with_inspections(root_relative, source, true, load)
+}
+
+/// Не выдаём доказательство избыточности, если редактор не может получать
+/// изменения этой сборки. Обычные переходы и подстановки продолжают работать.
+pub fn analyze_with_inspections(
+    root_relative: &Path,
+    source: &str,
+    inspect_unused: bool,
     mut load: impl FnMut(&Path, usize) -> Load,
 ) -> HoconAnalysis {
     crate::hocon::analyze_with(
         source,
         Some(Input {
             path: root_relative,
+            inspect_unused,
             load: &mut load,
         }),
     )
 }
 
 type References = (Vec<ReferenceTarget>, Vec<HoconDiagnostic>);
-type IncludeSources<'a> = (&'a str, &'a [Resource]);
+type IncludeSources<'a> = (&'a str, &'a [Resource], bool);
 
 pub(in crate::hocon) fn resolve(
     input: &mut Input<'_>,
@@ -79,7 +94,7 @@ pub(in crate::hocon) fn resolve(
         deadline,
         dependencies,
         None,
-        Some((source, resources)),
+        Some((source, resources, input.inspect_unused)),
     )?;
     *includes = targets;
     Some(references)
@@ -147,11 +162,13 @@ fn resolve_facts(
     if include_sources.is_none() || !facts.queries().is_empty() {
         graph.expand(facts, 0, 0)?;
     }
+    let inspect_unused =
+        include_sources.is_some_and(|(_, _, inspect)| inspect) && facts.inspects_local_include();
     let includes = match include_sources {
-        Some((source, resources)) => graph.include_targets(source, resources)?,
+        Some((source, resources, _)) => graph.include_targets(source, resources, inspect_unused)?,
         None => Vec::new(),
     };
-    let (references, uncertain) = graph.finish(facts, trace_uncertain)?;
+    let (references, uncertain) = graph.finish(facts, trace_uncertain, inspect_unused)?;
     Some((references, uncertain, includes))
 }
 
@@ -215,6 +232,9 @@ enum Source {
     Ready(Arc<DocumentFacts>),
     /// Файл проверен чтением, но его объявления нельзя использовать.
     PresentUnparsed,
+    // Готовая навигация не зависит от успеха вторичной инспекции. Удерживаем
+    // уже считанные байты строго до её завершения в пределах бюджета графа.
+    Inspect(Arc<str>),
     Missing,
     Unknown,
 }
@@ -370,10 +390,10 @@ impl Graph<'_> {
                 present = true;
                 continue;
             }
-            let (id, source) = self.fetch(path, true)?;
+            let (id, source) = self.fetch(path, true, false)?;
             match source {
                 Source::Missing => {}
-                Source::PresentUnparsed | Source::Unknown => {
+                Source::PresentUnparsed | Source::Inspect(_) | Source::Unknown => {
                     self.opaque(scope)?;
                     present = true;
                 }
@@ -400,6 +420,7 @@ impl Graph<'_> {
         &mut self,
         source: &str,
         resources: &[Resource],
+        inspect: bool,
     ) -> Option<Vec<IncludeTarget>> {
         if resources.len() > MAX_INCLUSIONS {
             return None;
@@ -430,10 +451,12 @@ impl Graph<'_> {
                     selected = None;
                     break;
                 }
-                let (document, evidence) = self.fetch(path, false)?;
+                let (document, evidence) = self.fetch(path, false, inspect)?;
                 match evidence {
                     Source::Missing => {}
-                    Source::Ready(_) | Source::PresentUnparsed if selected.is_none() => {
+                    Source::Ready(_) | Source::PresentUnparsed | Source::Inspect(_)
+                        if selected.is_none() =>
+                    {
                         selected = Some(document);
                     }
                     _ => {
@@ -455,7 +478,7 @@ impl Graph<'_> {
     }
 
     /// Открытие файла не требует разбирать его определения или вложенные include.
-    fn fetch(&mut self, path: PathBuf, expand: bool) -> Option<(u16, Source)> {
+    fn fetch(&mut self, path: PathBuf, expand: bool, inspect: bool) -> Option<(u16, Source)> {
         if let Some(i) = self.dependencies.iter().position(|p| p == &path) {
             return Some((i as u16 + 1, self.sources[i].clone()));
         }
@@ -484,6 +507,16 @@ impl Graph<'_> {
                     .map(|facts| Source::Ready(Arc::new(facts)))
                     .unwrap_or(Source::PresentUnparsed)
             }
+            Load::Text(text)
+                if inspect
+                    && text.len() <= budget
+                    && matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("hocon" | "conf")
+                    ) =>
+            {
+                Source::Inspect(text)
+            }
             Load::Text(text) if text.len() <= budget => Source::PresentUnparsed,
             Load::Missing => Source::Missing,
             _ => Source::Unknown,
@@ -497,6 +530,7 @@ impl Graph<'_> {
         mut self,
         facts: &DocumentFacts,
         trace_uncertain: Option<bool>,
+        inspect_unused: bool,
     ) -> Option<(References, Vec<String>)> {
         self.index.prepare();
         let mut targets = Vec::new();
@@ -538,6 +572,17 @@ impl Graph<'_> {
                         uncertain.push(part.name.clone());
                     }
                 }
+            }
+        }
+        // Обратному поиску нужны только адреса; инспекция работает один раз в прямом проходе.
+        if inspect_unused {
+            let previous = diagnostics.len();
+            if self.inspect_unused(facts, &mut diagnostics).is_none() {
+                // У необязательной инспекции закончился бюджет; доказанные
+                // переходы и ошибки основного резолвера это не отменяет.
+                diagnostics.truncate(previous);
+            } else if previous != diagnostics.len() {
+                diagnostics.sort_unstable_by_key(|diagnostic| diagnostic.range.start);
             }
         }
         for target in &mut targets {

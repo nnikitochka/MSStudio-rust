@@ -888,6 +888,23 @@ impl Studio {
                         Stroke::new(1., color(palette.accent)),
                     );
                 }
+                if let Some(pointer) = response.hover_pos()
+                    && response.hovered()
+                    && galley.rect.translate(origin.to_vec2()).contains(pointer)
+                    && let Some(crate::workspace::SyntaxAnalysis::Hocon(analysis)) =
+                        active.document.analysis()
+                    && let Some(diagnostic) =
+                        analysis.unused_include_at(visual.hit(pointer, origin).0)
+                {
+                    response
+                        .clone()
+                        .on_hover_text(crate::presentation::diagnostic_error_text(
+                            self.localization,
+                            crate::workspace::SyntaxFormat::Hocon,
+                            crate::workspace::SyntaxDiagnosticKind::UnusedInclude,
+                            diagnostic.reason.as_ref(),
+                        ));
+                }
                 let combined = response.union(number_response);
                 let error = if visual.fold_map().is_some() {
                     self.folded_diagnostics(painter, &combined, &active.document, &visual, origin)

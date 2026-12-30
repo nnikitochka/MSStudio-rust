@@ -498,6 +498,9 @@ mod tests {
         let mut state = Presentation::default();
         let kind = DialogWindowKind::Processes;
         assert!(state.saved_process_window_geometry().is_none());
+        let mut without_geometry = Presentation::default();
+        without_geometry.load_session(state.session_snapshot(Default::default()));
+        assert!(without_geometry.saved_process_window_geometry().is_none());
         let geometry = DialogWindowState {
             size: kind.size_from_points([300, 165]).unwrap(),
             position: DialogWindowPosition::from_basis_points([Some(8300), Some(7350)]).unwrap(),
@@ -513,10 +516,14 @@ mod tests {
         );
         assert_eq!(state.session_revision(), revision);
         let mut restored = Presentation::default();
-        let initial_modal = restored.visible_dialog_window_kind();
         restored.load_session(state.session_snapshot(Default::default()));
         assert_eq!(restored.saved_process_window_geometry(), Some(geometry));
-        assert_eq!(restored.visible_dialog_window_kind(), initial_modal);
+        // Одинаковая пустая сессия может открыть выбор проекта. Наличие
+        // сохранённых размеров не должно менять маршрут восстановления.
+        assert_eq!(
+            restored.visible_dialog_window_kind(),
+            without_geometry.visible_dialog_window_kind()
+        );
     }
 
     #[test]

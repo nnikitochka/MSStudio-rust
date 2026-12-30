@@ -20,8 +20,10 @@ enum Indicator {
     Clean,
     Checking,
     Incomplete,
-    Errors {
+    Findings {
+        warnings_only: bool,
         count: usize,
+        other_warnings: usize,
         pending: bool,
         partial: bool,
     },
@@ -31,9 +33,12 @@ impl Indicator {
     fn new(status: &SyntaxStatus, current: bool) -> Self {
         let pending = status.pending || !current;
         let errors = if current { status.errors } else { 0 };
-        if errors > 0 {
-            Self::Errors {
-                count: errors,
+        let warnings = if current { status.warnings } else { 0 };
+        if errors > 0 || warnings > 0 {
+            Self::Findings {
+                warnings_only: errors == 0,
+                count: if errors == 0 { warnings } else { errors },
+                other_warnings: if errors > 0 { warnings } else { 0 },
                 pending,
                 partial: status.limited || status.unavailable || status.uncertain,
             }
@@ -47,15 +52,34 @@ impl Indicator {
     }
 
     fn navigable(self) -> bool {
-        matches!(self, Self::Errors { pending: false, .. })
+        matches!(self, Self::Findings { pending: false, .. })
+    }
+
+    fn secondary(self) -> Option<Self> {
+        match self {
+            Self::Findings {
+                other_warnings: count,
+                pending,
+                partial,
+                ..
+            } if count > 0 => Some(Self::Findings {
+                warnings_only: true,
+                count,
+                other_warnings: 0,
+                pending,
+                partial,
+            }),
+            _ => None,
+        }
     }
 
     fn count(self) -> Option<String> {
         match self {
-            Self::Errors {
+            Self::Findings {
                 count,
                 pending,
                 partial,
+                ..
             } => Some(if pending || partial {
                 format!("≥{count}")
             } else {
@@ -158,9 +182,19 @@ fn geometry_for(
     let count = indicator.count();
     Geometry::new(
         rect,
-        count
-            .as_deref()
-            .map(|count| text_width(ui.painter(), count, metrics::SMALL_SIZE)),
+        count.as_deref().map(|count| {
+            let first = text_width(ui.painter(), count, metrics::SMALL_SIZE);
+            first
+                + indicator
+                    .secondary()
+                    .and_then(Indicator::count)
+                    .map_or(0., |other| {
+                        metrics::INSPECTION_ICON
+                            + 2. * metrics::INSPECTION_COUNT_PADDING
+                            + metrics::INSPECTION_COUNT_GAP
+                            + text_width(ui.painter(), &other, metrics::SMALL_SIZE)
+                    })
+        }),
         indicator.navigable(),
         caret,
     )
@@ -227,7 +261,7 @@ impl Studio {
             Indicator::Clean => Key::InspectionNoProblems,
             Indicator::Checking => Key::InspectionPending,
             Indicator::Incomplete => Key::InspectionPartial,
-            Indicator::Errors { .. } => Key::InspectionProblems,
+            Indicator::Findings { .. } => Key::InspectionProblems,
         };
         let response = ui.interact(g.status, owner.with("inspection-status"), Sense::click());
         response.widget_info(|| {
@@ -249,31 +283,38 @@ impl Studio {
         } else {
             g.status.center()
         };
-        let pending = matches!(indicator, Indicator::Errors { pending: true, .. });
+        let pending = matches!(indicator, Indicator::Findings { pending: true, .. });
         let mut icon_painter = painter.clone();
         if pending {
             icon_painter.multiply_opacity(0.5);
         }
-        paint_indicator(
-            &icon_painter,
-            icon_center,
-            indicator,
-            palette,
-            self.palette.island,
-        );
-        if let Some(count) = count {
-            text(
-                &icon_painter,
-                icon_center
-                    + vec2(
-                        metrics::INSPECTION_ICON * 0.5 + metrics::INSPECTION_COUNT_GAP,
-                        0.,
-                    ),
-                Align2::LEFT_CENTER,
-                count,
-                metrics::SMALL_SIZE,
-                palette.inspection_foreground,
-            );
+        let mut center = icon_center;
+        for item in [
+            Some(indicator),
+            indicator.secondary().filter(|_| !g.compact),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paint_indicator(&icon_painter, center, item, palette, self.palette.island);
+            if let Some(label) = item.count().filter(|_| !g.compact) {
+                text(
+                    &icon_painter,
+                    center
+                        + vec2(
+                            metrics::INSPECTION_ICON * 0.5 + metrics::INSPECTION_COUNT_GAP,
+                            0.,
+                        ),
+                    Align2::LEFT_CENTER,
+                    &label,
+                    metrics::SMALL_SIZE,
+                    palette.inspection_foreground,
+                );
+                center.x += metrics::INSPECTION_ICON
+                    + 2. * metrics::INSPECTION_COUNT_PADDING
+                    + metrics::INSPECTION_COUNT_GAP
+                    + text_width(&icon_painter, &label, metrics::SMALL_SIZE);
+            }
         }
         let response =
             response.on_hover_ui(|ui| self.inspection_detail(ui, status, indicator, current));
@@ -417,7 +458,15 @@ impl Studio {
                 ),
             };
         let pending = status.pending || !current;
-        let count = if current { status.errors } else { 0 };
+        let count = if current {
+            if status.errors == 0 {
+                status.warnings
+            } else {
+                status.errors
+            }
+        } else {
+            0
+        };
         let partial = status.limited || status.unavailable || status.uncertain;
         let key = if pending {
             if count > 0 {
@@ -429,8 +478,12 @@ impl Studio {
             match indicator {
                 Indicator::Clean => ok,
                 Indicator::Incomplete => incomplete,
-                Indicator::Errors { .. } if partial => incomplete_errors,
-                Indicator::Errors { .. } => errors,
+                Indicator::Findings {
+                    warnings_only: true,
+                    ..
+                } => Key::SyntaxWarnings,
+                Indicator::Findings { .. } if partial => incomplete_errors,
+                Indicator::Findings { .. } => errors,
                 Indicator::Checking => Key::SyntaxChecking,
             }
         };
@@ -440,6 +493,14 @@ impl Studio {
                 .replace("{count}", &count.to_string())
                 .replace("{format}", status.format.name()),
         );
+        if current && status.errors > 0 && status.warnings > 0 {
+            ui.label(
+                self.localization
+                    .text(Key::SyntaxWarnings)
+                    .replace("{count}", &status.warnings.to_string())
+                    .replace("{format}", status.format.name()),
+            );
+        }
         if pending {
             ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
             return;
@@ -511,7 +572,10 @@ fn paint_indicator(
                 Stroke::new(2., color(palette.inspection_ok)),
             ));
         }
-        Indicator::Errors { .. } => {
+        Indicator::Findings {
+            warnings_only: false,
+            ..
+        } => {
             painter.circle_filled(center, 6., color(palette.inspection_error));
             painter.line_segment(
                 [center + vec2(0., -3.), center],
@@ -519,7 +583,11 @@ fn paint_indicator(
             );
             painter.circle_filled(center + vec2(0., 3.), 0.9, color(background));
         }
-        Indicator::Incomplete => {
+        Indicator::Incomplete
+        | Indicator::Findings {
+            warnings_only: true,
+            ..
+        } => {
             painter.add(eframe::egui::Shape::convex_polygon(
                 vec![
                     center + vec2(0., -6.),
@@ -585,7 +653,7 @@ mod tests {
             );
             let state = Indicator::new(&invalid, true);
             assert!(
-                matches!(state, Indicator::Errors { .. } | Indicator::Incomplete),
+                matches!(state, Indicator::Findings { .. } | Indicator::Incomplete),
                 "{path}: {state:?}"
             );
             assert_eq!(state.navigable(), invalid.errors > 0);
@@ -597,6 +665,7 @@ mod tests {
         let mut status = SyntaxStatus {
             format: SyntaxFormat::Yaml,
             errors: 3,
+            warnings: 0,
             pending: false,
             limited: false,
             unavailable: false,
@@ -604,6 +673,15 @@ mod tests {
             first_error: None,
         };
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("3"));
+        status.warnings = 2;
+        let mixed = Indicator::new(&status, true);
+        assert!(mixed.navigable());
+        assert_eq!(mixed.count().as_deref(), Some("3"));
+        assert_eq!(
+            mixed.secondary().and_then(Indicator::count).as_deref(),
+            Some("2")
+        );
+        status.warnings = 0;
         status.pending = true;
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));
         assert!(!Indicator::new(&status, true).navigable());

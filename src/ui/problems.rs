@@ -270,7 +270,11 @@ impl Studio {
                         painter.circle_filled(
                             icon,
                             6.,
-                            color(self.palette.editor.inspection_error),
+                            color(if problem.warning {
+                                self.palette.editor.inspection_warning
+                            } else {
+                                self.palette.editor.inspection_error
+                            }),
                         );
                         painter.line_segment(
                             [icon - vec2(0., 3.), icon],

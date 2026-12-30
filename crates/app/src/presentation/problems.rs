@@ -8,6 +8,7 @@ use crate::{
 };
 
 pub struct ProblemRow {
+    pub warning: bool,
     pub message: Key,
     pub required_path: Option<Arc<str>>,
     pub line: usize,
@@ -86,11 +87,12 @@ impl Presentation {
                 let format = analysis.format();
                 notice = None;
                 for diagnostic in analysis.diagnostics() {
-                    if diagnostic.kind.is_error() {
+                    if diagnostic.kind.is_problem() {
                         let byte = diagnostic.range.start;
                         // В списке нужен номер строки, без лишнего подсчёта
                         // UTF-8 столбца длинной строки на каждом кадре.
                         rows.push(ProblemRow {
+                            warning: !diagnostic.kind.is_error(),
                             message: diagnostic_error_key(
                                 format,
                                 diagnostic.kind,
@@ -183,6 +185,7 @@ pub fn diagnostic_error_key(
         (SyntaxFormat::Yaml, Syntax) => Key::YamlSyntaxError,
         (SyntaxFormat::Yaml, DuplicateKey) => Key::YamlKeyRepeated,
         (_, UnknownAlias) => Key::YamlUnknownAlias,
+        (_, UnusedInclude) => Key::HoconUnusedInclude,
         (_, UnresolvedReference) => Key::HoconUnresolvedReference,
         (_, InvalidUnicodeEscape) => Key::PropertiesUnicodeEscapeError,
         (SyntaxFormat::Hocon, InvalidEscape) => Key::HoconEscapeError,

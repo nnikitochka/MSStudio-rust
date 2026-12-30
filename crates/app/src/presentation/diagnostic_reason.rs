@@ -122,6 +122,8 @@ pub(super) fn reason_key(reason: &DiagnosticReason) -> Key {
             Properties::NonHexDigit => Key::PropertiesReasonNonHexDigit,
         },
         DiagnosticReason::Hocon(reason) => match reason {
+            Hocon::EmptyInclude => Key::HoconEmptyInclude,
+            Hocon::OverriddenInclude => Key::HoconOverriddenInclude,
             Hocon::TrailingContent => Key::HoconReasonTrailingContent,
             Hocon::ExpectedAssignment => Key::HoconReasonExpectedAssignment,
             Hocon::AppendInsideArray => Key::HoconReasonAppendInsideArray,

@@ -11,7 +11,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const FACTS_VERSION: u32 = 1;
+pub const FACTS_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(try_from = "Wire")]
@@ -20,9 +20,18 @@ pub struct DocumentFacts(Wire);
 #[derive(Debug, Serialize, Deserialize)]
 struct Wire {
     bytes: u32,
+    proof: ObjectProof,
     names: Vec<Key>,
     events: Vec<Event>,
     queries: Vec<Query>,
+}
+
+/// Пустой индекс путей не доказывает пустой объект: корень может быть массивом.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) enum ObjectProof {
+    Unknown,
+    Dynamic,
+    Static,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,7 +49,7 @@ pub(super) enum Event {
     },
     Include {
         scope: u16,
-        at: u32,
+        range: Range<u32>,
         required: bool,
         resource: Local,
     },
@@ -49,7 +58,7 @@ impl Event {
     fn offset(&self) -> u32 {
         match self {
             Self::Define { range, .. } => range.start,
-            Self::Include { at, .. } => *at,
+            Self::Include { range, .. } => range.start,
         }
     }
 }
@@ -162,6 +171,24 @@ impl DocumentFacts {
             .flat_map(|path| super::include_candidates(&path).collect::<Vec<_>>())
     }
 
+    pub(super) fn inspects_local_include(&self) -> bool {
+        self.object_proof() != ObjectProof::Unknown
+            && self.events().iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Include {
+                        required: false,
+                        resource: Local::Sibling(_) | Local::File(_),
+                        ..
+                    }
+                )
+            })
+    }
+
+    pub(super) fn object_proof(&self) -> ObjectProof {
+        self.0.proof
+    }
+
     pub(super) fn names(&self) -> &[Key] {
         &self.0.names
     }
@@ -224,8 +251,8 @@ impl TryFrom<Wire> for DocumentFacts {
                 Event::Define { key, range, .. } => {
                     *key != 0 && *key as usize <= path_count && valid_range(range)
                 }
-                Event::Include { scope, at, .. } => {
-                    *scope as usize <= path_count && *at <= data.bytes
+                Event::Include { scope, range, .. } => {
+                    *scope as usize <= path_count && !range.is_empty() && valid_range(range)
                 }
             })
             || !data.queries.iter().all(|query| {
@@ -270,6 +297,29 @@ pub(super) fn from_builder(
     if index.entries + index.imports.len() > MAX_HIGHLIGHTS || Instant::now() >= deadline {
         return None;
     }
+    use crate::hocon::lexer::Kind;
+    let mut dynamic = false;
+    let mut includes = 0;
+    for token in tokens {
+        dynamic |= matches!(token.kind, Kind::Substitution | Kind::Append);
+        if token.style == Some(crate::hocon::HoconHighlightKind::Include)
+            && &source[token.range()] == "include"
+        {
+            includes += 1;
+        }
+    }
+    let proof = if tokens
+        .iter()
+        .find(|t| t.kind != Kind::Newline)
+        .is_some_and(|t| t.kind == Kind::OpenArray)
+        || includes != index.imports.len()
+    {
+        ObjectProof::Unknown
+    } else if dynamic {
+        ObjectProof::Dynamic
+    } else {
+        ObjectProof::Static
+    };
     let mut queries = Vec::new();
     let mut parts = 0;
     for pending in index.pending {
@@ -322,13 +372,14 @@ pub(super) fn from_builder(
         events.push(Event::Include {
             scope: item.scope as u16,
             required: item.required,
-            at: item.offset,
+            range: item.range,
             resource,
         });
     }
     events.sort_unstable_by_key(Event::offset);
     (Instant::now() < deadline).then_some(DocumentFacts(Wire {
         bytes: source.len() as u32,
+        proof,
         names,
         events,
         queries,

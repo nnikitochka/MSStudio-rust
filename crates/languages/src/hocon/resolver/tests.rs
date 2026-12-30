@@ -662,3 +662,112 @@ fn completion_uses_the_proven_parent_path_including_significant_whitespace() {
     assert_eq!(&text[result.range], " b");
     assert_eq!(result.candidates, [" b", "b"]);
 }
+
+#[test]
+fn unused_include_has_exact_range_and_reason_only_with_proven_no_contribution() {
+    use crate::{hocon::HoconDiagnosticReason as R, syntax::DiagnosticReason as D};
+    for (source, included, reason) in [
+        (
+            "# 🐾\n  include \"defs.conf\" # комментарий\nx=1",
+            "# пусто\n",
+            R::EmptyInclude,
+        ),
+        (
+            "include file(\n  \"defs.conf\"\n)\na=${name}",
+            "{\n // пусто\n}",
+            R::EmptyInclude,
+        ),
+        (
+            "group {\n include \"defs.conf\"\n\"п.о\"=true\nb=2\n}",
+            "\"п.о\"=123\nb { x=2 }",
+            R::OverriddenInclude,
+        ),
+    ] {
+        let start = source.find("include").unwrap();
+        let end = if source[start..].starts_with("include file(") {
+            source[start..].find(')').unwrap() + start + 1
+        } else {
+            start + "include \"defs.conf\"".len()
+        };
+        let expected = start..end;
+        for cached in [false, true] {
+            let result = analyze(Path::new("root.conf"), source, |path, _| {
+                assert_eq!(path, Path::new("defs.conf"));
+                if cached {
+                    let bytes = serde_json::to_vec(&parse_facts(included).unwrap()).unwrap();
+                    Load::Facts(Arc::new(serde_json::from_slice(&bytes).unwrap()))
+                } else {
+                    Load::Text(Arc::from(included))
+                }
+            });
+            let diagnostics = result
+                .diagnostics
+                .iter()
+                .filter(|d| d.kind == HoconDiagnosticKind::UnusedInclude)
+                .collect::<Vec<_>>();
+            assert_eq!(diagnostics.len(), 1, "{source}");
+            assert_eq!(diagnostics[0].range, expected);
+            assert_eq!(diagnostics[0].reason, Some(D::Hocon(reason)));
+            assert!(
+                result.unused_include_at(start).is_some()
+                    && result.unused_include_at(end - 1).is_some()
+            );
+            assert!(result.unused_include_at(end).is_none());
+        }
+    }
+}
+
+#[test]
+fn includes_that_contribute_or_have_uncertain_semantics_never_turn_gray() {
+    for (source, included) in [
+        ("include \"d.conf\"", "port=25565"), // прямое чтение плагином
+        ("include \"d.conf\"\na=2", "a=1\nb=2"),
+        ("include \"d.conf\"\na { added=true }", "a { keep=true }"),
+        ("include \"d.conf\"\na += 2", "a=[1]"),
+        ("include \"d.conf\"\na=${a} foo\na=4", "a=1"),
+        ("include \"d.conf\"\na=${?name}", "a=1"),
+        ("include \"d.conf\"\nb { a=1 }", "a=1"),
+        ("include \"d.conf\"\na.b=1", "\"a.b\" = 2"),
+        ("a=2\ninclude \"d.conf\"", "a=1"),
+        ("include \"d.conf\"\na=2", "a=${?A}"),
+        ("include required(file(\"d.conf\"))", "# пусто"),
+        ("include \"d.conf\"", "[]"),
+        ("include \"d.conf\"", "a={"),
+        ("include \"d.conf\"", "include \"root.conf\""),
+        (
+            "include \"d.conf\"\na=2",
+            "include url(\"https://example.invalid/x\")\na=1",
+        ),
+        (
+            "include \"d.conf\"\na=2",
+            "a=[{include classpath(\"external.conf\")}]",
+        ),
+        ("include \"missing.conf\"\ninclude \"d.conf\"", "{}"),
+        ("include classpath(\"d.conf\")", "{}"),
+    ] {
+        let result = check("root.conf", source, &[("d.conf", included)]);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == HoconDiagnosticKind::UnusedInclude),
+            "{source} / {included}"
+        );
+    }
+}
+
+#[test]
+fn hocon_extension_of_the_including_document_does_not_make_name_hocon_an_exact_include() {
+    let source = "include \"name.hocon\"";
+    let analysis = check(
+        "main.hocon",
+        source,
+        &[("name.hocon", "{}"), ("name.hocon.conf", "port=25565")],
+    );
+    assert!(
+        !analysis
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == HoconDiagnosticKind::UnusedInclude)
+    );
+}
