@@ -570,7 +570,12 @@ mod tests {
         verify(&f);
         fs::write(&import, "warmShade = 1\n\"warm Shade\" = 2\n").unwrap();
         watch(&mut f, "colors.conf");
-        assert!(graphed_document(&f).reference_declaration(&other).is_none());
+        assert!(
+            graphed_document(&f)
+                .analysis()
+                .and_then(|analysis| analysis.reference_declaration(&other))
+                .is_none()
+        );
         resolve(&mut f);
         let doc = graphed_document(&f);
         let analysis = doc.analysis().unwrap();
