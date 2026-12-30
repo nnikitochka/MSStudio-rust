@@ -305,9 +305,15 @@ mod tests {
                 .apply_editor_batch(batch, Instant::now())
                 .text_changed
         );
-        let (job, _) = f.state.next_save(Instant::now(), true);
-        f.save(job.expect("автосохранение целевой вкладки"))
-            .unwrap();
+        for phase in [
+            crate::workspace::SavePhase::Record,
+            crate::workspace::SavePhase::Commit,
+        ] {
+            let (job, _) = f.state.next_save(Instant::now(), true);
+            let job = job.expect("автосохранение целевой вкладки");
+            assert_eq!(job.phase, phase);
+            f.save(job).unwrap();
+        }
         assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
         let before = f
             .state
