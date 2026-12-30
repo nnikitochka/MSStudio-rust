@@ -1,5 +1,6 @@
 //! Общая геометрия скруглённых рядов выделения IDEA.
 use eframe::egui::{Color32, Rect, epaint::Mesh, pos2};
+use std::ops::Range;
 
 const EDGE_EPSILON: f32 = 0.01;
 
@@ -201,11 +202,13 @@ impl RowPainter {
         mesh: &mut Mesh,
         left: Boundary,
         right: Boundary,
-        a: f64,
-        b: f64,
-        top: f64,
-        bottom: f64,
+        depth: Range<f64>,
+        vertical: Range<f64>,
     ) {
+        let a = depth.start;
+        let b = depth.end;
+        let top = vertical.start;
+        let bottom = vertical.end;
         let left = left.segment(a, b);
         let right = right.segment(a, b);
         let min = left.min().floor();
@@ -246,7 +249,7 @@ impl RowPainter {
             } else {
                 self.bottom - depth - 1.
             };
-            self.span(mesh, left, right, depth, depth + 1., y, y + 1.);
+            self.span(mesh, left, right, depth..depth + 1., y..y + 1.);
             depth += 1.;
         }
         depth
@@ -276,10 +279,8 @@ impl RowPainter {
                 mesh,
                 straight(self.left),
                 straight(self.right),
-                0.,
-                1.,
-                self.top + top,
-                self.bottom - bottom,
+                0. ..1.,
+                self.top + top..self.bottom - bottom,
             );
         }
     }
@@ -298,7 +299,9 @@ mod tests {
 
     fn device_alpha(mesh: &Mesh, x: f32, y: f32, scale: f32) -> u8 {
         let p = pos2((x + 0.5) / scale, (y + 0.5) / scale);
-        let mut covered = mesh.vertices.chunks_exact(4).filter_map(|quad| {
+        let (quads, tail) = mesh.vertices.as_chunks::<4>();
+        assert!(tail.is_empty());
+        let mut covered = quads.iter().filter_map(|quad| {
             let rect = quad.iter().fold(Rect::NOTHING, |mut out, v| {
                 out.extend_with(v.pos);
                 out

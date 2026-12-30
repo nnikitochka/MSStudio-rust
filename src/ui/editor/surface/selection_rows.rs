@@ -258,9 +258,10 @@ next = true"#
         let y0 = seam - 0.5 / scale;
         let y1 = seam + 0.5 / scale;
         let opaque_bounds = |i: usize, y: f32| {
-            meshes[i]
-                .vertices
-                .chunks_exact(4)
+            let (quads, tail) = meshes[i].vertices.as_chunks::<4>();
+            assert!(tail.is_empty());
+            quads
+                .iter()
                 .filter_map(|quad| {
                     let r = quad.iter().fold(Rect::NOTHING, |mut out, v| {
                         out.extend_with(v.pos);
