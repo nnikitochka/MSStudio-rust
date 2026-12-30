@@ -11,8 +11,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Availability, Catalog, CatalogBuilder, CatalogSource, DefinitionGroup, DefinitionKind,
-    MAX_DOC_BYTES, MAX_TITLE_BYTES, valid_text,
+    Availability, Catalog, CatalogBuilder, CatalogLineDialect, CatalogSource, DefinitionGroup,
+    DefinitionKind, MAX_DOC_BYTES, MAX_TITLE_BYTES, valid_text,
 };
 
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -29,6 +29,7 @@ pub struct CatalogDocumentation {
     pub reference: Arc<str>,
     pub pattern_source: DocumentationPatternSource,
     pub source_tag: Option<Arc<str>>,
+    pub source_revision_only: bool,
     pub source_license: Option<Arc<str>>,
     pub source_tree_sha256: Option<Arc<str>>,
     pub documentation_sha256: Option<Arc<str>>,
@@ -133,6 +134,8 @@ struct Source {
     name: String,
     version: Option<String>,
     tag: Option<String>,
+    revision_only: Option<bool>,
+    line_dialect: Option<CatalogLineDialect>,
     license: Option<String>,
     artifact_sha256: Option<String>,
     source_tree_sha256: Option<String>,
@@ -278,6 +281,13 @@ impl CatalogBuilder {
             .artifact_sha256
             .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .map(Arc::from);
+        if pinned
+            && source.name.as_ref() == "Skript"
+            && pattern_source == DocumentationPatternSource::ReleaseSnapshot
+            && snapshot.source.revision_only != Some(true)
+        {
+            self.line_dialect = snapshot.source.line_dialect;
+        }
         let mut report = DocumentationReport::default();
         for (kind, group) in [
             (DefinitionKind::Event, snapshot.events),
@@ -318,6 +328,7 @@ impl CatalogBuilder {
                     reference: Arc::clone(&reference),
                     pattern_source,
                     source_tag: source_tag.clone(),
+                    source_revision_only: snapshot.source.revision_only.unwrap_or(false),
                     source_license: source_license.clone(),
                     source_tree_sha256: source_tree_sha256.clone(),
                     documentation_sha256: documentation_sha256.clone(),

@@ -337,6 +337,56 @@ def property_call(ts, groups, index, inherited, templates, shadowed):
     return "expressions", patterns, {}
 
 
+def skbee_registration(ts, groups, index):
+    # Прямые объявления известного API SkR; свойства, динамические
+    # шаблоны и значения событий этим способом не додумываем.
+    kinds = {
+        "newEffect": ("effects", 1),
+        "newCondition": ("conditions", 1),
+        "newEvent": ("events", 2),
+        "newStructure": ("structures", 2),
+        "newSection": ("sections", 1),
+        "newSimpleExpression": ("expressions", 2),
+        "newCombinedExpression": ("expressions", 2),
+    }
+    method = kinds.get(ts[index])
+    if method is None or ts[index - 1] != ".":
+        return None
+    receiver = ts[index - 2]
+    if not any(ts[i:i+2] == ["Registration", receiver] for i in range(len(ts) - 1)):
+        return None
+    kind, first_pattern = method
+    args = arguments(ts, groups, index + 1)
+    if args is None or len(args) <= first_pattern or not class_reference(args[0]):
+        return None
+    if kind in ("events", "expressions") and not class_reference(args[1]):
+        return None
+    if kind == "sections" and strings(args[1]) is None:
+        # Перегрузка с EntryValidator, после него идут константные шаблоны.
+        first_pattern += 1
+    patterns = pattern_list(args[first_pattern:])
+    if not patterns:
+        return None
+    map_names = {"name": "name", "description": "description", "examples": "examples",
+                 "since": "since", "requiredPlugins": "requirements"}
+    end = groups[index + 1] + 1
+    docs = defaultdict(list)
+    while end + 2 < len(ts) and ts[end] == "." and ts[end + 2] == "(":
+        attribute = ts[end + 1]
+        args = arguments(ts, groups, end + 2)
+        if args is None:
+            return None
+        if attribute == "register":
+            return (kind, patterns, dict(docs)) if not args else None
+        if attribute == "noDoc":
+            return None
+        if name := map_names.get(attribute):
+            for arg in args:
+                docs[name].extend(strings(arg) or ())
+        end = groups[end + 2] + 1
+    return None
+
+
 def entries(path, data, templates=None):
     ts = tokens(data.decode("utf-8"))
     groups = matching_groups(ts)
@@ -372,11 +422,32 @@ def entries(path, data, templates=None):
             call = legacy(ts, groups, i)
         if has_modern_api and ts[i] == "register":
             call = modern(ts, groups, i)
+        if call is None and ts[i].startswith("new") and "com.github.shanebeee.skr.Registration" in names:
+            call = skbee_registration(ts, groups, i)
         if call is None and ts[i] in templates:
             call = property_call(ts, groups, i, inherited, templates, shadowed)
         if call is not None:
             kind, patterns, extra = call
             yield kind, format_entry(path.stem, patterns, dict(docs) | extra)
+
+
+def detect_line_dialect(root):
+    path = root / "ch/njol/skript/config/Node.java"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
+        return None
+    ts = tokens(path.read_text(encoding="utf-8"))
+    flattened = " ".join(ts)
+    literals = {java_literal(token) for token in ts if token.startswith('"')}
+    legacy_pattern = r"^((?:[^#]|##)*)(\s*#(?!#).*)$"
+    if legacy_pattern in literals and "linePattern . matcher ( line )" in flattened \
+            and 'replace ( "##" , "#" )' in flattened and "SplitLineState" not in ts:
+        return "legacy_hash"
+    if "SplitLineState . update ( c , state , previousState )" in flattened \
+            and 'trimmed . equals ( "###" )' in flattened \
+            and "inBlockComment . set ( ! inBlockComment . get ( ) )" in flattened \
+            and "case '#' : if ( state = = STRING ) return STRING ; return HALT ;" in flattened:
+        return "quoted_hash"
+    return None
 
 
 def enrich_docs(result, path, source):
@@ -451,6 +522,8 @@ def build(root, args):
         except UnicodeError:
             skipped += 1
     source["source_tree_sha256"] = content_hash.hexdigest()
+    if args.name == "Skript" and (dialect := detect_line_dialect(root)):
+        source["line_dialect"] = dialect
     if docs := getattr(args, "documentation_json", None):
         enrich_docs(result, docs, source)
     for kind in sorted(set(result) - {"schema", "source"}):

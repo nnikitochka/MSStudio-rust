@@ -56,12 +56,26 @@ pub struct Definition {
     pub metadata: Option<Arc<CatalogDocumentation>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogLineDialect {
+    LegacyHash,
+    QuotedHash,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Catalog(Arc<[Definition]>);
+pub struct Catalog {
+    definitions: Arc<[Definition]>,
+    line_dialect: Option<CatalogLineDialect>,
+}
 
 impl Catalog {
     pub fn definitions(&self) -> &[Definition] {
-        &self.0
+        &self.definitions
+    }
+
+    pub fn line_dialect(&self) -> Option<CatalogLineDialect> {
+        self.line_dialect
     }
 }
 
@@ -107,6 +121,7 @@ pub struct CatalogBuilder {
     catalog_bytes: usize,
     archive_io: u64,
     documentation_input_bytes: usize,
+    line_dialect: Option<CatalogLineDialect>,
     output_limit_hit: bool,
 }
 
@@ -255,7 +270,10 @@ impl CatalogBuilder {
             }
             true
         });
-        Catalog(Arc::from(self.definitions))
+        Catalog {
+            definitions: Arc::from(self.definitions),
+            line_dialect: self.line_dialect,
+        }
     }
 
     fn store(&mut self, group: &mut DefinitionGroup<'_>, pattern: &str) -> bool {

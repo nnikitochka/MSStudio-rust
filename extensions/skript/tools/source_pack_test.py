@@ -63,6 +63,46 @@ class Sources(unittest.TestCase):
         broken = MODERN.replace(".build()", "")
         self.assertEqual(list(PACK.entries(Path("Modern.java"), broken.encode())), [])
 
+    def test_skbee_fluent_registration_requires_terminal_call(self):
+        source = """
+          import com.github.shanebeee.skr.Registration;
+          class Synthetic {
+            static void register(Registration reg) {
+              reg.newEffect(Synthetic.class, "demo use %text%")
+                  .name("Synthetic effect").since("3.26.0").register();
+              reg.newEffect(Synthetic.class, "discarded builder").name("not registered");
+            }
+          }
+        """
+        emitted = list(PACK.entries(Path("Synthetic.java"), source.encode()))
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], "effects")
+        self.assertEqual(emitted[0][1]["patterns"], ["demo use %text%"])
+        self.assertEqual(emitted[0][1]["name"], "Synthetic effect")
+
+    def test_quoted_hash_capability_comes_from_code_not_comments_or_version(self):
+        modern = """
+          class Node {
+            void splitLine(String line, AtomicBoolean inBlockComment) {
+              if (trimmed.equals("###")) {
+                inBlockComment.set(!inBlockComment.get());
+              }
+              state = SplitLineState.update(c, state, previousState);
+              switch (c) {
+                case '#': if (state == STRING) return STRING; return HALT;
+              }
+            }
+          }
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            node = path / "ch/njol/skript/config/Node.java"
+            node.parent.mkdir(parents=True)
+            node.write_text(modern, encoding="utf-8")
+            self.assertEqual(PACK.detect_line_dialect(path), "quoted_hash")
+            node.write_text("/* " + modern + " */", encoding="utf-8")
+            self.assertIsNone(PACK.detect_line_dialect(path))
+
     def test_source_pack_tags_and_hashes_survive_extraction(self):
         class Args:
             name = "Synthetic"
