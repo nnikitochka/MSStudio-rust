@@ -6,10 +6,23 @@ use super::Presentation;
 use crate::{
     domain::projects::{BuildArtifacts, ServerRootId},
     extensions::languages::{self, Provider},
-    workspace::{FileId, PreviewText},
+    workspace::{FileId, PreviewText, TextSource},
 };
 
 pub(crate) struct ActiveDocument {
+    pub(crate) stamp: DocumentStamp,
+    pub(crate) preview: PreviewText,
+}
+
+impl std::ops::Deref for ActiveDocument {
+    type Target = DocumentStamp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stamp
+    }
+}
+
+pub(crate) struct DocumentStamp {
     pub(crate) provider: &'static Provider,
     pub(crate) file: FileId,
     pub(crate) epoch: u64,
@@ -17,10 +30,10 @@ pub(crate) struct ActiveDocument {
     pub(crate) root: ServerRootId,
     pub(crate) binding_revision: u64,
     pub(crate) artifacts: Option<Arc<BuildArtifacts>>,
-    pub(crate) preview: PreviewText,
+    text: TextSource,
 }
 
-impl ActiveDocument {
+impl DocumentStamp {
     pub(crate) fn same_context(&self, other: &Self) -> bool {
         std::ptr::eq(self.provider, other.provider)
             && self.epoch == other.epoch
@@ -37,7 +50,7 @@ impl ActiveDocument {
         self.file == other.file
             && self.generation == other.generation
             && self.same_context(other)
-            && self.preview.text.same_identity(&other.preview.text)
+            && self.text.same_identity(&other.text)
     }
 }
 
@@ -51,13 +64,16 @@ impl Presentation {
         let provider = languages::matching(source.relative_path())?;
         let preview = self.workspace.document(file)?;
         Some(ActiveDocument {
-            provider,
-            file,
-            epoch: self.workspace.epoch(),
-            generation: self.workspace.edit_generation(file),
-            root: source.root_id(),
-            binding_revision: self.workspace.root_binding(source.root_id())?.revision(),
-            artifacts: root.confirmed_artifacts_arc(),
+            stamp: DocumentStamp {
+                provider,
+                file,
+                epoch: self.workspace.epoch(),
+                generation: self.workspace.edit_generation(file),
+                root: source.root_id(),
+                binding_revision: self.workspace.root_binding(source.root_id())?.revision(),
+                artifacts: root.confirmed_artifacts_arc(),
+                text: preview.text.clone(),
+            },
             preview,
         })
     }
@@ -68,7 +84,7 @@ impl Presentation {
 
     pub(crate) fn publish_language_preview(
         &mut self,
-        owner: &ActiveDocument,
+        owner: &DocumentStamp,
         preview: PreviewText,
     ) -> bool {
         if !self

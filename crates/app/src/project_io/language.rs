@@ -10,7 +10,7 @@ use crate::{
     extensions::languages::{Call, Input, Provider, Report, Runtime},
     presentation::{
         CompletionOutcome, CompletionTarget, NotificationSource, Presentation,
-        language::ActiveDocument,
+        language::{ActiveDocument, DocumentStamp},
     },
     workspace::PreviewText,
 };
@@ -19,7 +19,7 @@ use crate::{
 pub(super) struct LanguageIo {
     provider: Option<&'static Provider>,
     runtime: Option<Runtime>,
-    observed: Option<Box<ActiveDocument>>,
+    observed: Option<Box<DocumentStamp>>,
     pending: Option<Call>,
     failed: bool,
     notified: Option<(u64, crate::workspace::FileId)>,
@@ -115,11 +115,31 @@ impl ProjectIo {
         };
         language.observe(active.provider);
         let mut changed = false;
+        if !language.failed
+            && language
+                .observed
+                .as_deref()
+                .is_none_or(|old| old.file != active.file || !old.same_context(&active))
+        {
+            changed = state.invalidate_language_preview(active.file);
+        }
+        if language.failed {
+            if language
+                .observed
+                .as_deref()
+                .is_none_or(|old| !old.same_snapshot(&active))
+            {
+                language.fail(state, &active);
+                language.observed = Some(Box::new(active.stamp));
+                return true;
+            }
+            return false;
+        }
         if let Some(call) = &language.pending {
             let Some(answer) = call.take() else {
                 // На быстрых правках не добавляем в очередь промежуточные
                 // ревизии. После ответа будет запрошен только последний текст.
-                return false;
+                return changed;
             };
             language.pending = None;
             match answer {
@@ -144,15 +164,15 @@ impl ProjectIo {
                 }
                 Ok(_) | Err(_) => {
                     language.fail(state, &active);
+                    language.observed = Some(Box::new(active.stamp));
                     return true;
                 }
             }
         }
-        if language.failed
-            || language
-                .observed
-                .as_deref()
-                .is_some_and(|old| old.same_snapshot(&active))
+        if language
+            .observed
+            .as_deref()
+            .is_some_and(|old| old.same_snapshot(&active))
         {
             return changed;
         }
@@ -162,7 +182,6 @@ impl ProjectIo {
             .is_none_or(|old| !old.same_context(&active))
         {
             language.context = language.context.wrapping_add(1);
-            changed |= state.invalidate_language_preview(active.file);
         }
         match language.send(
             host,
@@ -172,12 +191,13 @@ impl ProjectIo {
             active.artifacts.clone(),
         ) {
             Ok(call) => {
-                language.observed = Some(Box::new(active));
+                language.observed = Some(Box::new(active.stamp));
                 language.pending = Some(call);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => {
                 language.fail(state, &active);
+                language.observed = Some(Box::new(active.stamp));
                 changed = true;
             }
         }
