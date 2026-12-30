@@ -61,6 +61,27 @@ pub(super) enum Local {
     External,
 }
 
+impl Local {
+    pub(super) fn decode(source: &str, resource: &Resource) -> Self {
+        let decode = |range: &Range<usize>| {
+            let raw = &source[range.clone()];
+            if raw.len() > 4096 {
+                return None;
+            }
+            if let Some(raw) = raw.strip_prefix("\"\"\"") {
+                return raw.strip_suffix("\"\"\"").map(str::to_owned);
+            }
+            serde_json::from_str::<String>(raw).ok()
+        };
+        match resource {
+            Resource::File(range) => decode(range).map(Self::File),
+            Resource::Sibling(range) => decode(range).map(Self::Sibling),
+            Resource::External => None,
+        }
+        .unwrap_or(Self::External)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Query {
     pub(super) parts: Vec<Part>,
@@ -297,22 +318,7 @@ pub(super) fn from_builder(
         }
     }
     for item in index.imports {
-        let decode = |range: Range<usize>| {
-            let raw = &source[range];
-            if raw.len() > 4096 {
-                return None;
-            }
-            if let Some(raw) = raw.strip_prefix("\"\"\"") {
-                return raw.strip_suffix("\"\"\"").map(str::to_owned);
-            }
-            serde_json::from_str::<String>(raw).ok()
-        };
-        let resource = match item.resource {
-            Resource::File(range) => decode(range).map(Local::File),
-            Resource::Sibling(range) => decode(range).map(Local::Sibling),
-            Resource::External => None,
-        }
-        .unwrap_or(Local::External);
+        let resource = Local::decode(source, &item.resource);
         events.push(Event::Include {
             scope: item.scope as u16,
             required: item.required,

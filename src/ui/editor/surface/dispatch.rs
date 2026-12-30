@@ -128,12 +128,13 @@ impl Surface<'_> {
                 distance,
                 |range| {
                     self.active.editable
-                        || self.active.document.reference_declaration(range).is_some()
+                        || self.active.document.has_reference_link(range)
                         || crate::ui::editor::code_vision::ordinal(self.active, range).is_some()
                 },
                 |range| {
                     crate::ui::editor::code_vision::ordinal(self.active, range)
                         .and_then(|_| self.active.document.hocon_usage_lenses().map(|s| s.stamp))
+                        .or_else(|| self.active.document.include_link_stamp(range))
                 },
             )
         {
@@ -159,13 +160,11 @@ impl Surface<'_> {
                         actions,
                     );
                 } else {
-                    commands.push(
-                        if self.active.document.reference_declaration(&range).is_some() {
-                            EditorInput::NavigateReference { range }
-                        } else {
-                            EditorInput::OpenCommentLink { range }
-                        },
-                    );
+                    commands.push(if self.active.document.has_reference_link(&range) {
+                        EditorInput::NavigateReference { range }
+                    } else {
+                        EditorInput::OpenCommentLink { range }
+                    });
                 }
             }
         } else if self.enabled {

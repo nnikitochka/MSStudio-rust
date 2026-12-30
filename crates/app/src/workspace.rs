@@ -54,7 +54,7 @@ pub use tree_selection::TreeSelectionMode;
 
 /// Какая версия включённого документа участвовала в разрешении ссылки.
 /// Для открытого буфера достаточно дешёвого токена; диск сверяет IO-worker.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum HoconDependencyVersion {
     Disk([u8; 32]),
     Open {
@@ -180,7 +180,9 @@ impl SyntaxSnapshot {
     fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
         let links = analysis.detect_links(text).into_boxed_slice();
         let interactive_links = match &analysis {
-            SyntaxAnalysis::Hocon(hocon) if !hocon.reference_targets().is_empty() => {
+            SyntaxAnalysis::Hocon(hocon)
+                if !hocon.reference_targets().is_empty() || !hocon.include_targets().is_empty() =>
+            {
                 let mut ranges: Vec<_> = links
                     .iter()
                     .cloned()
@@ -190,6 +192,7 @@ impl SyntaxSnapshot {
                             .iter()
                             .map(|target| target.source()),
                     )
+                    .chain(hocon.include_targets().iter().map(|target| target.source()))
                     .collect();
                 ranges.sort_unstable_by_key(|range| range.start);
                 Some(ranges.into_boxed_slice())
@@ -623,13 +626,20 @@ impl PreviewText {
         }
     }
 
-    pub fn reference_declaration(
-        &self,
-        source: &std::ops::Range<usize>,
-    ) -> Option<std::ops::Range<usize>> {
-        self.analysis()?
-            .reference_declaration(source)
-            .map(|(_, range)| range)
+    pub fn has_reference_link(&self, source: &std::ops::Range<usize>) -> bool {
+        self.analysis().is_some_and(|analysis| {
+            analysis.reference_declaration(source).is_some()
+                || analysis.include_reference(source).is_some()
+        })
+    }
+
+    /// Если при зажатой кнопке переопределился include, старый жест отменяется.
+    pub fn include_link_stamp(&self, source: &std::ops::Range<usize>) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let path = self.analysis()?.include_reference(source)?;
+        let mut stamp = DefaultHasher::new();
+        (path, self.hocon_dependency_version(path)?).hash(&mut stamp);
+        Some(stamp.finish())
     }
 
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {

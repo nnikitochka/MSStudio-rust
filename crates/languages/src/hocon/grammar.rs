@@ -31,6 +31,7 @@ pub(super) struct Parsed {
     pub(super) error: Option<HoconDiagnostic>,
     pub(super) recovered: Vec<Range<usize>>,
     pub(super) references: Option<Builder>,
+    pub(super) local_includes: Vec<Resource>,
     pub(super) has_declarations: bool,
     pub(super) material: Option<Range<usize>>,
 }
@@ -68,6 +69,8 @@ pub(super) fn check_mode(
         folds: FoldBuilder::default(),
         has_declarations: false,
         references,
+        local_includes: Vec::new(),
+        collect_include_links: !imported && material_at.is_none(),
         scope: Some(0),
         owner: None,
         material_at,
@@ -118,6 +121,7 @@ pub(super) fn check_mode(
         error,
         recovered,
         references: parser.references,
+        local_includes: parser.local_includes,
         has_declarations: parser.has_declarations,
         material: parser.material,
     })
@@ -153,6 +157,8 @@ struct Parser<'a> {
     recovered: Vec<HoconDiagnostic>,
     folds: FoldBuilder,
     references: Option<Builder>,
+    local_includes: Vec<Resource>,
+    collect_include_links: bool,
     has_declarations: bool,
     scope: Option<usize>,
     owner: Option<Field>,
@@ -217,6 +223,10 @@ impl Parser<'_> {
             let mut evidence = ValueEvidence::default();
             if self.include_keyword() {
                 let (required, resource) = self.include()?;
+                // Физический путь не зависит от того, доступны ли ключи области подстановкам.
+                if self.collect_include_links && !matches!(resource, Resource::External) {
+                    self.local_includes.push(resource.clone());
+                }
                 if let Some((references, scope)) = self.references.as_mut().zip(self.scope) {
                     references.include(scope, start, required, resource);
                 }

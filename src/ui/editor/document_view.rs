@@ -770,7 +770,7 @@ impl Studio {
                     && let Some(position) = response.hover_pos()
                     && let Some(hit) = find_link(position)
                 {
-                    let reference = active.document.reference_declaration(hit.range).is_some()
+                    let reference = active.document.has_reference_link(hit.range)
                         || code_vision::ordinal(active, hit.range).is_some();
                     let platform = crate::ui::keymap::platform(ui.ctx());
                     let ctrl = ui.input(|input| {

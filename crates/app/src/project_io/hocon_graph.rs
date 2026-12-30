@@ -217,6 +217,84 @@ mod tests {
     }
 
     #[test]
+    fn explicit_include_without_substitutions_opens_file_and_preserves_a_dirty_tab() {
+        let source = "include required(file(\"packs/names.conf\"))\n";
+        let mut f = EditingFixture::for_file("screen.conf", source);
+        fs::create_dir(f.root.join("packs")).unwrap();
+        fs::write(f.root.join("packs/names.conf"), "not_parsed = [").unwrap();
+        let start = source.find("packs/names.conf").unwrap();
+        let range = start..start + "packs/names.conf".len();
+        let click = |f: &mut EditingFixture, range| {
+            let (mut batch, _) = f.state.editor_input_target().unwrap();
+            batch.commands = vec![EditorInput::NavigateReference { range }];
+            f.state
+                .apply_editor_batch_with_navigation(batch, Instant::now())
+        };
+        assert!(matches!(click(&mut f, range.clone()).1, Effect::None));
+        resolve(&mut f);
+        let origin = f.state.model().editor.document.unwrap();
+        assert_eq!(origin.document.interactive_links(), &[range.clone()]);
+        assert!(origin.document.include_link_stamp(&range).is_some());
+        assert!(matches!(
+            click(&mut f, start + 1..range.end).1,
+            Effect::None
+        ));
+        let (feedback, effect) = click(&mut f, range.clone());
+        assert!(matches!(effect, Effect::Project(_)));
+        assert!(!feedback.changed && !feedback.text_changed);
+        complete(&mut f.state, &f.repo, effect);
+        let destination = f.state.model().editor.document.unwrap();
+        let target = destination.id;
+        assert_ne!(target, f.file);
+        assert_eq!(&*destination.document.text, "not_parsed = [");
+
+        let dirty = "# Несохранённое значение\nkey = 42\n";
+        assert!(
+            f.state
+                .update_text(target, dirty.to_owned(), Instant::now())
+        );
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        let caret = dirty.find("key").unwrap();
+        batch.commands = vec![EditorInput::SetCaret {
+            byte: caret,
+            extend: false,
+        }];
+        f.state.apply_editor_batch(batch, Instant::now());
+        let origin = f.file;
+        action(&mut f.state, &f.repo, Action::OpenFile(origin));
+        resolve(&mut f);
+        let (feedback, effect) = click(&mut f, range);
+        assert!(matches!(effect, Effect::Changed));
+        assert!(!feedback.changed && !feedback.text_changed);
+        let destination = f.state.model().editor.document.unwrap();
+        assert_eq!(destination.id, target);
+        assert_eq!(&*destination.document.text, dirty);
+        assert_eq!(destination.editor_buffer.unwrap().primary.head, caret);
+        assert_eq!(
+            fs::read_to_string(f.root.join("packs/names.conf")).unwrap(),
+            "not_parsed = ["
+        );
+    }
+
+    #[test]
+    fn include_navigation_does_not_open_a_changed_disk_target() {
+        let mut f = EditingFixture::for_file("screen.conf", "include \"base.json\"\n");
+        fs::write(f.root.join("base.json"), "{\"old\": 1}").unwrap();
+        resolve(&mut f);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::NavigateReference { range: 9..18 }];
+        let (_, effect) = f
+            .state
+            .apply_editor_batch_with_navigation(batch, Instant::now());
+        assert!(matches!(effect, Effect::Project(_)));
+        fs::write(f.root.join("base.json"), "{\"new\": 2}").unwrap();
+        complete(&mut f.state, &f.repo, effect);
+        let doc = f.state.model().editor.document.unwrap();
+        assert_eq!(doc.id, f.file);
+        assert!(doc.document.interactive_links().is_empty());
+    }
+
+    #[test]
     fn include_navigation_verifies_disk_then_prefers_unsaved_text_from_other_tab() {
         let mut f = fixture();
         resolve(&mut f);

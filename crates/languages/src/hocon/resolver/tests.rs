@@ -228,12 +228,102 @@ fn cache_round_trip_no_scalar_text_and_loaded_facts_equal_dirty_snapshot() {
 }
 
 #[test]
-fn no_graph_load_or_path_heap_for_ordinary_local_analysis_or_without_substitutions() {
-    for text in ["a=1\nb=${a}", "a=1", "include \"f.conf\"\na=1"] {
+fn no_graph_load_or_path_heap_for_ordinary_local_analysis_or_external_include_only() {
+    for text in ["a=1\nb=${a}", "a=1", "include classpath(\"f.conf\")\na=1"] {
         let analysis = analyze(Path::new("root.conf"), text, |_, _| panic!("не нужен граф"));
         assert!(!analysis.needs_graph());
         assert!(analysis.dependencies().is_empty());
     }
+}
+
+#[test]
+fn include_only_links_resolve_exact_argument_without_traversing_children() {
+    let text = r#"
+# include "comment.conf"
+key = "include alternate.conf"
+include required(file("./packs/names.properties"))
+section { include "ключ\u0020название.conf" }
+include url("https://example.invalid/path.conf")
+include classpath("ignored.conf")
+include "../../../outside.conf"
+include "root.conf"
+"#;
+    let mut read = Vec::new();
+    let result = analyze(Path::new("plans/root.conf"), text, |path, _| {
+        read.push(path.to_owned());
+        match path.to_str().unwrap() {
+            "packs/names.properties" => Load::Text("backslash=\\".into()),
+            "plans/ключ название.conf" => {
+                Load::Text("include \"child.conf\"\nbroken=[".into())
+            }
+            _ => panic!("не читать посторонний файл: {}", path.display()),
+        }
+    });
+    assert!(result.needs_graph());
+    assert!(result.reference_targets().is_empty());
+    let found: Vec<_> = result
+        .include_targets()
+        .iter()
+        .map(|target| {
+            (
+                &text[target.source()],
+                result.include_document(target).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                "./packs/names.properties",
+                Path::new("packs/names.properties")
+            ),
+            (
+                r"ключ\u0020название.conf",
+                Path::new("plans/ключ название.conf")
+            ),
+        ]
+    );
+    assert_eq!(
+        read,
+        [
+            Path::new("packs/names.properties"),
+            Path::new("plans/ключ название.conf")
+        ]
+    );
+    assert!(crate::hocon::analyze(text).include_targets().is_empty());
+
+    let triple = r#"include """literal.conf""""#;
+    let analysis = check("root.conf", triple, &[("literal.conf", "key=1")]);
+    let link = &analysis.include_targets()[0];
+    assert_eq!(&triple[link.source()], "literal.conf");
+}
+
+#[test]
+fn extensionless_include_links_only_to_a_single_confirmed_local_file() {
+    let text = "include \"base\"";
+    let single = check("root.conf", text, &[("base.json", "{}")]);
+    assert_eq!(single.include_targets().len(), 1);
+    assert_eq!(
+        single.include_document(&single.include_targets()[0]),
+        Some(Path::new("base.json"))
+    );
+    let multiple = check(
+        "root.conf",
+        text,
+        &[("base.json", "{}"), ("base.conf", "key=1")],
+    );
+    assert!(multiple.include_targets().is_empty());
+    let missing = check("root.conf", text, &[]);
+    assert!(missing.include_targets().is_empty());
+    let uncertain = analyze(Path::new("root.conf"), text, |path, _| {
+        match path.to_str().unwrap() {
+            "base.json" => Load::Text("{}".into()),
+            "base.conf" => Load::Unknown,
+            _ => Load::Missing,
+        }
+    });
+    assert!(uncertain.include_targets().is_empty());
 }
 
 #[test]

@@ -41,6 +41,23 @@ fn narrow(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// Локальный файл, а не место объявления ключа.
+#[derive(Debug)]
+pub struct IncludeTarget {
+    document: u16,
+    source: Range<u32>,
+}
+
+impl IncludeTarget {
+    pub(super) fn document(&self) -> u16 {
+        self.document
+    }
+
+    pub fn source(&self) -> Range<usize> {
+        widen(&self.source)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Shape {
     Object,
@@ -76,6 +93,7 @@ struct Pending {
     optional: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum Resource {
     Sibling(Range<usize>),
     File(Range<usize>),

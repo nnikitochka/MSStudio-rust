@@ -8,7 +8,9 @@ use std::{
     time::Instant,
 };
 
-use super::{Builder, Definition, Field, Node, ReferenceTarget, path, widen};
+use super::{
+    Builder, Definition, Field, IncludeTarget, Node, ReferenceTarget, Resource, narrow, path, widen,
+};
 use crate::{
     hocon::{HoconAnalysis, HoconDiagnostic, lexer::Token},
     syntax::{MAX_HIGHLIGHTS, MAX_SOURCE_BYTES},
@@ -55,6 +57,7 @@ pub fn analyze(
 }
 
 type References = (Vec<ReferenceTarget>, Vec<HoconDiagnostic>);
+type IncludeSources<'a> = (&'a str, &'a [Resource]);
 
 pub(in crate::hocon) fn resolve(
     input: &mut Input<'_>,
@@ -63,13 +66,23 @@ pub(in crate::hocon) fn resolve(
     tokens: &[Token],
     deadline: Instant,
     dependencies: &mut Vec<PathBuf>,
+    (resources, includes): (&[Resource], &mut Vec<IncludeTarget>),
 ) -> Option<References> {
-    if !local.needs_graph() || !root_path_ok(input.path) {
+    if !root_path_ok(input.path) {
         return local.finish(source, tokens, deadline);
     }
     let facts = facts::from_builder(local, source, tokens, deadline)?;
-    resolve_facts(input.path, &facts, input.load, deadline, dependencies, None)
-        .map(|result| result.0)
+    let (references, _, targets) = resolve_facts(
+        input.path,
+        &facts,
+        input.load,
+        deadline,
+        dependencies,
+        None,
+        Some((source, resources)),
+    )?;
+    *includes = targets;
+    Some(references)
 }
 
 /// Структурный поиск по индексированному файлу использует точно тот же выбор
@@ -84,13 +97,14 @@ pub fn indexed_references(
         return None;
     }
     let mut dependencies = Vec::new();
-    let ((targets, _), uncertain) = resolve_facts(
+    let ((targets, _), uncertain, _) = resolve_facts(
         root,
         facts,
         &mut load,
         Instant::now() + crate::syntax::PHASE_BUDGET,
         &mut dependencies,
         Some(also_imported),
+        None,
     )?;
     Some(IndexedReferences {
         dependencies,
@@ -127,7 +141,8 @@ fn resolve_facts(
     deadline: Instant,
     dependencies: &mut Vec<PathBuf>,
     trace_uncertain: Option<bool>,
-) -> Option<(References, Vec<String>)> {
+    include_sources: Option<IncludeSources<'_>>,
+) -> Option<(References, Vec<String>, Vec<IncludeTarget>)> {
     let mut graph = Graph {
         load,
         root,
@@ -146,13 +161,22 @@ fn resolve_facts(
             .filter_map(|q| q.owner_at.map(|at| (at, None)))
             .collect(),
     };
-    graph.expand(facts, 0, 0)?;
-    graph.finish(facts, trace_uncertain)
+    if include_sources.is_none() || !facts.queries().is_empty() {
+        graph.expand(facts, 0, 0)?;
+    }
+    let includes = match include_sources {
+        Some((source, resources)) => graph.include_targets(source, resources)?,
+        None => Vec::new(),
+    };
+    let (references, uncertain) = graph.finish(facts, trace_uncertain)?;
+    Some((references, uncertain, includes))
 }
 
 #[derive(Clone)]
 enum Source {
     Ready(Arc<DocumentFacts>),
+    /// Файл проверен чтением, но его объявления нельзя использовать.
+    PresentUnparsed,
     Missing,
     Unknown,
 }
@@ -281,10 +305,10 @@ impl Graph<'_> {
                 present = true;
                 continue;
             }
-            let (id, source) = self.fetch(path)?;
+            let (id, source) = self.fetch(path, true)?;
             match source {
                 Source::Missing => {}
-                Source::Unknown => {
+                Source::PresentUnparsed | Source::Unknown => {
                     self.opaque(scope)?;
                     present = true;
                 }
@@ -307,7 +331,66 @@ impl Graph<'_> {
         Some(())
     }
 
-    fn fetch(&mut self, path: PathBuf) -> Option<(u16, Source)> {
+    fn include_targets(
+        &mut self,
+        source: &str,
+        resources: &[Resource],
+    ) -> Option<Vec<IncludeTarget>> {
+        if resources.len() > MAX_INCLUSIONS {
+            return None;
+        }
+        let mut targets = Vec::new();
+        for resource in resources {
+            if Instant::now() >= self.deadline {
+                return None;
+            }
+            let range = match resource {
+                Resource::Sibling(range) | Resource::File(range) => range,
+                Resource::External => continue,
+            };
+            let raw = &source[range.clone()];
+            // Подсветка и жест относятся к аргументу на одной визуальной строке.
+            if raw.contains(['\n', '\r']) {
+                continue;
+            }
+            let quotes = if raw.starts_with("\"\"\"") { 3 } else { 1 };
+            let source_range = narrow(range.start + quotes..range.end - quotes);
+            let Some(local) = local_path(self.root, &Local::decode(source, resource)) else {
+                continue;
+            };
+            let mut selected = None;
+            for path in include_candidates(&local) {
+                // Текущий файл не даёт перехода и делает выбор суффикса неоднозначным.
+                if path == self.root {
+                    selected = None;
+                    break;
+                }
+                let (document, evidence) = self.fetch(path, false)?;
+                match evidence {
+                    Source::Missing => {}
+                    Source::Ready(_) | Source::PresentUnparsed if selected.is_none() => {
+                        selected = Some(document);
+                    }
+                    _ => {
+                        // Без суффикса HOCON может включать несколько документов.
+                        // Нельзя выдавать один из них за единственный результат.
+                        selected = None;
+                        break;
+                    }
+                }
+            }
+            if let Some(document) = selected {
+                targets.push(IncludeTarget {
+                    document,
+                    source: source_range,
+                });
+            }
+        }
+        Some(targets)
+    }
+
+    /// Открытие файла не требует разбирать его определения или вложенные include.
+    fn fetch(&mut self, path: PathBuf, expand: bool) -> Option<(u16, Source)> {
         if let Some(i) = self.dependencies.iter().position(|p| p == &path) {
             return Some((i as u16 + 1, self.sources[i].clone()));
         }
@@ -331,11 +414,12 @@ impl Graph<'_> {
             Load::Facts(facts) if !properties && facts.source_bytes() <= budget => {
                 Source::Ready(facts)
             }
-            Load::Text(text) if !properties && text.len() <= budget => {
+            Load::Text(text) if expand && !properties && text.len() <= budget => {
                 facts::parse_before(&text, self.deadline)
                     .map(|facts| Source::Ready(Arc::new(facts)))
-                    .unwrap_or(Source::Unknown)
+                    .unwrap_or(Source::PresentUnparsed)
             }
+            Load::Text(text) if text.len() <= budget => Source::PresentUnparsed,
             Load::Missing => Source::Missing,
             _ => Source::Unknown,
         };
