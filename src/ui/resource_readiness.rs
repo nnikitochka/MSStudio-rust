@@ -33,6 +33,7 @@ fn label(status: ResourceReadiness) -> Key {
         R::Partial => Key::ReadinessPartial,
         R::Cached => Key::ReadinessCached,
         R::Downloading => Key::ReadinessDownloading,
+        R::WaitingForPlayback => Key::ResourcesPreloadPausedForPlayback,
         R::Paused => Key::ReadinessPaused,
         R::Ready => Key::ReadinessReady,
         R::Failed => Key::ReadinessFailed,
@@ -45,7 +46,9 @@ fn action_label(status: ResourceReadiness) -> Key {
         ResourceReadiness::Cached => Key::ReadinessVerify,
         ResourceReadiness::Failed => Key::ReadinessRetry,
         ResourceReadiness::Paused => Key::ReadinessResume,
-        ResourceReadiness::Downloading => Key::ReadinessCancel,
+        ResourceReadiness::Downloading | ResourceReadiness::WaitingForPlayback => {
+            Key::ReadinessCancel
+        }
         _ => Key::ReadinessDownload,
     }
 }

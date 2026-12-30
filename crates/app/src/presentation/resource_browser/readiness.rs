@@ -20,6 +20,7 @@ pub enum ResourceReadiness {
     Partial,
     Cached,
     Downloading,
+    WaitingForPlayback,
     Paused,
     Ready,
     Failed,
@@ -82,7 +83,8 @@ impl Presentation {
                 ResourcePreloadPhase::Preparing | ResourcePreloadPhase::Downloading => {
                     R::Downloading
                 }
-                ResourcePreloadPhase::Paused | ResourcePreloadPhase::PausedForPlayback => R::Paused,
+                ResourcePreloadPhase::PausedForPlayback => R::WaitingForPlayback,
+                ResourcePreloadPhase::Paused => R::Paused,
                 ResourcePreloadPhase::Failed => R::Failed,
                 _ if s.cache_status.checking() => R::Checking,
                 _ if s.cache_status.failed() => R::Failed,
@@ -122,7 +124,12 @@ impl Presentation {
                 sounds,
                 matches!(
                     sounds,
-                    R::Missing | R::Partial | R::Failed | R::Paused | R::Downloading
+                    R::Missing
+                        | R::Partial
+                        | R::Failed
+                        | R::Paused
+                        | R::Downloading
+                        | R::WaitingForPlayback
                 ) && !self.storage_clearing(CacheKind::MinecraftSounds)
                     && !self.storage_clearing(CacheKind::MinecraftMetadata),
             ),
@@ -164,12 +171,8 @@ impl Presentation {
                         self.resources.request_catalog(true);
                         Effect::Changed
                     }
-                    ResourcePart::Sounds if self.resources.preload.active() => {
-                        if self.resources.cancel_preload_by_user() {
-                            Effect::Changed
-                        } else {
-                            Effect::None
-                        }
+                    ResourcePart::Sounds if self.resources.cancel_preload_by_user() => {
+                        Effect::Changed
                     }
                     ResourcePart::Sounds if self.resources.cache_status.failed() => {
                         self.resources.cache_status.invalidate();

@@ -1372,8 +1372,26 @@ mod tests {
 
     #[test]
     fn missing_play_before_explicit_button_cannot_fetch_and_cached_play_does_not_pause() {
-        let (_area, a, _) = scopes();
+        let (area, a, _) = scopes();
         let mut presentation = Presentation::new(crate::localization::Localization::russian());
+        let project = ProjectRepository::new(area.0.join("catalog"))
+            .open(&a.project)
+            .unwrap();
+        let server = &project.roots()[0];
+        let mut workspace = crate::workspace::Workspace::for_project(&project);
+        workspace.append_root(
+            server,
+            Ok(Some(&project.scan_root(&server.id()).unwrap())),
+            false,
+        );
+        presentation.open_project_manager();
+        presentation.complete_project(super::super::ProjectCompletion::Listed(Ok(vec![
+            project.clone(),
+        ])));
+        presentation.dispatch_project(super::super::ProjectAction::Open(project.id()));
+        presentation.complete_project(super::super::ProjectCompletion::Opened(Ok((
+            project, workspace,
+        ))));
         presentation.resources.change_scope(Some(a), true);
         presentation.resources.set_browser_visible(true);
         let open = presentation.take_resource_catalog_request().unwrap();
@@ -1421,7 +1439,26 @@ mod tests {
         let another = presentation.take_resource_play_request().unwrap();
         assert!(presentation.resource_needs_priority(&another));
         assert!(resumed.cancel.load(Ordering::Acquire));
-        assert!(presentation.resources.cancel_preload_by_user());
+        presentation.dispatch_readiness(ResourceAction::OpenReadiness);
+        let model = presentation.resource_readiness_model();
+        assert_eq!(
+            model.rows[2],
+            (
+                ResourcePart::Sounds,
+                ResourceReadiness::WaitingForPlayback,
+                true
+            )
+        );
+        let action = ResourceAction::ManageReadiness(model.revision, ResourcePart::Sounds);
+        assert!(matches!(
+            presentation.dispatch_readiness(action),
+            Some(Effect::Changed)
+        ));
+        assert!(another.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            presentation.resource_readiness_model().rows[2].1,
+            ResourceReadiness::Paused
+        );
         assert!(!presentation.resource_priority_current(&another));
         presentation.resource_finished(&another, None);
         assert_eq!(
