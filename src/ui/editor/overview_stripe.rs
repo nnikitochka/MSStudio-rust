@@ -10,7 +10,7 @@ use msstudio::editor_engine::Revision;
 use crate::{
     presentation::{Action, EditorBatch, EditorDocument, EditorInput},
     theme::EditorPalette,
-    workspace::SyntaxDiagnosticKind,
+    workspace::{PreviewText, SyntaxDiagnosticKind, SyntaxFormat},
 };
 
 use super::{Studio, color, selection_occurrences, surface::Surface};
@@ -27,6 +27,10 @@ pub(super) enum Target {
         start: usize,
         end: usize,
     },
+    Todo {
+        start: usize,
+        end: usize,
+    },
     Diagnostic {
         start: usize,
         end: usize,
@@ -38,12 +42,32 @@ pub(super) enum Target {
 impl Target {
     fn start(self) -> usize {
         match self {
-            Self::Occurrence { start, .. } | Self::Diagnostic { start, .. } => start,
+            Self::Occurrence { start, .. }
+            | Self::Todo { start, .. }
+            | Self::Diagnostic { start, .. } => start,
         }
     }
 
     fn is_diagnostic(self) -> bool {
         matches!(self, Self::Diagnostic { .. })
+    }
+
+    // При одинаковом положении диагностика рисуется и выбирается
+    // поверх задач, задачи — поверх обычных совпадений.
+    fn priority(self) -> u8 {
+        match self {
+            Self::Occurrence { .. } => 0,
+            Self::Todo { .. } => 1,
+            Self::Diagnostic { .. } => 2,
+        }
+    }
+
+    fn color(self, palette: &EditorPalette) -> u32 {
+        match self {
+            Self::Occurrence { .. } => palette.selection_occurrence_stripe,
+            Self::Todo { .. } => palette.todo_stripe,
+            Self::Diagnostic { .. } => palette.inspection_error,
+        }
     }
 }
 
@@ -160,6 +184,13 @@ impl Stripe {
     }
 }
 
+pub(super) fn has_todos(document: &PreviewText) -> bool {
+    // Любой комментарий в строгом JSON — нарушение синтаксиса.
+    // Не выдаём зелёную метку в тех местах, где валидатор возвращает
+    // только первое нарушение, но оставляем начертание самой пометки.
+    document.syntax_format() != Some(SyntaxFormat::Json) && !document.todo_highlights().is_empty()
+}
+
 pub(super) struct Layout {
     owner: Owner,
     stripe: Stripe,
@@ -194,6 +225,25 @@ impl Layout {
                 ));
             }
         }
+        if has_todos(&active.document) {
+            for todo in active
+                .document
+                .todo_highlights()
+                .iter()
+                .filter(|todo| todo.starts_task())
+            {
+                let range = todo.range();
+                let row = row_y(range.start);
+                marks.push(stripe.mark(
+                    row,
+                    row,
+                    Target::Todo {
+                        start: range.start,
+                        end: range.end,
+                    },
+                ));
+            }
+        }
         // Неполная проверка/лимит — не ошибка в строке. Проекция старой
         // диагностики не является адресом новой ошибки после редактирования.
         if let Some(analysis) = active.document.analysis() {
@@ -219,26 +269,24 @@ impl Layout {
         if marks.is_empty() {
             return None;
         }
-        // При совпадении позиций ошибка рисуется поверх совпадения. Одинаковые
-        // и пересекающиеся отрезки одного цвета объединяем, сохраняя все
-        // исходные цели для выбора и подсказки, а не дублируя их пиксели.
+        // Объединяем только отрезки одного типа, не теряя исходные
+        // адреса при выборе или показе подсказки.
         marks.sort_unstable_by(|a, b| {
             a.target
-                .is_diagnostic()
-                .cmp(&b.target.is_diagnostic())
+                .priority()
+                .cmp(&b.target.priority())
                 .then_with(|| a.rect.top().total_cmp(&b.rect.top()))
                 .then_with(|| a.target.start().cmp(&b.target.start()))
         });
-        let mut rectangles: Vec<(Rect, bool)> = Vec::with_capacity(marks.len());
+        let mut rectangles: Vec<(Rect, Target)> = Vec::with_capacity(marks.len());
         for mark in &marks {
-            let diagnostic = mark.target.is_diagnostic();
             if let Some((rect, previous)) = rectangles.last_mut()
-                && *previous == diagnostic
+                && previous.priority() == mark.target.priority()
                 && rect.bottom() >= mark.rect.top()
             {
                 *rect = rect.union(mark.rect);
             } else {
-                rectangles.push((mark.rect, diagnostic));
+                rectangles.push((mark.rect, mark.target));
             }
         }
         painter.set(
@@ -246,16 +294,8 @@ impl Layout {
             Shape::Vec(
                 rectangles
                     .into_iter()
-                    .map(|(rect, diagnostic)| {
-                        Shape::rect_filled(
-                            rect,
-                            0.,
-                            color(if diagnostic {
-                                palette.inspection_error
-                            } else {
-                                palette.selection_occurrence_stripe
-                            }),
-                        )
+                    .map(|(rect, target)| {
+                        Shape::rect_filled(rect, 0., color(target.color(palette)))
                     })
                     .collect(),
             ),
@@ -285,7 +325,7 @@ impl Layout {
             distance(a)
                 .total_cmp(&distance(b))
                 // Совпавший видимый отрезок должен вести именно к ошибке.
-                .then_with(|| b.target.is_diagnostic().cmp(&a.target.is_diagnostic()))
+                .then_with(|| b.target.priority().cmp(&a.target.priority()))
                 .then_with(|| {
                     (a.rect.top() - pos.y)
                         .abs()
@@ -317,7 +357,7 @@ impl Layout {
             .input(|input| input.pointer.hover_pos())
             .and_then(|pos| at(pos).map(|mark| (pos, mark)));
         if let Some((pos, mark)) = hover {
-            if mark.visible || mark.target.is_diagnostic() {
+            if mark.visible || mark.target.priority() != 0 {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             if mark.target.is_diagnostic()
@@ -370,6 +410,18 @@ impl Layout {
                                 .replace("{count}", &count.to_string()),
                         );
                     }
+                });
+            } else if let Target::Todo { start, .. } = mark.target {
+                let response = ui.interact(
+                    mark.rect
+                        .expand2(vec2(0., MARK_HIT_DISTANCE))
+                        .intersect(clip),
+                    self.owner.widget.with(("todo-stripe", start)),
+                    Sense::hover(),
+                );
+                Tooltip::for_enabled(&response).at_pointer().show(|ui| {
+                    ui.set_max_width(360.);
+                    ui.label(todo_tooltip(active.document.todo_lines(start)));
                 });
             }
         }
@@ -426,6 +478,50 @@ impl Layout {
     }
 }
 
+/// Подсказка включает подтверждённые продолжения задачи. Как в IDEA,
+/// длинное описание сокращается посередине, сохраняя большую часть конца.
+fn todo_tooltip<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> String {
+    const LIMIT: usize = 1024;
+    const RIGHT: usize = LIMIT * 7 / 10;
+    const LEFT: usize = LIMIT - RIGHT - 3;
+    let joined = lines
+        .clone()
+        .enumerate()
+        .flat_map(|(i, part)| (i > 0).then_some('\n').into_iter().chain(part.chars()));
+    let mut total = 0;
+    let prefix = joined.take_while(|c| {
+        total += c.len_utf16();
+        total <= LIMIT
+    });
+    let text: String = prefix.collect();
+    if total <= LIMIT {
+        return text;
+    }
+    let mut used = 0;
+    let mut shortened: String = text
+        .chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= LEFT
+        })
+        .collect();
+    shortened.push_str("...");
+    let mut used = 0;
+    let mut reversed = lines.rev().peekable();
+    let suffix: Vec<_> = std::iter::from_fn(|| {
+        let part = reversed.next()?;
+        Some(part.chars().rev().chain(reversed.peek().map(|_| '\n')))
+    })
+    .flatten()
+    .take_while(|c| {
+        used += c.len_utf16();
+        used <= RIGHT
+    })
+    .collect();
+    shortened.extend(suffix.into_iter().rev());
+    shortened
+}
+
 /// Навигация использует прежние команды редактора, а только одноразовая
 /// отметка центра принадлежит UI. Проверка актуальности ошибки повторяется
 /// при dispatch NavigateDiagnosticAt.
@@ -446,7 +542,11 @@ pub(super) fn jump(
         ui.memory_mut(|memory| memory.request_focus(owner));
     }
     match target {
-        Target::Occurrence { start, end, .. } => {
+        Target::Occurrence { start, end, .. } | Target::Todo { start, end } => {
+            if matches!(target, Target::Todo { .. }) && stamp.revision.is_none() {
+                actions.push(Action::SetCaret(active.id, caret.0, caret.1));
+                return None;
+            }
             actions.push(Action::FocusEditor);
             Some(EditorBatch {
                 id: active.id,
@@ -511,6 +611,56 @@ mod tests {
             long.mark(1800., 1800., target(8, 8)).rect,
             Rect::from_min_max(pos2(86., 198.), pos2(100., 200.))
         );
+    }
+
+    #[test]
+    fn todo_stripe_uses_shared_geometry_and_never_steals_a_diagnostic() {
+        let stripe = stripe(100.);
+        let todo = Target::Todo { start: 5, end: 15 };
+        let todo_mark = stripe.mark(22., 22., todo);
+        assert_eq!(
+            todo_mark.rect,
+            Rect::from_min_max(pos2(86., 42.), pos2(100., 44.))
+        );
+        let layout = Layout {
+            marks: vec![
+                todo_mark,
+                stripe.mark(22., 22., target(2, 17)),
+                stripe.mark(44., 44., todo),
+            ],
+            owner: Owner {
+                widget: Id::NULL,
+                revision: None,
+            },
+            stripe,
+        };
+        assert!(layout.at(pos2(92., 43.)).unwrap().target.is_diagnostic());
+        assert_eq!(layout.at(pos2(92., 65.)).unwrap().target.start(), 5);
+    }
+
+    #[test]
+    fn illegal_json_comments_do_not_create_green_todo_markers() {
+        let source = "{/* TODO first */\n/* FIXME second */}";
+        let json = PreviewText::for_path(source.into(), std::path::Path::new("x.json"));
+        assert!(json.first_error().is_some());
+        assert_eq!(json.todo_highlights().len(), 2);
+        assert!(!has_todos(&json));
+        let yaml = PreviewText::for_path("# TODO first".into(), std::path::Path::new("x.yml"));
+        assert!(has_todos(&yaml));
+    }
+
+    #[test]
+    fn todo_tooltip_keeps_continuations_and_unicode_on_truncation() {
+        assert_eq!(
+            todo_tooltip(["TODO Привет", "отступ"].into_iter()),
+            "TODO Привет\nотступ"
+        );
+        let long = format!("TODO: {} Конец", "😀".repeat(1024));
+        let result = todo_tooltip([long.as_str()].into_iter());
+        assert!(result.starts_with("TODO: "));
+        assert!(result.contains("..."));
+        assert!(result.ends_with(" Конец"));
+        assert!(result.encode_utf16().count() <= 1024);
     }
 
     #[test]

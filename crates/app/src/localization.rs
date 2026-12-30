@@ -23,6 +23,8 @@ macro_rules! keys {
 }
 
 keys! {
+    CommentLinkGuide => "editor.comment_link.guide",
+    CommentLinkGuideMac => "editor.comment_link.guide_mac",
     CodeVisionIncomplete => "editor.code_vision.usages.incomplete",
     CodeVisionAtLeast => "editor.code_vision.usages.at_least",
     CodeVisionCurrentFile => "editor.code_vision.usages.current_file",

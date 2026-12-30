@@ -3,78 +3,76 @@
 
 use std::ops::Range;
 
-use crate::workspace::TextSource;
+use crate::{
+    theme::EditorPalette,
+    workspace::{PreviewText, SyntaxFormat, TextSource},
+};
+
+use super::{color, viewport::VisualLine};
 
 use eframe::egui::{
     Color32, Context, Event, Galley, Id, OpenUrl, Painter, PointerButton, Pos2, Rect, Stroke, pos2,
-    text::{ByteIndex, CCursor, LayoutJob, LayoutSection},
+    text::CCursor,
 };
 
-/// Добавляет только цвет ссылки, сохраняя шрифт, курсив, эффекты и остальные
-/// участки штатной подсветки. Не выделяет память, если ссылок в фрагменте нет.
-pub(super) fn overlay(
-    mut job: LayoutJob,
-    offset: usize,
+/// Только пересечения с видимым исходным фрагментом.
+pub(super) fn intersections(
     links: &[Range<usize>],
-    blue: Color32,
-) -> LayoutJob {
-    let end = offset + job.text.len();
-    let first = links.partition_point(|range| range.end <= offset);
-    if links.get(first).is_none_or(|range| range.start >= end) {
-        return job;
-    }
-    let old_sections = std::mem::take(&mut job.sections);
-    let mut sections = Vec::with_capacity(old_sections.len());
-    let mut link_index = first;
-    for section in old_sections {
-        let start = section.byte_range.start.0;
-        let section_end = section.byte_range.end.0;
-        if start == section_end {
-            sections.push(section);
-            continue;
-        }
-        let mut cursor = start;
-        while let Some(link) = links.get(link_index) {
-            if link.end <= offset + cursor {
-                link_index += 1;
-                continue;
-            }
-            if link.start >= offset + section_end {
-                break;
-            }
-            let left = link.start.max(offset + cursor) - offset;
-            let right = link.end.min(offset + section_end) - offset;
-            if cursor < left {
-                sections.push(piece(&section, cursor..left, None));
-            }
-            if left < right {
-                sections.push(piece(&section, left..right, Some(blue)));
-                cursor = right;
-            }
-            if link.end <= offset + section_end {
-                link_index += 1;
-            } else {
-                break;
-            }
-        }
-        if cursor < section_end {
-            sections.push(piece(&section, cursor..section_end, None));
-        }
-    }
-    job.sections = sections;
-    job
+    visible: Range<usize>,
+) -> impl Iterator<Item = &Range<usize>> {
+    let first = links.partition_point(|range| range.end <= visible.start);
+    links[first..]
+        .iter()
+        .take_while(move |range| range.start < visible.end)
 }
 
-fn piece(section: &LayoutSection, range: Range<usize>, color: Option<Color32>) -> LayoutSection {
-    let mut result = section.clone();
-    if range.start != section.byte_range.start.0 {
-        result.leading_space = 0.;
+/// В покое глифы сохраняют цвет и начертание комментария. Линия и
+/// активный цвет не участвуют в раскладке и не меняют hit-test.
+pub(super) fn paint_underlines(
+    painter: &Painter,
+    visual: &VisualLine,
+    origin: Pos2,
+    document: &PreviewText,
+    active: Option<&Range<usize>>,
+    palette: &EditorPalette,
+) {
+    let links = document.links();
+    let idle = document.syntax_format() != Some(SyntaxFormat::Json);
+    if links.is_empty() || visual.is_markdown() || !idle && active.is_none() {
+        return;
     }
-    result.byte_range = ByteIndex(range.start)..ByteIndex(range.end);
-    if let Some(color) = color {
-        result.format.color = color;
+    let paint = |range: &Range<usize>, rect: Rect| {
+        let focused = active == Some(range);
+        if (focused || idle) && rect.intersects(painter.clip_rect()) {
+            // В строгом JSON красная ошибка комментария важнее
+            // пассивной черты; осознанное Ctrl-наведение остаётся активным.
+            underline(
+                painter,
+                rect,
+                color(if focused {
+                    palette.link
+                } else {
+                    palette.comment_link_idle
+                }),
+            );
+        }
+    };
+    if let Some(map) = visual.fold_map() {
+        map.comment_link_rects(&visual.galley, origin, links, paint);
+    } else {
+        let visible = visual.range();
+        for range in intersections(links, visible.clone()) {
+            if let Some(rect) = visible_rect(
+                &visual.galley,
+                visible.start,
+                range,
+                origin,
+                Rect::EVERYTHING,
+            ) {
+                paint(range, rect);
+            }
+        }
     }
-    result
 }
 
 pub(super) struct LinkHit<'a> {
@@ -262,39 +260,16 @@ pub(super) fn open(context: &Context, source: &str, range: &Range<usize>) -> boo
 mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
-    use eframe::egui::{FontId, RawInput, TextFormat, vec2};
+    use eframe::egui::{FontId, RawInput, vec2};
 
     #[test]
-    fn overlay_splits_only_link_intersections_and_preserves_format_attributes() {
-        let mut job = LayoutJob::default();
-        let gray = Color32::GRAY;
-        let italic = TextFormat {
-            color: gray,
-            italics: true,
-            font_id: FontId::monospace(13.),
-            ..Default::default()
-        };
-        job.append("# Привет ", 3., italic.clone());
-        job.append("https://пример.рф/a", 0., italic.clone());
-        job.append(" текст", 0., italic.clone());
-        let source = job.text.clone();
-        let start = source.find("https://").unwrap();
-        let end = source.find(" текст").unwrap();
-        let blue = Color32::from_rgb(0x54, 0x8a, 0xf7);
-        let colored = overlay(job, 0, std::slice::from_ref(&(start..end)), blue);
-        assert_eq!(colored.text, source);
-        assert_eq!(colored.sections.first().unwrap().leading_space, 3.);
-        for section in colored.sections {
-            assert!(section.format.italics);
-            let range = section.byte_range.start.0..section.byte_range.end.0;
-            assert!(source.get(range.clone()).is_some());
-            let expected = if start <= range.start && range.end <= end {
-                blue
-            } else {
-                gray
-            };
-            assert_eq!(section.format.color, expected);
-        }
+    fn comment_link_intersections_keep_utf8_ranges_and_clip_document_bounds() {
+        let links = [2..5, 6..18, 30..50, 51..60];
+        assert_eq!(
+            intersections(&links, 5..38).cloned().collect::<Vec<_>>(),
+            [6..18, 30..50]
+        );
+        assert!(intersections(&links, 18..30).next().is_none());
     }
 
     #[test]

@@ -739,6 +739,7 @@ impl Studio {
                     painter.extend(shapes);
                 }
                 let mut hovered_symbol = None;
+                let mut hovered_url = None;
                 let find_link = |position| {
                     let declaration = (editor_surface.is_some() && authoritative)
                         .then(|| {
@@ -779,11 +780,19 @@ impl Studio {
                     let can_open = editor_surface.as_ref().map_or(authoritative, |surface| {
                         surface.links_current() && (ctrl || !active.editable && !reference)
                     });
-                    if reference && can_open {
+                    if can_open && reference {
                         hovered_symbol = Some(hit.rect);
-                    }
-                    if !reference || can_open {
                         links::underline(painter, hit.rect, color(palette.editor.link));
+                    } else if can_open && ctrl {
+                        hovered_symbol = Some(hit.rect);
+                        hovered_url = Some(hit.range);
+                        response.clone().on_hover_text(self.localization.text(
+                            if platform == msstudio::keymap::Platform::Mac {
+                                crate::localization::Key::CommentLinkGuideMac
+                            } else {
+                                crate::localization::Key::CommentLinkGuide
+                            },
+                        ));
                     }
                     if can_open {
                         ui.ctx()
@@ -853,6 +862,14 @@ impl Studio {
                     actions.push(Action::SetCaret(active.id, physical + 1, column));
                 }
                 visual.paint(painter, origin, row, &palette.editor, hovered_symbol);
+                links::paint_underlines(
+                    painter,
+                    &visual,
+                    origin,
+                    &active.document,
+                    hovered_url,
+                    &palette.editor,
+                );
                 if let Some(braces) = &brace_paint {
                     if visual.fold_map().is_some() {
                         braces.folded_row(painter, &visual, origin, row, matches);
@@ -975,7 +992,8 @@ impl Studio {
             .into_iter()
             .flatten()
             .reduce(|first, second| first.union(second));
-            let has_overview = occurrences.is_some()
+            let has_overview = overview_stripe::has_todos(&active.document)
+                || occurrences.is_some()
                 || inspection_status
                     .as_ref()
                     .is_some_and(|status| !status.pending && status.errors > 0);

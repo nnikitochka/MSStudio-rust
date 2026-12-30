@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use eframe::egui::{
     Painter, Pos2, Response, Shape, Stroke, pos2,
-    text::{LayoutJob, TextFormat},
+    text::{ByteIndex, LayoutJob, LayoutSection, TextFormat},
 };
 use msstudio::{
     hocon::HoconHighlightKind, json::JsonHighlightKind, properties::PropertiesHighlightKind,
@@ -17,10 +17,11 @@ use crate::{
     theme::{EditorPalette, metrics},
     workspace::{
         PreviewText, SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxFormat,
+        TodoHighlight,
     },
 };
 
-use super::{Studio, color, viewport::VisualLine};
+use super::{Studio, color, typography::comment_italic_family, viewport::VisualLine};
 
 fn yaml_text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) -> TextFormat {
     use YamlHighlightKind::*;
@@ -32,12 +33,12 @@ fn yaml_text_format(kind: Option<YamlHighlightKind>, palette: &EditorPalette) ->
         Some(Tag | Anchor | Alias) => palette.yaml_reference,
         Some(Plain | Punctuation) | None => palette.text,
     };
-    TextFormat {
-        font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
-        color: color(rgb),
-        italics: kind == Some(Comment),
-        ..Default::default()
+    let mut format = plain_format(palette);
+    format.color = color(rgb);
+    if kind == Some(Comment) {
+        format.font_id.family = comment_italic_family();
     }
+    format
 }
 
 fn toml_text_format(kind: TomlHighlightKind, palette: &EditorPalette) -> TextFormat {
@@ -298,6 +299,75 @@ fn layout_spans<T>(
     job
 }
 
+/// Накладываем разметку задач только на видимый кусок уже подготовленного
+/// снимка; границы раскладки и сам текст не меняются.
+pub(super) fn decorate_todos(
+    mut job: LayoutJob,
+    offset: usize,
+    todos: &[TodoHighlight],
+    palette: &EditorPalette,
+) -> LayoutJob {
+    let end = offset + job.text.len();
+    let first = todos.partition_point(|todo| todo.range().end <= offset);
+    if todos
+        .get(first)
+        .is_none_or(|todo| todo.range().start >= end)
+    {
+        return job;
+    }
+    let old_sections = std::mem::take(&mut job.sections);
+    let mut sections = Vec::with_capacity(old_sections.len());
+    let mut index = first;
+    for section in old_sections {
+        let start = section.byte_range.start.0;
+        let section_end = section.byte_range.end.0;
+        if start == section_end {
+            sections.push(section);
+            continue;
+        }
+        let mut cursor = start;
+        let piece = |range: Range<usize>, task: bool| -> LayoutSection {
+            let mut out = section.clone();
+            if range.start != start {
+                out.leading_space = 0.;
+            }
+            out.byte_range = ByteIndex(range.start)..ByteIndex(range.end);
+            if task {
+                out.format.font_id.family = comment_italic_family();
+                out.format.italics = false;
+                out.format.color = color(palette.todo);
+            }
+            out
+        };
+        while let Some(todo) = todos.get(index).map(TodoHighlight::range) {
+            if todo.end <= offset + cursor {
+                index += 1;
+                continue;
+            }
+            if todo.start >= offset + section_end {
+                break;
+            }
+            let left = todo.start.max(offset + cursor) - offset;
+            let right = todo.end.min(offset + section_end) - offset;
+            if cursor < left {
+                sections.push(piece(cursor..left, false));
+            }
+            sections.push(piece(left..right, true));
+            cursor = right;
+            if todo.end <= offset + section_end {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < section_end {
+            sections.push(piece(cursor..section_end, false));
+        }
+    }
+    job.sections = sections;
+    job
+}
+
 pub(super) fn errors_on_line(
     document: &PreviewText,
     index: usize,
@@ -549,7 +619,16 @@ mod tests {
         ] {
             let format = yaml_text_format(role, &ISLAND_DARK.editor);
             assert_eq!(format.color, color(rgb), "{role:?}");
-            assert_eq!(format.italics, italic, "{role:?}");
+            assert!(!format.italics, "{role:?}");
+            assert_eq!(
+                format.font_id.family,
+                if italic {
+                    comment_italic_family()
+                } else {
+                    eframe::egui::FontFamily::Monospace
+                },
+                "{role:?}",
+            );
         }
     }
 

@@ -1112,44 +1112,12 @@ impl Presentation {
     }
 
     pub fn completion_request(&self, build_pending: bool) -> Option<CompletionRequest> {
-        self.completion_request_for(build_pending, false)
-    }
-
-    pub fn automatic_completion_target(&self) -> Option<CompletionTarget> {
-        let mut target = self.completion_target()?;
-        let (_, _, source) = self.registered_file(target.id)?;
-        if FileKind::from_path(source.relative_path()) != FileKind::Hocon {
-            return None;
-        }
-        let text = self.workspace.document(target.id)?.text;
-        if !hocon::substitution_trigger(&text, target.caret) {
-            return None;
-        }
-        target.hocon_generation = Some(self.hocon_lookup_generation);
-        Some(target)
-    }
-
-    pub fn automatic_completion_request(&self) -> Option<CompletionRequest> {
-        self.completion_request_for(false, true)
-    }
-
-    fn completion_request_for(
-        &self,
-        build_pending: bool,
-        automatic: bool,
-    ) -> Option<CompletionRequest> {
         let mut target = self.completion_target()?;
         let (_, root, source) = self.registered_file(target.id)?;
         let file_kind = FileKind::from_path(source.relative_path());
-        if automatic && file_kind != FileKind::Hocon {
-            return None;
-        }
         let text = self.workspace.document(target.id)?.text;
         let substitution =
             file_kind == FileKind::Hocon && hocon::substitution_trigger(&text, target.caret);
-        if automatic && !substitution {
-            return None;
-        }
         let hocon = if substitution {
             target.hocon_generation = Some(self.hocon_lookup_generation);
             Some(HoconRequest {
@@ -1161,19 +1129,15 @@ impl Presentation {
         };
         // Явный lookup сохраняет прежний провайдер и может обратиться к
         // нему, если лексически вероятная подстановка не подтверждена.
-        let provider = if automatic {
-            None
-        } else {
-            crate::extensions::installed().and_then(|registry| {
-                completion_provider(
-                    registry,
-                    source.relative_path(),
-                    root.confirmed_artifacts()
-                        .filter(|artifacts| !build_pending && artifacts.plugins_complete())
-                        .map(|artifacts| artifacts.plugins()),
-                )
-            })
-        };
+        let provider = crate::extensions::installed().and_then(|registry| {
+            completion_provider(
+                registry,
+                source.relative_path(),
+                root.confirmed_artifacts()
+                    .filter(|artifacts| !build_pending && artifacts.plugins_complete())
+                    .map(|artifacts| artifacts.plugins()),
+            )
+        });
         if provider.is_none() && hocon.is_none() {
             return None;
         }

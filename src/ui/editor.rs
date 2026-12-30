@@ -606,7 +606,7 @@ fn document_layout(
             color(palette.text),
         )
     };
-    links::overlay(job, offset, document.links(), color(palette.link))
+    syntax::decorate_todos(job, offset, document.todo_highlights(), palette)
 }
 
 fn highlighted_line(line: &str, palette: &EditorPalette) -> LayoutJob {

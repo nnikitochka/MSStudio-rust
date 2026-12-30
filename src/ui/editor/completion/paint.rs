@@ -14,12 +14,6 @@ impl Studio {
         let Some(popup) = &mut self.completion.popup else {
             return;
         };
-        if self.completion.automatic && popup.matches.is_empty() {
-            popup.rect = None;
-            popup.row_hits.clear();
-            popup.close_options();
-            return;
-        }
         let owner =
             crate::ui::editor::surface::widget_id(target.epoch, target.id, target.generation);
         let Some((anchor_owner, anchor)) =
