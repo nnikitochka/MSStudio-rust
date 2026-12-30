@@ -371,6 +371,14 @@ impl Layout {
             let text_clip = clip.with_clip_rect(hit.with_min_x(gutter.content().left()));
             visual.decorate_inline_previews(&text_clip, row);
             visual.paint(&text_clip, origin, row, &palette.editor, None);
+            super::links::paint_underlines(
+                &text_clip,
+                &visual,
+                origin,
+                &active.document,
+                None,
+                &palette.editor,
+            );
             gutter.number_on(
                 &clip,
                 folding::physical(active, slot.candidate.row) + 1,

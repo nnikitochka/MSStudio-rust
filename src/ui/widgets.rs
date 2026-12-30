@@ -60,7 +60,7 @@ pub(in crate::ui) fn editor_hint(
 
 fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    // Неизменённые OFL-шрифты; авторские права и лицензия в assets/fonts/OFL.txt.
+    // Неизменённые шрифты; лицензии в assets/fonts/OFL.txt и Hack-LICENSE.txt.
     for (name, family, bytes) in [
         (
             "inter-reference",
@@ -81,6 +81,16 @@ fn font_definitions() -> egui::FontDefinitions {
             "jetbrains-mono-reference",
             egui::FontFamily::Monospace,
             include_bytes!("../../assets/fonts/JetBrainsMonoNL-Regular.ttf").as_slice(),
+        ),
+        (
+            "hack-comment-italic",
+            super::editor::typography::comment_italic_family(),
+            include_bytes!("../../assets/fonts/Hack-Italic.ttf").as_slice(),
+        ),
+        (
+            "jetbrains-comment-italic",
+            super::editor::typography::comment_italic_family(),
+            include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf").as_slice(),
         ),
         (
             super::editor::BOLD_BRACE_FONT,
@@ -113,7 +123,20 @@ fn font_definitions() -> egui::FontDefinitions {
             .or_default()
             .insert(0, name.to_owned());
     }
+    comment_font_fallbacks(&mut fonts, "jetbrains-comment-italic");
     fonts
+}
+
+fn comment_font_fallbacks(definitions: &mut egui::FontDefinitions, italic: &str) {
+    // Одинаковая резервная цепочка у обычного и курсивного текста:
+    // отсутствие редкого глифа в TTF не должно скрывать символ.
+    let mut fonts = vec![italic.to_owned()];
+    if let Some(mono) = definitions.families.get(&egui::FontFamily::Monospace) {
+        fonts.extend(mono.iter().cloned());
+    }
+    definitions
+        .families
+        .insert(super::editor::typography::comment_italic_family(), fonts);
 }
 
 fn prioritize_appearance_fonts(
@@ -129,6 +152,10 @@ fn prioritize_appearance_fonts(
         MonoFont::JetBrainsMono => "jetbrains-mono-reference",
         MonoFont::Hack => "Hack",
     };
+    let italic = match appearance.mono_font {
+        MonoFont::JetBrainsMono => "jetbrains-comment-italic",
+        MonoFont::Hack => "hack-comment-italic",
+    };
     for (family, name) in [
         (egui::FontFamily::Proportional, primary),
         (egui::FontFamily::Monospace, mono),
@@ -140,6 +167,7 @@ fn prioritize_appearance_fonts(
             fonts.insert(0, selected);
         }
     }
+    comment_font_fallbacks(definitions, italic);
 }
 
 pub(super) fn group_numeric_literals(context: &egui::Context) -> bool {
@@ -192,6 +220,7 @@ pub(super) fn configure_theme(context: &egui::Context, palette: &Palette) {
     // +/-/0 handler would change only its zoom, bypassing persistence.
     context.options_mut(|options| options.zoom_with_keyboard = false);
     context.set_fonts(font_definitions());
+    super::editor::typography::Typography::install_comment_italic(context);
     context.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = color(palette.popup);
@@ -781,6 +810,50 @@ mod tests {
             fonts.families[&egui::FontFamily::Monospace]
                 .contains(&"jetbrains-mono-reference".into())
         );
+    }
+
+    #[test]
+    fn editor_comment_italic_has_matching_cells_and_the_same_glyph_fallback() {
+        use msstudio::appearance::{AppearanceSettings, MonoFont};
+        let family = crate::ui::editor::typography::comment_italic_family();
+        for (mono_font, italic_name) in [
+            (MonoFont::JetBrainsMono, "jetbrains-comment-italic"),
+            (MonoFont::Hack, "hack-comment-italic"),
+        ] {
+            let context = egui::Context::default();
+            let mut fonts = font_definitions();
+            prioritize_appearance_fonts(
+                &mut fonts,
+                AppearanceSettings {
+                    mono_font,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(fonts.families[&family][0], italic_name);
+            assert_eq!(
+                fonts.families[&family][1..],
+                fonts.families[&egui::FontFamily::Monospace]
+            );
+            context.set_fonts(fonts);
+            context
+                .run_headless_ui(egui::RawInput::default(), |ui| {
+                    ui.ctx().fonts_mut(|fonts| {
+                        let plain = FontId::monospace(13.);
+                        let italic = FontId::new(13., family.clone());
+                        for ch in ['A', 'Ж', 'λ'] {
+                            assert!(fonts.has_glyph(&italic, ch), "{ch}");
+                            assert_eq!(
+                                fonts.glyph_width(&plain, ch),
+                                fonts.glyph_width(&italic, ch),
+                                "{ch}"
+                            );
+                        }
+                        assert!(fonts.has_glyph(&plain, '😀'));
+                        assert!(fonts.has_glyph(&italic, '😀'));
+                    });
+                })
+                .drop_without_applying_deltas();
+        }
     }
 
     #[test]

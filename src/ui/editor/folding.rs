@@ -472,6 +472,35 @@ impl RowMap {
             }
         }
     }
+    /// У свёртки видны только настоящие фрагменты исходника. Скрытые
+    /// адреса не подчёркивают заглушку, даже если их диапазоны внутри неё.
+    pub(super) fn comment_link_rects(
+        &self,
+        galley: &Galley,
+        origin: Pos2,
+        links: &[Range<usize>],
+        mut paint: impl FnMut(&Range<usize>, Rect),
+    ) {
+        for part in self
+            .parts
+            .iter()
+            .filter(|part| matches!(part.kind, PartKind::Source { markdown: None }))
+        {
+            for link in super::links::intersections(links, part.source.clone()) {
+                let from = link.start.max(part.source.start);
+                let to = link.end.min(part.source.end);
+                if let (Some(a), Some(b)) = (
+                    Self::to_display(part, from, galley.text()),
+                    Self::to_display(part, to, galley.text()),
+                ) {
+                    for rect in glyph_rects(galley, a..b, origin) {
+                        paint(link, rect);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn match_rects(
         &self,
         selected: Range<usize>,

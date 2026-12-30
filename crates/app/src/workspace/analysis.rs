@@ -48,6 +48,11 @@ pub(super) enum SelectionLexeme {
     },
 }
 
+pub(super) struct CommentDecorations {
+    pub links: Box<[Range<usize>]>,
+    pub todos: Box<[super::TodoHighlight]>,
+}
+
 pub enum SyntaxAnalysis {
     Yaml(YamlAnalysis),
     Toml(TomlAnalysis),
@@ -506,58 +511,45 @@ impl SyntaxAnalysis {
         }
     }
 
-    /// Передаём детектору только реальные лексические Comment-диапазоны.
-    /// Строки, значения, ключи и неизвестные форматы сюда не попадают.
-    pub(crate) fn detect_links(&self, source: &str) -> Vec<Range<usize>> {
+    /// Ссылки и метки задач извлекаются из одного набора лексических
+    /// диапазонов. Строки, значения, ключи и неизвестные форматы исключены.
+    pub(super) fn comment_decorations(&self, source: &str) -> CommentDecorations {
         use crate::domain::{
             hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
             properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
             yaml::YamlHighlightKind as Y,
         };
+        let format = self.format();
+        macro_rules! collect {
+            ($analysis:expr, $kind:expr) => {{
+                let comments = $analysis
+                    .highlights
+                    .iter()
+                    .filter(|token| token.kind == $kind)
+                    .map(|token| token.range.clone());
+                let links = crate::domain::links::detect_comments(source, comments.clone());
+                let todos = if format == SyntaxFormat::Script(ScriptKind::Batch) {
+                    Box::new([])
+                } else {
+                    super::todos::detect(source, comments, format == SyntaxFormat::Toml)
+                };
+                CommentDecorations {
+                    links: links.into_boxed_slice(),
+                    todos,
+                }
+            }};
+        }
         match self {
-            Self::Yaml(a) => crate::domain::links::detect_comments(
-                source,
-                a.highlights
-                    .iter()
-                    .filter(|token| token.kind == Y::Comment)
-                    .map(|token| token.range.clone()),
-            ),
-            Self::Toml(a) => crate::domain::links::detect_comments(
-                source,
-                a.highlights
-                    .iter()
-                    .filter(|token| token.kind == T::Comment)
-                    .map(|token| token.range.clone()),
-            ),
-            Self::Properties(a) => crate::domain::links::detect_comments(
-                source,
-                a.highlights
-                    .iter()
-                    .filter(|token| token.kind == P::Comment)
-                    .map(|token| token.range.clone()),
-            ),
-            Self::Json(a) => crate::domain::links::detect_comments(
-                source,
-                a.highlights
-                    .iter()
-                    .filter(|token| token.kind == J::Comment)
-                    .map(|token| token.range.clone()),
-            ),
-            Self::Snbt(_) => Vec::new(),
-            Self::Script(_, a) => crate::domain::links::detect_comments(
-                source,
-                a.highlights
-                    .iter()
-                    .filter(|token| token.kind == ScriptHighlightKind::Comment)
-                    .map(|token| token.range.clone()),
-            ),
-            Self::Hocon(a) => crate::domain::links::detect_comments(
-                source,
-                a.highlights
-                    .iter()
-                    .filter(|token| token.kind == H::Comment)
-                    .map(|token| token.range.clone()),
-            ),
+            Self::Yaml(a) => collect!(a, Y::Comment),
+            Self::Toml(a) => collect!(a, T::Comment),
+            Self::Properties(a) => collect!(a, P::Comment),
+            Self::Json(a) => collect!(a, J::Comment),
+            Self::Script(_, a) => collect!(a, ScriptHighlightKind::Comment),
+            Self::Hocon(a) => collect!(a, H::Comment),
+            Self::Snbt(_) => CommentDecorations {
+                links: Box::new([]),
+                todos: Box::new([]),
+            },
         }
     }
 

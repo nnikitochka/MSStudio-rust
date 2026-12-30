@@ -35,6 +35,8 @@ mod project;
 mod selection;
 pub use selection::word_char;
 mod session;
+mod todos;
+pub use todos::TodoHighlight;
 mod tree_selection;
 pub use analysis::{
     SyntaxAnalysis, SyntaxDiagnostic, SyntaxDiagnosticKind, SyntaxErrorPosition, SyntaxFormat,
@@ -172,13 +174,14 @@ pub struct FileMetadata {
 struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
+    todos: Box<[TodoHighlight]>,
     interactive_links: Option<Box<[std::ops::Range<usize>]>>,
     hocon_graph: Option<Box<hocon_graph::Projection>>,
 }
 
 impl SyntaxSnapshot {
     fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
-        let links = analysis.detect_links(text).into_boxed_slice();
+        let analysis::CommentDecorations { links, todos } = analysis.comment_decorations(text);
         let interactive_links = match &analysis {
             SyntaxAnalysis::Hocon(hocon)
                 if !hocon.reference_targets().is_empty() || !hocon.include_targets().is_empty() =>
@@ -202,6 +205,7 @@ impl SyntaxSnapshot {
         Arc::new(Self {
             analysis,
             links,
+            todos,
             interactive_links,
             hocon_graph: None,
         })
@@ -305,6 +309,7 @@ impl PreviewMetadata {
                         .as_deref()
                         .map_or(0, hocon_graph::Projection::bytes)
                     + std::mem::size_of_val(snapshot.links.as_ref())
+                    + std::mem::size_of_val(snapshot.todos.as_ref())
                     + snapshot
                         .interactive_links
                         .as_deref()
@@ -612,6 +617,34 @@ impl PreviewText {
             ) => &snapshot.links,
             None => &[],
         }
+    }
+
+    pub fn todo_highlights(&self) -> &[TodoHighlight] {
+        match &self.metadata.analysis {
+            Some(
+                AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
+            ) => &snapshot.todos,
+            None => &[],
+        }
+    }
+
+    pub fn todo_lines(&self, task: usize) -> impl DoubleEndedIterator<Item = &str> + Clone {
+        let spans = self.todo_highlights();
+        let first = spans.partition_point(|span| span.range().start < task);
+        let last = spans
+            .get(first)
+            .filter(|span| span.starts_task() && span.belongs_to(task))
+            .map_or(first, |marker| {
+                let end = marker.range().end;
+                spans[first..]
+                    .iter()
+                    .position(|span| span.starts_task() && span.range().start >= end)
+                    .map_or(spans.len(), |offset| first + offset)
+            });
+        spans[first..last]
+            .iter()
+            .filter(move |span| span.belongs_to(task))
+            .filter_map(|span| self.text.get(span.range()))
     }
 
     /// Общая геометрия жеста для URL комментария и локального объявления.
