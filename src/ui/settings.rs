@@ -351,6 +351,19 @@ fn color_preview_page(
     {
         actions.push(SettingsAction::ColorPreviewPlainValues(plain_values));
     }
+    let mut group_list_rows = model.color_draft.group_list_rows;
+    if ui
+        .add_enabled(
+            enabled,
+            egui::Checkbox::new(
+                &mut group_list_rows,
+                t.text(Key::SettingsColorPreviewGroupListRows),
+            ),
+        )
+        .changed()
+    {
+        actions.push(SettingsAction::ColorPreviewGroupListRows(group_list_rows));
+    }
     match &model.color_draft.font {
         ColorPreviewFont::Ide => {}
         ColorPreviewFont::Minecraft => {

@@ -43,6 +43,7 @@ struct FrameConfig {
     enabled: bool,
     mode: PreviewMode,
     include_plain: bool,
+    split_list_backdrops: bool,
     resources_pending: bool,
     analysis_pending: Option<Id>,
 }
@@ -429,9 +430,16 @@ pub(super) fn row(
     })
 }
 
+// Геометрическое предпочтение: подготовленные значения и доказательства
+// списка не меняются, поэтому не запускаем новый разбор или растеризацию.
+pub(super) fn group_list_rows(ctx: &Context) -> bool {
+    let c = config(ctx);
+    c.enabled && !c.split_list_backdrops
+}
+
 pub(super) fn list_lines(ctx: &Context, active: &EditorDocument) -> Vec<usize> {
     let c = config(ctx);
-    if !c.enabled || !supported(active) {
+    if !c.enabled || c.split_list_backdrops || !supported(active) {
         return Vec::new();
     }
     ctx.data(|d| {
@@ -451,6 +459,7 @@ pub(super) fn list_lines(ctx: &Context, active: &EditorDocument) -> Vec<usize> {
 pub(super) fn revealed_list_rows(ctx: &Context, active: &EditorDocument) -> [Option<usize>; 2] {
     let c = config(ctx);
     if !c.enabled
+        || c.split_list_backdrops
         || !supported(active)
         || !ctx.data(|data| {
             data.get_temp::<SharedCache>(Id::unique(CACHE))
@@ -507,6 +516,9 @@ pub(super) fn list_row(
     active: &EditorDocument,
     physical: usize,
 ) -> Option<(ListKey, bool)> {
+    if !group_list_rows(ctx) {
+        return None;
+    }
     let (row, _) = row(ctx, active, physical)?;
     Some((row.list?, !row.values.is_empty()))
 }

@@ -221,8 +221,8 @@ fn toml_analysis_follows_the_latest_edit_and_keeps_autosave_independent() {
     assert!(f.state.update_text(f.file, invalid.into(), now));
     let stale = f.state.next_save(now, false).0.unwrap();
     assert_eq!(stale.phase, SavePhase::Record);
-    // До новой проверки показываем статус последнего завершённого прохода,
-    // но никогда не отдаём его диагностику за точную в новом тексте.
+    // Незакрытый массив из старого снимка больше не существует. Общий LF
+    // не позволяет запоздавшему проходу впервые рисовать ошибку у EOF.
     let valid = "name = \"Игрок🚀\"\ncount = 2\n";
     assert!(f.state.update_text(f.file, valid.into(), now));
     f.save(stale).unwrap();
@@ -230,10 +230,16 @@ fn toml_analysis_follows_the_latest_edit_and_keeps_autosave_independent() {
     let preview = &current.editor.document.as_ref().unwrap().document;
     assert_eq!(&*preview.text, valid);
     assert!(preview.analysis().is_none());
+    assert!(current.editor.syntax().is_some_and(|syntax| syntax.pending
+        && syntax.errors == 0
+        && syntax.first_error.is_none()));
+
     assert!(
-        current.editor.syntax().is_some_and(|syntax| syntax.pending
-            && syntax.errors > 0
-            && syntax.first_error.is_none())
+        preview
+            .highlight_analysis()
+            .unwrap()
+            .display_diagnostics()
+            .all(|d| !d.kind.is_error())
     );
 
     let record = f.state.next_save(now, true).0.unwrap();
@@ -739,6 +745,7 @@ fn scripts_share_revision_bound_analysis_links_and_autosave_without_execution() 
             panic!("script highlights expected");
         };
         assert!(!projected.highlights.is_empty());
+        assert!(projected.display_diagnostics().is_empty());
         assert!(projected.diagnostics.is_empty());
         let record = f.state.next_save(now, true).0.unwrap();
         f.save(record).unwrap();

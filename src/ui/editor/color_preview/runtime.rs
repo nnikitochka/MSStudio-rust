@@ -666,6 +666,7 @@ impl Runtime {
                 enabled: self.enabled,
                 mode: self.mode,
                 include_plain: self.include_plain || (resources_pending && prefs.plain_values),
+                split_list_backdrops: !prefs.group_list_rows,
                 resources_pending,
                 analysis_pending,
             },

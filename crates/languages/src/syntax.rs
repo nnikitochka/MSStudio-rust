@@ -219,6 +219,26 @@ impl<H, D> Analysis<H, D> {
         self.visual_evidence.errors.retain(keep);
     }
 
+    /// У новой нулевой позиции из запоздавшего прохода нет собственных
+    /// байтов, подтверждающих её перенос. Совпадение EOF или перевода строки
+    /// не доказывает, что в новой версии всё ещё отсутствует конструкция.
+    /// Удерживаем лишь ту же уже видимую точку (не давая ей права навигации).
+    pub fn retain_elapsed_diagnostic_points(&mut self, previous: &[Diagnostic<D>])
+    where
+        D: Eq,
+    {
+        self.visual_evidence.errors.retain(|d| {
+            if !d.range.is_empty() {
+                return true;
+            }
+            let start = previous.partition_point(|p| p.range.start < d.range.start);
+            previous[start..]
+                .iter()
+                .take_while(|p| p.range.start == d.range.start)
+                .any(|p| p == d)
+        });
+    }
+
     /// Объём выделенной памяти результатов без исходного текста.
     pub fn bytes(&self) -> usize {
         self.highlights.capacity() * size_of::<Highlight<H>>()

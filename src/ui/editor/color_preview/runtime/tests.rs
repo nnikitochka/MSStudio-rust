@@ -856,12 +856,11 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
         editor::{folding, test_fixture},
         test_support::HeadlessContextExt,
     };
-    use eframe::egui::{RawInput, Rect, pos2, vec2};
+    use eframe::egui::{CornerRadius, RawInput, Rect, Shape, epaint::RectShape, pos2, vec2};
     use msstudio::editor_engine::Selection;
     let ctx = Context::default();
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
-    let source =
-        "lore = [\n  \"&a&b&c&dLong message\",\n    \"short\", # comment\n  \"&f\",\n  \"\"\n]\n";
+    let source = "lore = [\n  \"&a&b&c&dLong message\",\n    \"short\", # comment\n  \"&f\",\n  \"\"\n]\namount = 128000\n";
     let (mut workspace, mut active) = test_fixture::editor(source, "list.conf", true);
     set_config(
         &ctx,
@@ -871,7 +870,7 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
             ..Default::default()
         },
     );
-    ctx.run_headless_ui(RawInput::default(), |ui| {
+    let output = ctx.run_headless_ui(RawInput::default(), |ui| {
         super::super::begin(&ctx, &active, false);
         assert!(!super::super::prepare_visible(&ctx, &active, 0..7));
         let batch = take_request(&ctx).unwrap();
@@ -971,6 +970,74 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
         let source_at = |doc: &crate::presentation::EditorDocument, line| {
             doc.document.line_range(line).start + doc.document.line(line).find('"').unwrap() + 1
         };
+        let grouped = super::super::config(&ctx);
+        let prepared = super::super::row(&ctx, &active, 1).unwrap().0;
+        set_config(
+            &ctx,
+            FrameConfig {
+                split_list_backdrops: true,
+                ..grouped
+            },
+        );
+        assert_eq!(
+            folding::aligned_list_extent(ui.painter(), &active, &ISLAND_DARK.editor, 8.),
+            0.
+        );
+        assert!(super::super::list_lines(&ctx, &active).is_empty());
+        assert!(super::super::prepare_visible(&ctx, &active, 0..7));
+        assert!(take_request(&ctx).is_none());
+        assert!(Arc::ptr_eq(
+            &prepared,
+            &super::super::row(&ctx, &active, 1).unwrap().0
+        ));
+        let mut quote_positions = Vec::new();
+        for line in 1..=4 {
+            assert!(super::super::list_row(&ctx, &active, line).is_none());
+            let visual = layout(&active, line);
+            assert!(visual.list_edges().is_none());
+            let rendered = visual.galley.text();
+            assert!(!rendered.contains("&a") && !rendered.contains("&f"));
+            let close = active.document.line_range(line).start
+                + active.document.line(line).rfind('"').unwrap();
+            let index = visual
+                .fold_map()
+                .unwrap()
+                .source_glyph_index(close, rendered)
+                .unwrap();
+            let glyph = &visual.galley.rows[0].glyphs[index];
+            let visual_row =
+                Rect::from_min_size(pos2(20., line as f32 * 33.), vec2(600., visual.height()));
+            let origin = visual.origin(visual_row, 0.);
+            let hit = origin
+                + vec2(
+                    visual.galley.rows[0].pos.x
+                        + glyph.pos.x
+                        + (glyph.max_x() - glyph.pos.x) * 0.25,
+                    visual.height() / 2.,
+                );
+            assert_eq!(visual.hit(hit, origin).0, close);
+            quote_positions.push(glyph.pos.x);
+            visual.decorate(ui.painter(), visual_row, None);
+        }
+        assert!(quote_positions[0] > quote_positions[1]);
+        assert!(quote_positions[1] > quote_positions[3]);
+        let number = layout(&active, 6);
+        assert!(number.galley.text().contains("128,000"));
+        number.decorate(
+            ui.painter(),
+            Rect::from_min_size(pos2(20., 6. * 33.), vec2(600., number.height())),
+            None,
+        );
+        // Раскрытие строки и выделение используют исходные границы даже
+        // без общего фона; включение обратно не требует нового пакета.
+        let byte = source_at(&active, 1);
+        test_fixture::select(&mut workspace, &mut active, Selection::caret(byte));
+        super::super::begin(&ctx, &active, true);
+        assert_eq!(layout(&active, 1).galley.text(), active.document.line(1));
+        assert!(layout(&active, 2).galley.text().contains("short"));
+        super::super::begin(&ctx, &active, false);
+        set_config(&ctx, grouped);
+        verify(&active, &[]);
         for line in 1..=4 {
             let byte = source_at(&active, line);
             test_fixture::select(&mut workspace, &mut active, Selection::caret(byte));
@@ -1012,6 +1079,30 @@ fn list_reveal_restores_raw_row_without_changing_canonical_geometry() {
         test_fixture::sync(&workspace, &mut active);
         super::super::begin(&ctx, &active, true);
         verify(&active, &[1]);
-    })
-    .drop_without_applying_deltas();
+    });
+    fn gather(shape: &Shape, marks: &mut Vec<RectShape>) {
+        match shape {
+            Shape::Rect(mark) if mark.fill == super::super::list_backdrop::tint() => {
+                marks.push(mark.clone());
+            }
+            Shape::Vec(group) => group.iter().for_each(|shape| gather(shape, marks)),
+            _ => {}
+        }
+    }
+    let mut marks = Vec::new();
+    for shape in &output.shapes {
+        gather(&shape.shape, &mut marks);
+    }
+    assert_eq!(marks.len(), 5);
+    assert!(
+        marks
+            .iter()
+            .all(|mark| mark.corner_radius == CornerRadius::same(4))
+    );
+    assert!(
+        marks
+            .windows(2)
+            .all(|pair| pair[0].rect.bottom() < pair[1].rect.top())
+    );
+    output.drop_without_applying_deltas();
 }

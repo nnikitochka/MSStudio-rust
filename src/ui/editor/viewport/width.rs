@@ -80,6 +80,7 @@ struct FoldedWidth {
     owner: Id,
     projection: Weak<msstudio::folding::FoldProjection>,
     layout: Layout,
+    group_list_rows: bool,
     width: f32,
 }
 
@@ -96,9 +97,11 @@ pub(in crate::ui::editor) fn measure_folded(
     let projection = super::super::folding::projection(active)?;
     let id = Id::unique("active-folded-extent");
     let layout = Layout::new(ui, &active.document, false);
+    let group_list_rows = super::super::color_preview::group_list_rows(ui.ctx());
     if let Some(known) = ui.ctx().data(|data| data.get_temp::<FoldedWidth>(id))
         && known.owner == owner
         && known.layout == layout
+        && known.group_list_rows == group_list_rows
         && known.projection.ptr_eq(&Arc::downgrade(projection))
     {
         return Some(known.width);
@@ -158,6 +161,7 @@ pub(in crate::ui::editor) fn measure_folded(
                 owner,
                 projection: Arc::downgrade(projection),
                 layout,
+                group_list_rows,
                 width,
             },
         )

@@ -574,6 +574,7 @@ impl SyntaxAnalysis {
         completed: &Self,
         gap: Range<usize>,
         map: Option<&crate::domain::editor_engine::SourceMap>,
+        elapsed: bool,
     ) {
         use crate::domain::{
             hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
@@ -582,11 +583,17 @@ impl SyntaxAnalysis {
         macro_rules! typed {
             ($a:expr,$b:expr,$live:expr,$neutral:expr) => {{
                 let neutral = $neutral;
-                if let Some(live) = $live {
+                let live = $live;
+                if let Some(live) = live {
                     $a.retain_intervening_colors(live, gap.clone(), neutral);
                 }
                 if let Some(map) = map {
                     $a.restore_mapped_regions($b, gap, map, neutral);
+                }
+                if elapsed {
+                    $a.retain_elapsed_diagnostic_points(
+                        live.map_or(&[][..], |v| v.display_diagnostics()),
+                    );
                 }
             }};
         }
@@ -1044,6 +1051,34 @@ mod visual_projection_tests {
             "one: 1\ndup: 2\nlast: ok\n",
             false,
         );
+    }
+
+    #[test]
+    fn delayed_missing_element_cannot_create_new_eof_marker_but_keeps_an_old_one() {
+        let invalid = "# heading\nif true; then\n echo hello\n";
+        let fixed = "# heading\nprintf '%s' hello\n";
+        let worker = document(invalid, "probe.sh");
+        let problem = visual_errors(&worker);
+        assert!(problem.iter().any(|(range, _)| range.is_empty()));
+        let mut live = document(fixed, "probe.sh").projected_for_test(Arc::from(fixed));
+        live.publish_elapsed_analysis(&worker, None);
+        assert!(visual_errors(&live).is_empty());
+        assert_eq!(live.published_counts().unwrap().errors, 0);
+        assert!(!live.diagnostics_current());
+
+        // Та же ранее проверенная точка сдвигается при правке комментария.
+        // Старый рисунок не мигает на следующем ответе, новый адрес остаётся
+        // недействительным до точного снимка.
+        let edited = invalid.replace("heading", "heading++");
+        let mut live = worker.projected_for_test(Arc::from(edited.as_str()));
+        let prior = visual_errors(&live);
+        assert!(!prior.is_empty());
+        live.publish_elapsed_analysis(&worker, None);
+        assert_eq!(visual_errors(&live), prior);
+        assert_eq!(live.published_counts().unwrap().errors, problem.len());
+        assert!(live.first_error().is_none());
+        let exact = document(fixed, "probe.sh");
+        assert!(visual_errors(&exact).is_empty() && exact.diagnostics_current());
     }
 
     #[test]
