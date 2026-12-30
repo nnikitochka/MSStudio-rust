@@ -107,23 +107,16 @@ fn resource_volume_control(
 
 /// Управление загрузкой остаётся в браузере, сам ход работы показывается
 /// общей панелью прогресса. Stop звука — отдельная команда.
-fn resource_preload_controls(
+fn resource_readiness_link(
     ui: &mut Ui,
     model: &ResourcePreloadModel,
     t: Localization,
 ) -> Option<(Response, ResourceAction)> {
-    use ResourcePreloadPhase::{
-        Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
-    };
-    let (key, action) = match model.phase {
-        Idle => (Key::ResourcesPreloadStart, ResourceAction::StartPreload),
-        Preparing | Downloading | PausedForPlayback => {
-            (Key::ResourcesPreloadCancel, ResourceAction::CancelPreload)
-        }
-        Paused => (Key::ResourcesPreloadResume, ResourceAction::ResumePreload),
-        Failed => (Key::ResourcesPreloadRetry, ResourceAction::ResumePreload),
-        Ready => return None,
-    };
+    if model.phase == ResourcePreloadPhase::Ready {
+        return None;
+    }
+    let key = Key::ReadinessOpen;
+    let action = ResourceAction::OpenReadiness;
     let label = t.text(key);
     let response = ui
         .push_id("resources-preload-action", |ui| {
@@ -223,13 +216,13 @@ impl Studio {
                 // заголовок или пустую строку; оставляем только возможность
                 // повторить неудавшееся получение метаданных.
                 if model.version.is_some() && !model.catalog_ready && !model.loading {
-                    let label = t.text(Key::ResourcesRetryCatalog);
+                    let label = t.text(Key::ReadinessOpen);
                     if controls
                         .add(Button::new(label).wrap())
                         .on_hover_text(label)
                         .clicked()
                     {
-                        actions.push(Action::Resource(ResourceAction::Refresh));
+                        actions.push(Action::Resource(ResourceAction::OpenReadiness));
                     }
                 }
                 let mut query = model.query.to_string();
@@ -272,8 +265,7 @@ impl Studio {
                         && (preload.phase != ResourcePreloadPhase::Idle
                             || model.tab == ResourceTab::Sounds)
                 }) {
-                    if let Some((response, action)) =
-                        resource_preload_controls(controls, preload, t)
+                    if let Some((response, action)) = resource_readiness_link(controls, preload, t)
                         && response.clicked()
                     {
                         actions.push(Action::Resource(action));
@@ -652,19 +644,19 @@ mod tests {
     }
 
     #[test]
-    fn preload_controls_fit_narrow_and_wide_panel_and_keep_distinct_actions() {
+    fn resource_link_routes_nonready_phases_to_one_menu_at_every_panel_width() {
         use ResourcePreloadPhase::{
             Downloading, Failed, Idle, Paused, PausedForPlayback, Preparing, Ready,
         };
         let t = Localization::russian();
         let cases = [
-            (Idle, Some(ResourceAction::StartPreload)),
-            (Preparing, Some(ResourceAction::CancelPreload)),
-            (Downloading, Some(ResourceAction::CancelPreload)),
-            (Paused, Some(ResourceAction::ResumePreload)),
-            (PausedForPlayback, Some(ResourceAction::CancelPreload)),
+            (Idle, Some(ResourceAction::OpenReadiness)),
+            (Preparing, Some(ResourceAction::OpenReadiness)),
+            (Downloading, Some(ResourceAction::OpenReadiness)),
+            (Paused, Some(ResourceAction::OpenReadiness)),
+            (PausedForPlayback, Some(ResourceAction::OpenReadiness)),
             (Ready, None),
-            (Failed, Some(ResourceAction::ResumePreload)),
+            (Failed, Some(ResourceAction::OpenReadiness)),
         ];
         for width in [114., 198., 300.] {
             for (phase, expected) in cases {
@@ -682,7 +674,7 @@ mod tests {
                         Layout::top_down(Align::Min),
                     );
                     let before = panel.cursor().min.y;
-                    let control = resource_preload_controls(&mut panel, &model, t);
+                    let control = resource_readiness_link(&mut panel, &model, t);
                     assert_eq!(control.as_ref().map(|(_, action)| *action), expected);
                     if matches!(phase, Ready) {
                         assert_eq!(panel.cursor().min.y, before, "ready cache reserves no row");

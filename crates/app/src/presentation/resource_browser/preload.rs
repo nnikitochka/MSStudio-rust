@@ -60,12 +60,6 @@ pub(super) struct PreloadState {
 }
 
 impl PreloadState {
-    pub(super) fn hide(&mut self) {
-        if self.permits_missing_play() {
-            self.pause(ResourcePreloadPhase::Paused);
-        }
-    }
-
     pub(super) fn reset_scope(&mut self, available: bool) {
         self.cancel_work();
         self.operation = None;

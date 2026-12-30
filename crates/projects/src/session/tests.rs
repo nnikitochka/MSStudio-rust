@@ -726,6 +726,52 @@ fn settings_position_and_sidebar_are_optional_validated_global_preferences() {
 }
 
 #[test]
+fn process_window_remembers_even_minimum_size_without_weakening_other_windows() {
+    let area = TestArea::new();
+    let repo = SessionRepository::new(area.0.join("process-window"));
+    let kind = DialogWindowKind::Processes;
+    let minimum = kind.size_from_points([300, 100]).unwrap();
+    assert!(kind.size_from_points([299, 100]).is_none());
+    assert!(kind.size_from_points([300, 99]).is_none());
+    assert!(kind.size_from_points([32_769, 100]).is_none());
+    assert!(
+        DialogWindowKind::RunSettings
+            .size_from_points([300, 100])
+            .is_none()
+    );
+
+    let mut state = SessionState::default();
+    let geometry = kind.default_geometry();
+    assert_eq!(geometry.size, minimum);
+    assert_eq!(state.dialog_windows.saved(kind), None);
+    assert!(state.dialog_windows.set(kind, geometry));
+    assert!(!state.dialog_windows.set(kind, geometry));
+    assert!(
+        !state
+            .dialog_windows
+            .set(DialogWindowKind::Projects, geometry)
+    );
+    repo.save(&state).unwrap();
+    assert_eq!(
+        repo.load().unwrap().dialog_windows.saved(kind),
+        Some(geometry)
+    );
+
+    let path = repo.storage_path().join("session.json");
+    let valid: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for invalid in [
+        serde_json::json!({"processes": {"size": [299, 100]}}),
+        serde_json::json!({"run_settings": {"size": [300, 100]}}),
+        serde_json::json!({"processes": {"size": [300, 100], "position": [10001, 0]}}),
+    ] {
+        let mut bad = valid.clone();
+        bad["state"]["dialog_windows"] = invalid;
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(matches!(repo.load(), Err(SessionError::InvalidState)));
+    }
+}
+
+#[test]
 fn full_dialog_geometries_are_global_independent_and_legacy_safe() {
     let area = TestArea::new();
     let repo = SessionRepository::new(area.0.join("dialog-windows"));

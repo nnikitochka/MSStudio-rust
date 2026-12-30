@@ -44,8 +44,10 @@ mod project;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod project_editor_tests;
 mod projects;
+mod reference_icons;
 mod resource_audio;
 mod resource_browser;
+mod resource_readiness;
 mod run_settings;
 mod save;
 mod scroll;
@@ -96,6 +98,7 @@ pub(crate) struct Studio {
     color_preview: editor::color_preview::Runtime,
     resources_runtime: resource_audio::Runtime,
     download_status: download_progress::Status,
+    resource_readiness: resource_readiness::Window,
     color_workbench_font: color_workbench::FontPreview,
     plugin_board_view: std::cell::RefCell<plugin_board::View>,
     completion: editor::completion::CompletionUi,
@@ -324,6 +327,7 @@ impl Studio {
             color_preview: Default::default(),
             resources_runtime: Default::default(),
             download_status: Default::default(),
+            resource_readiness: Default::default(),
             color_workbench_font: Default::default(),
             plugin_board_view: Default::default(),
             completion: Default::default(),
@@ -494,7 +498,10 @@ impl Studio {
                 }
             }
             Effect::DownloadMinecraftFonts(version) => {
-                self.color_preview.download(context, version)
+                self.color_preview.download(context, version);
+                if self.presentation.resource_readiness_open() {
+                    self.color_preview.progress.hide();
+                }
             }
             Effect::ChooseColorPreviewFont(request) => {
                 if !self
@@ -1055,8 +1062,7 @@ impl eframe::App for Studio {
         ui.painter()
             .rect_filled(ui.max_rect(), 0, color(self.palette.window));
         if !self.empty_window {
-            self.workbench(ui);
-            self.download_progress_docked(ui);
+            self.workbench_with_resources(ui);
             self.color_preview.after_frame(ui.ctx());
             #[cfg(target_os = "linux")]
             if let Some(drop) = &mut self.wayland_file_drop {

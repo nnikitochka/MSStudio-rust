@@ -27,6 +27,7 @@ pub(super) struct CacheStatus {
     cancel: Option<Arc<AtomicBool>>,
     snapshot: Option<SoundCacheSnapshot>,
     dirty: bool,
+    failed: bool,
 }
 
 impl CacheStatus {
@@ -37,9 +38,14 @@ impl CacheStatus {
         self.request = None;
         self.snapshot = None;
         self.dirty = true;
+        self.failed = false;
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed
     }
 
     pub(super) fn checking(&self) -> bool {
@@ -79,6 +85,7 @@ impl CacheStatus {
 
     pub(super) fn complete(&mut self, snapshot: Option<SoundCacheSnapshot>) {
         self.cancel = None;
+        self.failed = snapshot.is_none();
         self.snapshot = snapshot;
         self.dirty = false;
     }

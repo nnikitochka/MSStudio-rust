@@ -797,6 +797,18 @@ impl Studio {
         let painter = ui.painter().with_clip_rect(rect);
         let y = rect.center().y;
         let mut right = rect.right() - 8.;
+        if self.presentation.resource_readiness_available() {
+            let at = Rect::from_min_size(pos2(right - 24., y - 11.), vec2(24., 22.));
+            if self.resource_readiness_button(ui, at) {
+                let action = if self.presentation.resource_readiness_open() {
+                    crate::presentation::ResourceAction::CloseReadiness
+                } else {
+                    crate::presentation::ResourceAction::OpenReadiness
+                };
+                actions.push(Action::Resource(action));
+            }
+            right -= 28.;
+        }
 
         // Индикатор автосохранения открывает повторную попытку только после ошибки.
         let hit = Rect::from_min_size(pos2(right - 22., y - 11.), vec2(22., 22.));
@@ -1237,21 +1249,7 @@ fn breadcrumb_separator(painter: &eframe::egui::Painter, left: f32, y: f32, pale
 }
 
 fn single_line(painter: &eframe::egui::Painter, rect: Rect, value: &str, size: f32, rgb: u32) {
-    if !rect.is_positive() {
-        return;
-    }
-    let mut job = eframe::egui::text::LayoutJob::simple(
-        value.to_owned(),
-        eframe::egui::FontId::proportional(size),
-        color(rgb),
-        rect.width(),
-    );
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let painter = painter.with_clip_rect(rect);
-    let galley = painter.layout_job(job);
-    let origin = rect.left_center() - vec2(0., galley.size().y / 2.);
-    painter.galley(origin, galley, color(rgb));
+    super::widgets::single_line(painter, rect, value, size, rgb, eframe::egui::Align::Min);
 }
 
 fn root_chip_text(ui: &Ui, rect: Rect, value: &str, rgb: u32) {

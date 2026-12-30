@@ -8,10 +8,7 @@ use super::{
 };
 use crate::{
     localization::{Key, Localization},
-    presentation::{
-        ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage,
-        display_native_path,
-    },
+    presentation::{SettingsAction, SettingsModel, SettingsPage, display_native_path},
     theme::{Palette, metrics},
 };
 use eframe::egui::{
@@ -362,38 +359,9 @@ fn color_preview_page(
                     t.text(Key::SettingsColorFontVersion)
                         .replace("{version}", version),
                 );
-                let (status_key, can_download) = match model.minecraft_font_status {
-                    ColorPreviewResourceStatus::Missing => (Key::SettingsColorFontMissing, true),
-                    ColorPreviewResourceStatus::Loading => (Key::SettingsColorFontLoading, false),
-                    ColorPreviewResourceStatus::Cached => (Key::SettingsColorFontCached, true),
-                    ColorPreviewResourceStatus::NeedsUpgrade => {
-                        (Key::SettingsColorFontNeedsUpgrade, true)
-                    }
-                    ColorPreviewResourceStatus::Ready => (Key::SettingsColorFontReady, false),
-                    ColorPreviewResourceStatus::Partial => {
-                        (Key::SettingsColorFontReadyPartial, false)
-                    }
-                    ColorPreviewResourceStatus::Failed => (Key::SettingsColorFontFailed, true),
-                };
-                ui.weak(t.text(status_key));
-                let download_key =
-                    if model.minecraft_font_status == ColorPreviewResourceStatus::Cached {
-                        Key::SettingsColorFontVerify
-                    } else {
-                        Key::SettingsColorFontDownload
-                    };
-                let download = ui.add_enabled(
-                    can_download,
-                    modal_action::dialog_button(t.text(download_key)),
-                );
-                #[cfg(test)]
-                super::test_support::ui_lab::observe::scroll_response(
-                    ui,
-                    "settings.color-preview.download",
-                    &download,
-                );
+                let download = ui.button(t.text(Key::ReadinessOpen));
                 if download.clicked() {
-                    actions.push(SettingsAction::DownloadMinecraftFonts);
+                    actions.push(SettingsAction::OpenResourceReadiness);
                 }
                 if progress.has_version(version)
                     && ui

@@ -78,24 +78,50 @@ impl Presentation {
         }
     }
 
+    /// Состав потребителей влияет на обратный поиск, но не на уже
+    /// проверенные ссылки этого документа. Старый worker не может вернуть
+    /// прежние адреса использований даже до запуска следующего запроса.
+    fn refresh_hocon_usages(&mut self) {
+        let Some(active) = self.hocon_active.as_deref_mut() else {
+            return;
+        };
+        active.cancel.store(true, Ordering::Relaxed);
+        active.inventory_revision = self
+            .workspace
+            .hocon_inventory_revision(active.scope.binding.id());
+        self.workspace.remove_hocon_usages(active.file);
+    }
+
     pub(crate) fn hocon_files_changed(&mut self, scope: &WatchScope, paths: Option<&[PathBuf]>) {
         let Some(active) = self.hocon_active.as_deref() else {
             return;
         };
-        if active.scope == *scope
-            && paths.is_none_or(|paths| {
-                paths.iter().any(|path| {
-                    DiskKind::from_path(path) == DiskKind::Hocon
-                        || self.workspace.hocon_depends_on(active.file, path)
-                })
-            })
+        if active.scope != *scope {
+            return;
+        }
+        let Some(paths) = paths else {
+            self.invalidate_hocon_reference(active.file);
+            return;
+        };
+        if paths
+            .iter()
+            .any(|path| self.workspace.hocon_depends_on(active.file, path))
         {
             self.invalidate_hocon_reference(active.file);
+        } else if paths
+            .iter()
+            .any(|path| DiskKind::from_path(path) == DiskKind::Hocon)
+        {
+            self.refresh_hocon_usages();
         }
     }
 
     pub(crate) fn take_hocon_request(&mut self) -> Option<Request> {
-        if self.hocon_active.is_some() {
+        if self
+            .hocon_active
+            .as_ref()
+            .is_some_and(|active| !active.cancel.load(Ordering::Relaxed))
+        {
             return None;
         }
         let file = self.workspace.active_file()?;
@@ -239,28 +265,36 @@ impl Presentation {
         else {
             return;
         };
-        if source.root_id() == active.scope.binding.id()
-            && (active.file == file
-                || DiskKind::from_path(source.relative_path()) == DiskKind::Hocon
-                || self
-                    .workspace
-                    .hocon_depends_on(active.file, source.relative_path()))
+        if source.root_id() != active.scope.binding.id() {
+            return;
+        }
+        if active.file == file
+            || self
+                .workspace
+                .hocon_depends_on(active.file, source.relative_path())
         {
             self.invalidate_hocon_reference(active.file);
+        } else if DiskKind::from_path(source.relative_path()) == DiskKind::Hocon {
+            self.refresh_hocon_usages();
         }
     }
 }
 
 impl Presentation {
     pub(crate) fn hocon_index_completed(&mut self, scope: &WatchScope) {
-        if let Some(active) = self.hocon_active.as_deref()
-            && active.scope == *scope
-            && self
-                .workspace
-                .document(active.file)
-                .is_some_and(|doc| doc.has_hocon_declarations())
+        let Some(active) = self.hocon_active.as_deref() else {
+            return;
+        };
+        if active.scope == *scope
+            && let Some(document) = self.workspace.document(active.file)
         {
-            self.invalidate_hocon_reference(active.file);
+            if document.hocon_forward_incomplete() {
+                // На первом проходе мог исчерпаться бюджет; готовый индекс
+                // позволяет повторить прямой поиск, не доверяя частичному графу.
+                self.invalidate_hocon_reference(active.file);
+            } else if document.has_hocon_declarations() {
+                self.refresh_hocon_usages();
+            }
         }
     }
 

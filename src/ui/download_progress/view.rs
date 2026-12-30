@@ -37,7 +37,7 @@ pub(super) enum TaskDetail {
 
 #[derive(Clone, Copy)]
 pub(super) enum Cancel {
-    Font,
+    Font(u64),
     Resource(ResourceAction),
     Storage(u64),
 }
@@ -54,7 +54,7 @@ pub(super) struct Task<'a> {
 impl Task<'_> {
     pub fn widget_id(self) -> (&'static str, u64) {
         match self.detail {
-            TaskDetail::Font(_) => ("font", 0),
+            TaskDetail::Font(snapshot) => ("font", snapshot.operation),
             TaskDetail::Catalog(operation) => ("resource-catalog", operation),
             TaskDetail::Cache => ("resource-cache", 0),
             TaskDetail::Preload(operation, _, _) => ("resource-preload", operation),
@@ -78,7 +78,7 @@ impl Task<'_> {
     pub fn cancel(self) -> Option<Cancel> {
         match self.detail {
             TaskDetail::Font(snapshot) if snapshot.outcome == Outcome::Running => {
-                Some(Cancel::Font)
+                Some(Cancel::Font(snapshot.operation))
             }
             TaskDetail::Storage(model) if !model.cancelling => {
                 Some(Cancel::Storage(model.operation))
@@ -199,7 +199,11 @@ fn preload_caption(phase: ResourcePreloadPhase) -> Key {
 #[derive(Default)]
 pub(in crate::ui) struct Status {
     docked: Cell<bool>,
-    acknowledged_preload: Cell<Option<u64>>,
+    order: Cell<[Option<(&'static str, u64)>; 5]>,
+    pub(super) keyboard: Cell<bool>,
+    pub(super) focus_on_open: Cell<bool>,
+    pub(super) bounds: Cell<Option<eframe::egui::Rect>>,
+    pub(super) initial: Cell<Option<eframe::egui::Rect>>,
 }
 
 impl Status {
@@ -209,14 +213,30 @@ impl Status {
 
     pub(super) fn open(&self) {
         self.docked.set(true);
+        self.keyboard.set(true);
+        self.focus_on_open.set(true);
     }
 
     pub(in crate::ui) fn close(&self) {
         self.docked.set(false);
+        self.keyboard.set(false);
+        self.focus_on_open.set(false);
+        self.initial.set(None);
     }
 
-    pub(super) fn acknowledge(&self, operation: u64) {
-        self.acknowledged_preload.set(Some(operation));
+    /// Новый процесс в конце, старые сохраняют место, независимо от типа
+    /// источника. Храним только пять коротких идентификаторов, а не задачи.
+    pub(super) fn ordered<'a>(&self, mut tasks: [Option<Task<'a>>; 5]) -> [Option<Task<'a>>; 5] {
+        let old_order = self.order.get();
+        tasks.sort_by_key(|task| match task {
+            Some(t) => old_order
+                .iter()
+                .position(|id| *id == Some(t.widget_id()))
+                .unwrap_or(5),
+            None => 6,
+        });
+        self.order.set(tasks.map(|t| t.map(Task::widget_id)));
+        tasks
     }
 
     pub(super) fn resources<'a>(
@@ -251,9 +271,11 @@ impl Status {
                 title: Key::ResourcesProgressPreload,
                 caption: preload_caption(preload.phase),
                 bar: preload_bar(preload),
-                detail: TaskDetail::Preload(operation, preload, model.browser_visible),
+                detail: TaskDetail::Preload(operation, preload, model.controls_visible),
             };
-            (task.active() || self.acknowledged_preload.get() != Some(operation)).then_some(task)
+            (task.active()
+                || (preload.phase == ResourcePreloadPhase::Paused && task.resume().is_some()))
+            .then_some(task)
         });
         [catalog, cache, preload]
     }
@@ -282,7 +304,7 @@ mod tests {
                     error: None,
                 },
             )),
-            browser_visible: true,
+            controls_visible: true,
         }
     }
 
@@ -302,17 +324,32 @@ mod tests {
             bulk.cancel(),
             Some(Cancel::Resource(ResourceAction::CancelPreloadOperation(11)))
         ));
-        status.acknowledge(11);
+
         assert!(
             status.resources(Some(resource(ResourcePreloadPhase::Downloading, 11)))[2].is_some()
         );
         assert!(status.resources(Some(resource(ResourcePreloadPhase::Ready, 11)))[2].is_none());
-        let failed = status.resources(Some(resource(ResourcePreloadPhase::Failed, 12)))[2].unwrap();
+        assert!(status.resources(Some(resource(ResourcePreloadPhase::Failed, 12)))[2].is_none());
+        let failed = status.resources(Some(resource(ResourcePreloadPhase::Paused, 12)))[2].unwrap();
         assert!(failed.cancel().is_none());
         assert!(matches!(
             failed.resume(),
             Some((_, ResourceAction::ResumePreloadOperation(12)))
         ));
         assert_eq!(failed.bar.fraction, Some(0.75));
+    }
+    #[test]
+    fn tasks_keep_arrival_order_not_provider_priority() {
+        let status = Status::default();
+        let [catalog, cache, bulk] =
+            status.resources(Some(resource(ResourcePreloadPhase::Downloading, 11)));
+        let first = status.ordered([None, None, None, bulk, None]);
+        assert_eq!(first[0].unwrap().widget_id(), ("resource-preload", 11));
+        let next = status.ordered([None, catalog, cache, bulk, None]);
+        assert_eq!(next[0].unwrap().widget_id(), ("resource-preload", 11));
+        assert_eq!(next[1].unwrap().widget_id(), ("resource-catalog", 3));
+        assert!(status.ordered([None; 5]).iter().all(Option::is_none));
+        let order = status.ordered([None, catalog, None, bulk, None]);
+        assert_eq!(order[0].unwrap().widget_id(), ("resource-catalog", 3));
     }
 }

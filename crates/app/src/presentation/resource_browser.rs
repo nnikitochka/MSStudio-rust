@@ -21,6 +21,7 @@ pub use crate::domain::session::ResourceTab;
 mod cache_status;
 mod groups;
 mod preload;
+mod readiness;
 use cache_status::CacheStatus;
 pub use cache_status::ResourceCacheRequest;
 use groups::ResourceGroups;
@@ -28,6 +29,7 @@ pub use groups::ResourceListRow;
 use msstudio_projects::resource_browser::{SoundCacheSnapshot, SoundPreloadProgress};
 use preload::PreloadState;
 pub use preload::{ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest};
+pub use readiness::{ResourcePart, ResourceReadiness, ResourceReadinessModel};
 
 /// Ошибки транспорта остаются различимы и в панели, и в уведомлениях.
 pub fn resource_error_key(error: SoundError) -> Option<Key> {
@@ -54,6 +56,9 @@ pub struct ResourceHandle {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ResourceAction {
+    OpenReadiness,
+    CloseReadiness,
+    ManageReadiness(u64, ResourcePart),
     Tab(ResourceTab),
     Refresh,
     CancelCatalogOperation(u64),
@@ -131,7 +136,7 @@ pub struct ResourceProgressModel<'a> {
     pub catalog_operation: Option<u64>,
     pub cache_checking: bool,
     pub preload: Option<(u64, ResourcePreloadModel)>,
-    pub browser_visible: bool,
+    pub controls_visible: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,6 +191,9 @@ pub(super) struct ResourcesState {
     catalog_version: Option<Arc<str>>,
     pending_catalog_error: Option<Key>,
     browser_visible: bool,
+    readiness_visible: bool,
+    scope_revision: u64,
+    catalog_error: Option<Key>,
     tab: ResourceTab,
     favorites: Vec<String>,
     query: Arc<str>,
@@ -215,6 +223,9 @@ impl Default for ResourcesState {
             catalog_version: None,
             pending_catalog_error: None,
             browser_visible: false,
+            readiness_visible: false,
+            scope_revision: 0,
+            catalog_error: None,
             tab: ResourceTab::Sounds,
             favorites: Vec::new(),
             query: Arc::from(""),
@@ -261,6 +272,7 @@ impl ResourcesState {
             return false;
         }
         self.cancel_catalog();
+        self.catalog_error = None;
         self.notice = Some(Key::ResourcesCatalogCancelled);
         true
     }
@@ -301,11 +313,10 @@ impl ResourcesState {
             return;
         }
         self.browser_visible = visible;
-        self.cache_status.invalidate();
         if !visible {
             // Скрытие панели не прерывает общий версионный каталог.
             self.stop();
-            self.preload.hide();
+            self.resume_after_playback();
             self.selected = None;
             self.expanded.clear();
             self.reproject();
@@ -313,6 +324,7 @@ impl ResourcesState {
     }
 
     fn change_scope(&mut self, scope: Option<Scope>, keep_metadata: bool) {
+        self.scope_revision = self.scope_revision.wrapping_add(1);
         self.stop();
         self.preload.reset_scope(scope.is_some());
         self.cache_status.invalidate();
@@ -356,6 +368,7 @@ impl ResourcesState {
             cancel,
         });
         self.loading = true;
+        self.catalog_error = None;
         self.notice = None;
         self.pending_catalog_error = None;
     }
@@ -363,9 +376,6 @@ impl ResourcesState {
     /// Только явная кнопка пользователя либо возобновление ею ранее
     /// разрешённой очереди после приоритетного Play.
     fn begin_preload(&mut self) -> bool {
-        if !self.browser_visible {
-            return false;
-        }
         let Some(scope) = self.scope.clone() else {
             return false;
         };
@@ -604,6 +614,9 @@ impl Presentation {
     /// Вызывается до публикации результатов. Стабильный кадр не выделяет
     /// память, закрытие/смена binding отменяют оба рода работ.
     pub fn sync_resources_scope(&mut self) {
+        if !self.resource_readiness_available() {
+            self.resources.readiness_visible = false;
+        }
         let next = self.resource_scope_ref();
         let unchanged = match (&self.resources.scope, next) {
             (None, None) => true,
@@ -652,7 +665,7 @@ impl Presentation {
             catalog_operation: state.loading.then_some(state.catalog_serial),
             cache_checking: state.cache_status.checking(),
             preload,
-            browser_visible: state.browser_visible,
+            controls_visible: state.browser_visible || state.readiness_visible,
         })
     }
 
@@ -720,9 +733,10 @@ impl Presentation {
                 Effect::None
             };
         }
-        if !self.panel_visible(PanelId::Resources) {
-            return Effect::None;
+        if let Some(result) = self.dispatch_readiness(action) {
+            return result;
         }
+        let browser_visible = self.panel_visible(PanelId::Resources);
         let state = &mut self.resources;
         // Команды общей строки состояния адресованы конкретной операции и
         // не отбирают фокус редактора у пользователя.
@@ -744,6 +758,9 @@ impl Presentation {
                 return Effect::None;
             }
             _ => {}
+        }
+        if !browser_visible {
+            return Effect::None;
         }
         match action {
             ResourceAction::Tab(tab) => {
@@ -885,6 +902,7 @@ impl Presentation {
                     Err(error) => resource_error_key(error),
                     _ => Some(Key::ResourcesErrorIntegrity),
                 };
+                state.catalog_error = error;
                 state.notice = error;
                 if let Some(error) = error {
                     if state
@@ -905,7 +923,7 @@ impl Presentation {
     /// готовых OGG только при видимой панели, не при анализе сборки.
     pub fn ensure_resource_cache_inspection(&mut self) {
         let state = &mut self.resources;
-        if !state.browser_visible
+        if !(state.browser_visible || state.readiness_visible)
             || state.preload.permits_missing_play()
             || !state.cache_status.needs_inspection()
         {
@@ -923,11 +941,9 @@ impl Presentation {
     }
 
     pub fn resource_cache_current(&self, request: &ResourceCacheRequest) -> bool {
-        self.resources.browser_visible
-            && self
-                .resources
-                .cache_status
-                .current(self.resources.scope.as_ref(), request)
+        self.resources
+            .cache_status
+            .current(self.resources.scope.as_ref(), request)
     }
 
     pub fn complete_resource_cache(
@@ -1130,7 +1146,7 @@ mod tests {
         presentation.resources.change_scope(Some(a), true);
         let metadata = presentation.take_resource_catalog_request().unwrap();
         let status = presentation.resource_progress_model().unwrap();
-        assert!(!status.browser_visible);
+        assert!(!status.controls_visible);
         assert_eq!(status.catalog_operation, Some(metadata.serial));
         assert!(
             !presentation
@@ -1198,6 +1214,66 @@ mod tests {
                 .0,
             operation
         );
+    }
+
+    #[test]
+    fn readiness_inspects_selected_scope_once_without_browser_or_network_and_rejects_stale_results()
+    {
+        use msstudio_projects::resource_browser::SoundRepository;
+        let (area, a, b) = scopes();
+        let mut p = Presentation::new(crate::localization::Localization::russian());
+        p.resources.change_scope(Some(a), true);
+        let cat = p.take_resource_catalog_request().unwrap();
+        p.complete_resource_catalog(&cat, Ok(Some(fixture_catalog("26.2"))));
+        p.set_color_preview_resource(
+            Some("26.2"),
+            crate::presentation::ColorPreviewResourceStatus::NeedsUpgrade,
+        );
+        assert_eq!(
+            p.resource_readiness_model().rows[0],
+            (ResourcePart::Font, ResourceReadiness::NeedsUpgrade, true)
+        );
+        let sounds = |state: &Presentation| state.resource_readiness_model().rows[2];
+        assert!(!p.resources.browser_visible);
+        assert_eq!(
+            sounds(&p),
+            (ResourcePart::Sounds, ResourceReadiness::Unknown, false)
+        );
+        p.ensure_resource_cache_inspection();
+        assert!(p.take_resource_cache_request().is_none());
+        p.resources.readiness_visible = true;
+        p.ensure_resource_cache_inspection();
+        let inspect = p.take_resource_cache_request().unwrap();
+        assert_eq!(sounds(&p).1, ResourceReadiness::Checking);
+        p.resources.readiness_visible = false;
+        assert!(p.resource_cache_current(&inspect));
+        let disk = SoundRepository::new(area.0.join("readiness-synthetic"));
+        let empty = disk
+            .inspect_cache(inspect.catalog(), &inspect.cancel)
+            .unwrap();
+        p.complete_resource_cache(&inspect, Ok(empty));
+        assert_eq!(
+            sounds(&p),
+            (ResourcePart::Sounds, ResourceReadiness::Missing, true)
+        );
+        p.resources.readiness_visible = true;
+        p.ensure_resource_cache_inspection();
+        assert!(p.take_resource_cache_request().is_none());
+        assert!(p.take_resource_preload_request().is_none());
+        assert!(p.resources.begin_preload());
+        let job = p.take_resource_preload_request().unwrap();
+        p.resources.set_browser_visible(true);
+        p.resources.set_browser_visible(false);
+        p.resources.readiness_visible = false;
+        assert!(p.resource_preload_current(&job));
+        let rev = p.resource_readiness_model().revision;
+        p.resources.change_scope(Some(b), true);
+        assert_ne!(p.resource_readiness_model().revision, rev);
+        assert!(!p.resource_preload_current(&job));
+        assert!(!p.resource_cache_current(&inspect));
+        assert!(job.cancel.load(Ordering::Acquire));
+        p.complete_resource_preload(&job, Ok(()));
+        assert_eq!(sounds(&p).1, ResourceReadiness::Unknown);
     }
 
     #[test]
@@ -1304,8 +1380,26 @@ mod tests {
 
     #[test]
     fn missing_play_before_explicit_button_cannot_fetch_and_cached_play_does_not_pause() {
-        let (_area, a, _) = scopes();
+        let (area, a, _) = scopes();
         let mut presentation = Presentation::new(crate::localization::Localization::russian());
+        let project = ProjectRepository::new(area.0.join("catalog"))
+            .open(&a.project)
+            .unwrap();
+        let server = &project.roots()[0];
+        let mut workspace = crate::workspace::Workspace::for_project(&project);
+        workspace.append_root(
+            server,
+            Ok(Some(&project.scan_root(&server.id()).unwrap())),
+            false,
+        );
+        presentation.open_project_manager();
+        presentation.complete_project(super::super::ProjectCompletion::Listed(Ok(vec![
+            project.clone(),
+        ])));
+        presentation.dispatch_project(super::super::ProjectAction::Open(project.id()));
+        presentation.complete_project(super::super::ProjectCompletion::Opened(Ok((
+            project, workspace,
+        ))));
         presentation.resources.change_scope(Some(a), true);
         presentation.resources.set_browser_visible(true);
         let open = presentation.take_resource_catalog_request().unwrap();
@@ -1353,7 +1447,26 @@ mod tests {
         let another = presentation.take_resource_play_request().unwrap();
         assert!(presentation.resource_needs_priority(&another));
         assert!(resumed.cancel.load(Ordering::Acquire));
-        assert!(presentation.resources.cancel_preload_by_user());
+        presentation.dispatch_readiness(ResourceAction::OpenReadiness);
+        let model = presentation.resource_readiness_model();
+        assert_eq!(
+            model.rows[2],
+            (
+                ResourcePart::Sounds,
+                ResourceReadiness::WaitingForPlayback,
+                true
+            )
+        );
+        let action = ResourceAction::ManageReadiness(model.revision, ResourcePart::Sounds);
+        assert!(matches!(
+            presentation.dispatch_readiness(action),
+            Some(Effect::Changed)
+        ));
+        assert!(another.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            presentation.resource_readiness_model().rows[2].1,
+            ResourceReadiness::Paused
+        );
         assert!(!presentation.resource_priority_current(&another));
         presentation.resource_finished(&another, None);
         assert_eq!(

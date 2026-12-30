@@ -103,6 +103,7 @@ pub struct SettingsModel<'a> {
 }
 
 pub enum SettingsAction {
+    OpenResourceReadiness,
     WindowGeometry {
         size: SettingsWindowSize,
         position: SettingsWindowPosition,
@@ -231,6 +232,11 @@ fn keymap_result(dialog: &mut Dialog, result: Result<bool, KeymapIssue>) -> Effe
 }
 
 impl Presentation {
+    pub(super) fn font_resource_status(&self, version: &str) -> Option<ColorPreviewResourceStatus> {
+        (self.settings.resource.version.as_deref() == Some(version))
+            .then_some(self.settings.resource.status)
+    }
+
     pub fn keymap(&self) -> &Keymap {
         &self.settings.keymap
     }
@@ -405,6 +411,9 @@ impl Presentation {
     pub fn dispatch_settings(&mut self, action: SettingsAction) -> Effect {
         if self.settings.dialog.is_none() {
             return Effect::None;
+        }
+        if matches!(action, SettingsAction::OpenResourceReadiness) {
+            return self.dispatch_resource(super::ResourceAction::OpenReadiness);
         }
         if let Some(effect) = self.dispatch_storage(&action) {
             return effect;
@@ -624,6 +633,7 @@ impl Presentation {
                 dialog.custom_font_error = false;
                 Effect::ChooseColorPreviewFont(request)
             }
+            SettingsAction::OpenResourceReadiness => Effect::None,
             SettingsAction::DownloadMinecraftFonts => {
                 let resource = &mut self.settings.resource;
                 if dialog.color_draft.font != ColorPreviewFont::Minecraft

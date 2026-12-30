@@ -154,6 +154,7 @@ impl PartialEq for HoconDocumentPin {
 pub(super) struct Projection {
     previous: PreviewMetadata,
     versions: HoconVersions,
+    complete: bool,
 }
 
 impl Projection {
@@ -291,6 +292,20 @@ impl PreviewText {
         matches!(self.analysis(), Some(SyntaxAnalysis::Hocon(hocon)) if hocon.has_declarations())
     }
 
+    pub(crate) fn needs_hocon_forward_graph(&self) -> bool {
+        self.metadata.exact_hocon().is_some_and(|snapshot| {
+            snapshot.hocon_graph.is_none()
+                && matches!(&snapshot.analysis, SyntaxAnalysis::Hocon(hocon) if hocon.needs_graph())
+        })
+    }
+
+    pub(crate) fn hocon_forward_incomplete(&self) -> bool {
+        self.metadata
+            .exact_hocon()
+            .and_then(|snapshot| snapshot.hocon_graph.as_ref())
+            .is_some_and(|graph| !graph.complete)
+    }
+
     pub(crate) fn hocon_dependency_version(&self, path: &Path) -> Option<HoconDependencyVersion> {
         self.metadata
             .exact_hocon()?
@@ -307,6 +322,13 @@ impl PreviewText {
         versions: HoconVersions,
     ) -> Self {
         if let Some(analysis) = analysis {
+            use crate::domain::hocon::HoconDiagnosticKind;
+            let complete = !analysis.diagnostics.iter().any(|d| {
+                matches!(
+                    d.kind,
+                    HoconDiagnosticKind::ResourceLimit | HoconDiagnosticKind::Unavailable
+                )
+            });
             let mut previous = self.metadata.clone();
             // При откате графа возвращаются синтаксические метаданные.
             // Подписи храним в одном месте, а не в основании проекции.
@@ -316,7 +338,11 @@ impl PreviewText {
             if let Some(AnalysisSnapshot::Authoritative(snapshot)) = &mut self.metadata.analysis {
                 Arc::get_mut(snapshot)
                     .expect("new syntax snapshot")
-                    .hocon_graph = Some(Box::new(Projection { previous, versions }));
+                    .hocon_graph = Some(Box::new(Projection {
+                    previous,
+                    versions,
+                    complete,
+                }));
             }
         }
         self
@@ -356,7 +382,11 @@ impl Workspace {
             return false;
         };
         // Неизвестный состав графа: во время первичного чтения не пропустить изменение.
-        if snapshot.hocon_graph.is_none() {
+        if snapshot
+            .hocon_graph
+            .as_ref()
+            .is_none_or(|graph| !graph.complete)
+        {
             return true;
         }
         let SyntaxAnalysis::Hocon(analysis) = &snapshot.analysis else {
@@ -379,13 +409,27 @@ impl Workspace {
     }
 
     pub(crate) fn remove_hocon_graph(&mut self, id: FileId, keep_labels: bool) {
+        let previous = self
+            .editor_metadata(id)
+            .and_then(PreviewMetadata::exact_hocon)
+            .and_then(|snapshot| snapshot.hocon_graph.as_ref())
+            .map(|graph| graph.previous.clone());
+        self.invalidate_hocon_usages(id, previous, keep_labels);
+    }
+
+    pub(crate) fn remove_hocon_usages(&mut self, id: FileId) {
+        self.invalidate_hocon_usages(id, None, true);
+    }
+
+    fn invalidate_hocon_usages(
+        &mut self,
+        id: FileId,
+        previous: Option<PreviewMetadata>,
+        keep_labels: bool,
+    ) {
         let Some(metadata) = self.editor_metadata(id) else {
             return;
         };
-        let previous = metadata
-            .exact_hocon()
-            .and_then(|snapshot| snapshot.hocon_graph.as_ref())
-            .map(|graph| graph.previous.clone());
         if previous.is_some()
             || metadata.hocon_usage_lenses.is_some()
             || (!keep_labels && metadata.pending_hocon_usage_labels.is_some())
