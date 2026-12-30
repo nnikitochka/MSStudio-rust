@@ -696,10 +696,10 @@ fn lookup_navigation_preserves_viewport_and_wraps_with_two_row_padding() {
 }
 
 #[test]
-fn hocon_automatic_lookup_keeps_latest_revision_and_recovers_hidden_prefix_without_io() {
-    let source = "alpha=1\nserver { port=2 }\nref=${}\n";
+fn hocon_lookup_requires_explicit_completion_and_keeps_only_requested_revision() {
+    let source = "alpha=1\nserver { port=2, pool=3 }\nref=\n";
     let mut fixture = EditingFixture::for_file("root.conf", source);
-    fixture.state.dispatch(Action::SetCaret(fixture.file, 3, 7));
+    fixture.state.dispatch(Action::SetCaret(fixture.file, 3, 5));
     let ctx = Context::default();
     let mut studio = Studio::with_state(
         &ctx,
@@ -724,50 +724,105 @@ fn hocon_automatic_lookup_keeps_latest_revision_and_recovers_hidden_prefix_witho
         )
         .drop_without_applying_deltas();
     };
-    let key = |key| Event::Key {
+    let key = |key, modifiers| Event::Key {
         key,
         physical_key: None,
         pressed: true,
         repeat: false,
-        modifiers: Modifiers::NONE,
+        modifiers,
+    };
+    let apply_type = |studio: &mut Studio, text: &str| {
+        let (mut batch, editable) = studio.presentation.editor_input_target().unwrap();
+        assert!(editable);
+        batch.commands = vec![EditorInput::Type(text.into())];
+        assert!(studio.apply_editor_batch(&ctx, batch));
+    };
+    let document_text = |studio: &Studio| {
+        studio
+            .presentation
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .text
+            .to_string()
+    };
+    let no_lookup = |studio: &Studio| {
+        assert!(studio.completion.popup.is_none());
+        assert!(studio.completion.requested.is_none());
+        assert!(!studio.project_io.completion_pending());
+    };
+    let explicit = |studio: &mut Studio| {
+        // Штатное настраиваемое действие Complete, здесь сочетание по умолчанию.
+        frame(studio, vec![key(Key::Space, Modifiers::CTRL)]);
+    };
+    let take_popup = |studio: &mut Studio| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while studio.completion.popup.is_none() {
+            studio.poll_completion(&ctx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "явный lookup не опубликован"
+            );
+            std::thread::yield_now();
+        }
+        frame(studio, vec![]);
     };
     for _ in 0..4 {
         frame(&mut studio, vec![]);
     }
-    frame(&mut studio, vec![Event::Text("s".into())]);
-    assert!(studio.project_io.completion_pending());
-    // Не выдаём результат прошлого запроса до второго ввода; даже если
-    // работник успел закончиться, UI ещё не получил его из канала.
-    frame(&mut studio, vec![Event::Text("e".into())]);
-    assert!(studio.completion.queued_automatic);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while studio.completion.popup.is_none() {
-        studio.poll_completion(&ctx);
-        assert!(
-            std::time::Instant::now() < deadline,
-            "lookup нового префикса не опубликован"
-        );
-        std::thread::yield_now();
+    for text in ["$", "{", "?", "s"] {
+        apply_type(&mut studio, text);
+        no_lookup(&studio);
     }
+    assert!(document_text(&studio).contains("ref=${?s"));
     frame(&mut studio, vec![]);
+    explicit(&mut studio);
+    assert!(studio.project_io.completion_pending());
+    // Ввод при незавершённом запросе не создаёт новый. Только повторное
+    // явное действие для новой ревизии запоминает последнего адресата.
+    apply_type(&mut studio, "e");
+    assert!(document_text(&studio).contains("ref=${?se"));
+    assert!(!studio.completion.queued_manual);
+    frame(&mut studio, vec![]);
+    explicit(&mut studio);
+    assert!(studio.completion.queued_manual);
+    take_popup(&mut studio);
     let popup = studio.completion.popup.as_ref().unwrap();
     assert_eq!(popup.items.prefix, "se");
     assert_eq!(popup.matches.len(), 1);
     assert_eq!(popup.items.candidates[popup.matches[0]].name, "server");
     assert!(popup.rect.is_some());
-    frame(&mut studio, vec![Event::Text("z".into())]);
-    let popup = studio.completion.popup.as_ref().unwrap();
-    assert_eq!(popup.items.prefix, "sez");
-    assert!(popup.matches.is_empty() && popup.rect.is_none());
+    apply_type(&mut studio, "r");
+    assert_eq!(
+        studio.completion.popup.as_ref().unwrap().items.prefix,
+        "ser"
+    );
     assert!(!studio.project_io.completion_pending());
-    frame(&mut studio, vec![key(Key::Backspace)]);
-    let popup = studio.completion.popup.as_ref().unwrap();
-    assert_eq!(popup.items.prefix, "se");
-    assert_eq!(popup.matches.len(), 1);
-    assert!(popup.rect.is_some());
-    assert!(!studio.project_io.completion_pending());
-    frame(&mut studio, vec![key(Key::Escape)]);
     frame(&mut studio, vec![]);
-    assert!(studio.completion.popup.is_none());
-    assert!(studio.completion.requested.is_none());
+    frame(&mut studio, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(document_text(&studio).contains("ref=${?server"));
+    no_lookup(&studio);
+    apply_type(&mut studio, ".");
+    no_lookup(&studio);
+    assert!(document_text(&studio).contains("ref=${?server."));
+    frame(&mut studio, vec![]);
+    explicit(&mut studio);
+    take_popup(&mut studio);
+    assert_eq!(studio.completion.popup.as_ref().unwrap().matches.len(), 2);
+    apply_type(&mut studio, "por");
+    assert_eq!(studio.completion.popup.as_ref().unwrap().matches.len(), 1);
+    assert!(!studio.project_io.completion_pending());
+    frame(&mut studio, vec![]);
+    frame(&mut studio, vec![key(Key::Escape, Modifiers::NONE)]);
+    no_lookup(&studio);
+    apply_type(&mut studio, "t");
+    no_lookup(&studio);
+    frame(&mut studio, vec![]);
+    explicit(&mut studio);
+    take_popup(&mut studio);
+    frame(&mut studio, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert!(document_text(&studio).contains("ref=${?server.port"));
+    no_lookup(&studio);
 }

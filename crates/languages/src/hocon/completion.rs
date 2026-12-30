@@ -17,7 +17,7 @@ pub(super) struct Context {
     close_at: Option<usize>,
 }
 
-/// Дешёвый допуск события ввода, не доказательство грамматики. Полный
+/// Дешёвый допуск явного запроса lookup, не доказательство грамматики. Полный
 /// лексический/семантический разбор выполняется один раз в потоке lookup.
 pub fn substitution_trigger(source: &str, caret: usize) -> bool {
     let Some(before) = source.get(..caret) else {
