@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn multiline_conditions_and_blocks_do_not_cascade_errors() {
-        let text = "on join:\n  if:\n    player has permission \"sample\"\n  then:\n    send \"ok\"\n  else:\n    stop\n  ###\n  if method \"a#b\" exists:\n  mixed block comment\n  ###\n  if method \"a#b\" exists:\n    stop";
+        let text = "on join:\n  if:\n    player has permission \"sample\"\n  then run:\n    send \"ok\"\n  else:\n    stop\n  ###\n  if method \"a#b\" exists:\n  mixed block comment\n  ###\n  if method \"a#b\" exists:\n    stop";
         let result = analyze(text, &Profile::default());
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         assert!(result.highlights.iter().any(|entry| {

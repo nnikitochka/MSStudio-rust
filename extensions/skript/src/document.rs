@@ -502,7 +502,11 @@ fn block_kind(source: &str, line: &Line, parent: Option<usize>, rows: &[Row]) ->
         Block::Trigger
     } else if head.eq_ignore_ascii_case("if") {
         Block::If
-    } else if head.eq_ignore_ascii_case("then") && line.tokens.len() == 2 {
+    } else if head.eq_ignore_ascii_case("then")
+        && (line.tokens.len() == 2
+            || line.tokens.len() == 3
+                && source[line.tokens[1].range.clone()].eq_ignore_ascii_case("run"))
+    {
         Block::Then
     } else if head.eq_ignore_ascii_case("else") {
         if line

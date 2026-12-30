@@ -67,6 +67,7 @@ fn serve(
 ) -> io::Result<()> {
     let mut profile = Profile::default();
     let mut context = None;
+    let mut loaded = false;
     while let Some(request) = wire::Request::read_frame(&mut input)? {
         let identity = request.profile.as_ref().map(|facts| {
             (
@@ -81,14 +82,26 @@ fn serve(
         });
         let key = (request.snapshot.context, identity);
         if context.as_ref() != Some(&key) {
-            profile = match (packages, request.profile.as_ref(), &key.1) {
-                (Some(packs), Some(facts), _) => packs.profile(&facts.primary, &facts.addons),
-                (_, _, Some((_, version, addons))) => {
-                    Profile::from_installed(version, addons.iter().cloned())
-                }
+            // Отпускаем старую сборку сразу, даже когда новый документ пуст.
+            profile = Profile::default();
+            loaded = false;
+            context = Some(key);
+        }
+        let needs_profile = !request.source.trim().is_empty()
+            || matches!(request.operation, wire::Operation::Complete { .. });
+        if needs_profile && !loaded {
+            profile = match (packages, request.profile.as_ref()) {
+                (Some(packs), Some(facts)) => packs.profile(&facts.primary, &facts.addons),
+                (_, Some(facts)) => Profile::from_installed(
+                    &facts.primary.version,
+                    facts
+                        .addons
+                        .iter()
+                        .map(|plugin| (plugin.name.clone(), plugin.version.clone())),
+                ),
                 _ => Profile::default(),
             };
-            context = Some(key);
+            loaded = true;
         }
         let reply = wire::Response {
             api_version: wire::API_VERSION,

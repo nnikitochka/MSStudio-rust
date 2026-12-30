@@ -19,7 +19,7 @@ pub(crate) enum LineDialect {
 pub struct Profile {
     version: Option<Arc<str>>,
     addons: Arc<[(String, String)]>,
-    catalog: Catalog,
+    dialect: Option<CatalogLineDialect>,
     patterns: Arc<OnceLock<PatternIndex>>,
 }
 
@@ -53,17 +53,16 @@ impl Profile {
     }
 
     pub fn with_catalog(mut self, catalog: Catalog) -> Self {
-        self.catalog = catalog;
-        self.patterns = Arc::default();
+        // Профиль создаётся уже по требованию при первом открытом скрипте.
+        // Компиляция сохраняет только общий индекс и разделяемые данные
+        // справки; сырой вектор деклараций больше не живёт параллельно.
+        self.dialect = catalog.line_dialect();
+        self.patterns = Arc::new(OnceLock::from(PatternIndex::new(&catalog)));
         self
     }
 
-    pub fn catalog(&self) -> &Catalog {
-        &self.catalog
-    }
-
     pub(crate) fn line_dialect(&self) -> LineDialect {
-        match self.catalog.line_dialect() {
+        match self.dialect {
             Some(CatalogLineDialect::LegacyHash) => LineDialect::Legacy,
             Some(CatalogLineDialect::QuotedHash) => LineDialect::QuotedHash,
             None => LineDialect::Unknown,
@@ -72,7 +71,7 @@ impl Profile {
 
     pub(crate) fn patterns(&self) -> &PatternIndex {
         self.patterns
-            .get_or_init(|| PatternIndex::new(&self.catalog))
+            .get_or_init(|| PatternIndex::new(&Catalog::default()))
     }
 }
 

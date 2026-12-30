@@ -36,14 +36,77 @@ enum Expr {
     Opaque,
 }
 
-#[derive(Debug)]
+type Address = u16;
+
+#[derive(Clone, Copy, Debug)]
 enum Op {
     Finish,
-    Split { first: usize, second: usize },
-    Exact { text: Box<str>, next: usize },
-    Space { next: usize },
-    Hole { slot: Slot, next: usize },
+    Split { first: Address, second: Address },
+    Exact { from: u16, to: u16, next: Address },
+    Space { next: Address },
+    Hole { slot: Slot, next: Address },
     Opaque,
+}
+
+// Размер операции не зависит от указателей и слова платформы.
+const _: () = assert!(size_of::<Op>() <= 8);
+
+#[derive(Debug)]
+struct Program {
+    ops: Box<[Op]>,
+    literals: Box<str>,
+    start: Address,
+}
+
+impl Program {
+    fn at(&self, at: Address) -> &Op {
+        &self.ops[usize::from(at)]
+    }
+
+    fn text(&self, from: u16, to: u16) -> &str {
+        &self.literals[usize::from(from)..usize::from(to)]
+    }
+
+    fn len(&self) -> usize {
+        self.ops.len()
+    }
+}
+
+struct ProgramBuilder {
+    ops: Vec<Op>,
+    literals: String,
+}
+
+impl ProgramBuilder {
+    fn new() -> Self {
+        Self {
+            ops: vec![Op::Finish],
+            literals: String::new(),
+        }
+    }
+
+    fn push(&mut self, op: Op) -> Option<Address> {
+        (self.ops.len() < MAX_PROGRAM_OPS).then(|| {
+            let at = self.ops.len() as Address;
+            self.ops.push(op);
+            at
+        })
+    }
+
+    fn literal(&mut self, text: &str, next: Address) -> Option<Address> {
+        let from = u16::try_from(self.literals.len()).ok()?;
+        let to = u16::try_from(self.literals.len().checked_add(text.len())?).ok()?;
+        self.literals.push_str(text);
+        self.push(Op::Exact { from, to, next })
+    }
+
+    fn finish(self, start: Address) -> Program {
+        Program {
+            ops: self.ops.into_boxed_slice(),
+            literals: self.literals.into_boxed_str(),
+            start,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -61,17 +124,14 @@ pub(crate) struct Signature {
     pub origin: Arc<str>,
     pub availability: Availability,
     pub metadata: Option<Arc<CatalogDocumentation>>,
-    pub templates: Vec<Template>,
-    receiver_words: Vec<String>,
-    program: Vec<Op>,
-    start: usize,
+    program: Program,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct PatternIndex {
     patterns: Vec<Signature>,
-    first_words: BTreeMap<String, Vec<usize>>,
-    receiver_words: BTreeMap<String, Vec<usize>>,
+    first_words: BTreeMap<Box<str>, Vec<u16>>,
+    receiver_words: BTreeMap<Box<str>, Vec<u16>>,
     limited: bool,
 }
 
@@ -142,7 +202,7 @@ impl PatternIndex {
             }
             if let Some(signature) = Signature::new(
                 definition.kind,
-                Arc::from(definition.pattern.as_ref()),
+                definition.pattern.clone(),
                 definition.title.clone(),
                 definition.documentation.clone(),
                 definition.origin.clone(),
@@ -168,19 +228,30 @@ impl PatternIndex {
                 index.push(signature);
             }
         }
+        index.patterns.shrink_to_fit();
+        for entries in index
+            .first_words
+            .values_mut()
+            .chain(index.receiver_words.values_mut())
+        {
+            entries.shrink_to_fit();
+        }
         index
     }
 
     fn push(&mut self, signature: Signature) {
-        let ordinal = self.patterns.len();
-        let (keys, capped) = lookup_keys(&signature.program, signature.start);
+        let ordinal = self.patterns.len() as u16;
+        let (keys, capped) = lookup_keys(&signature.program);
         self.limited |= capped;
         for key in keys {
-            self.first_words.entry(key).or_default().push(ordinal);
+            self.first_words
+                .entry(key.into_boxed_str())
+                .or_default()
+                .push(ordinal);
         }
-        for key in &signature.receiver_words {
+        for key in receiver_words(&signature.program) {
             self.receiver_words
-                .entry(key.clone())
+                .entry(key.into_boxed_str())
                 .or_default()
                 .push(ordinal);
         }
@@ -191,8 +262,44 @@ impl PatternIndex {
         self.limited
     }
 
+    #[cfg(test)]
     pub fn signatures(&self) -> impl Iterator<Item = &Signature> {
         self.patterns.iter()
+    }
+
+    pub fn matching_prefix(&self, prefix: &str) -> Vec<&Signature> {
+        if prefix.is_empty() {
+            return self.patterns.iter().collect();
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        let mut ids = Vec::new();
+        for (key, entries) in &self.first_words {
+            if key.starts_with(&prefix) || prefix.starts_with(key.as_ref()) {
+                ids.extend_from_slice(entries);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| &self.patterns[usize::from(id)])
+            .collect()
+    }
+
+    pub fn matching_head(&self, text: &str) -> Vec<&Signature> {
+        let Some((first, pair)) = first_keys(text) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for key in [Some(first), pair].into_iter().flatten() {
+            if let Some(entries) = self.first_words.get(key.as_str()) {
+                ids.extend_from_slice(entries);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| &self.patterns[usize::from(id)])
+            .collect()
     }
 
     pub fn recognize<'a>(
@@ -209,7 +316,7 @@ impl PatternIndex {
                 [Some(first), pair.as_ref()]
                     .into_iter()
                     .flatten()
-                    .filter_map(|key| self.first_words.get(key))
+                    .filter_map(|key| self.first_words.get(key.as_str()))
                     .flatten()
                     .copied(),
             );
@@ -226,7 +333,7 @@ impl PatternIndex {
             if receiver_keys.insert(word.to_ascii_lowercase()) {
                 initial.extend(
                     self.receiver_words
-                        .get(&word.to_ascii_lowercase())
+                        .get(word.to_ascii_lowercase().as_str())
                         .into_iter()
                         .flatten()
                         .copied(),
@@ -242,7 +349,7 @@ impl PatternIndex {
             if budget.remaining == 0 {
                 return None;
             }
-            let signature = &self.patterns[ordinal];
+            let signature = &self.patterns[usize::from(ordinal)];
             if !permitted(signature.kind) || !seen.insert(ordinal) {
                 continue;
             }
@@ -325,26 +432,25 @@ impl Signature {
         };
         let mut parser = PatternParser { rest: &actual };
         let expr = parser.choice(None, 0)?;
-        let mut program = vec![Op::Finish];
-        let start = emit(&expr, 0, &mut program)?;
-        let templates = templates(&program, start);
-        let receiver_words = receiver_words(&program, start);
-        (!templates.is_empty()
-            || !receiver_words.is_empty()
-            || !lookup_keys(&program, start).0.is_empty())
-        .then_some(Self {
-            kind,
-            title,
-            pattern,
-            documentation,
-            origin,
-            availability,
-            metadata,
-            templates,
-            receiver_words,
-            program,
-            start,
-        })
+        let mut builder = ProgramBuilder::new();
+        let start = emit(&expr, 0, &mut builder)?;
+        let program = builder.finish(start);
+        (!lookup_keys(&program).0.is_empty() || !receiver_words(&program).is_empty()).then_some(
+            Self {
+                kind,
+                title,
+                pattern,
+                documentation,
+                origin,
+                availability,
+                metadata,
+                program,
+            },
+        )
+    }
+
+    pub fn templates(&self) -> Vec<Template> {
+        templates(&self.program)
     }
 
     fn matches(
@@ -355,7 +461,7 @@ impl Signature {
     ) -> Option<(usize, (usize, usize), Arguments)> {
         #[derive(Clone, Copy)]
         struct State {
-            ip: usize,
+            ip: Address,
             at: usize,
             score: usize,
             head: Option<(usize, usize)>,
@@ -364,14 +470,14 @@ impl Signature {
         }
 
         let mut pending = vec![State {
-            ip: self.start,
+            ip: self.program.start,
             at: 0,
             score: 0,
             head: None,
             sealed: false,
             arguments: Arguments::default(),
         }];
-        let mut seen: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut seen: BTreeMap<(Address, usize), usize> = BTreeMap::new();
         let mut best = None;
         let mut steps = 0;
         while let Some(state) = pending.pop() {
@@ -390,7 +496,7 @@ impl Signature {
             }
             seen.insert(key, state.score);
             let remain = &source[state.at..];
-            match &self.program[state.ip] {
+            match self.program.at(state.ip) {
                 Op::Finish => {
                     if remain.trim_ascii().is_empty()
                         && let Some(head) = state.head
@@ -408,7 +514,8 @@ impl Signature {
                         ..state
                     });
                 }
-                Op::Exact { text, next } => {
+                Op::Exact { from, to, next } => {
+                    let text = self.program.text(*from, *to);
                     if remain
                         .get(..text.len())
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(text))
@@ -493,12 +600,12 @@ fn first_keys(text: &str) -> Option<(String, Option<String>)> {
     Some((first, second))
 }
 
-fn lookup_keys(program: &[Op], start: usize) -> (Vec<String>, bool) {
+fn lookup_keys(program: &Program) -> (Vec<String>, bool) {
     // Ключ сопоставления не зависит от числа показываемых вариантов.
     // Достаточно довести до конца первые два слова каждого варианта,
     // а не раздувать комбинации всех дальнейших частей шаблона.
     const WORK_LIMIT: usize = 2048;
-    let mut pending = vec![(start, String::new())];
+    let mut pending = vec![(program.start, String::new())];
     let mut visited = HashSet::new();
     let mut keys = HashSet::new();
     let mut capped = false;
@@ -514,13 +621,13 @@ fn lookup_keys(program: &[Op], start: usize) -> (Vec<String>, bool) {
             capped = true;
             continue;
         }
-        match &program[at] {
+        match program.at(at) {
             Op::Split { first, second } => {
                 pending.push((*first, value.clone()));
                 pending.push((*second, value));
             }
-            Op::Exact { text, next } => {
-                value.push_str(text);
+            Op::Exact { from, to, next } => {
+                value.push_str(program.text(*from, *to));
                 pending.push((*next, value));
             }
             Op::Space { next } => {
@@ -545,22 +652,23 @@ fn lookup_keys(program: &[Op], start: usize) -> (Vec<String>, bool) {
     (keys, capped)
 }
 
-fn receiver_words(program: &[Op], start: usize) -> Vec<String> {
-    let mut pending = vec![(start, false)];
+fn receiver_words(program: &Program) -> Vec<String> {
+    let mut pending = vec![(program.start, false)];
     let mut seen = HashSet::new();
     let mut anchors = Vec::new();
     while let Some((at, after_hole)) = pending.pop() {
         if !seen.insert((at, after_hole)) {
             continue;
         }
-        match &program[at] {
+        match program.at(at) {
             Op::Split { first, second } => {
                 pending.push((*first, after_hole));
                 pending.push((*second, after_hole));
             }
             Op::Space { next } => pending.push((*next, after_hole)),
             Op::Hole { next, .. } => pending.push((*next, true)),
-            Op::Exact { text, next } if after_hole => {
+            Op::Exact { from, to, next } if after_hole => {
+                let text = program.text(*from, *to);
                 // "'" может быть отдельным литералом перед опциональным
                 // s и словом свойства; не использовать знак как индекс.
                 let word = text.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -645,27 +753,24 @@ fn accepts(slot: Slot, text: &str) -> bool {
     }
 }
 
-fn emit(expr: &Expr, next: usize, ops: &mut Vec<Op>) -> Option<usize> {
-    if ops.len() >= MAX_PROGRAM_OPS {
+fn emit(expr: &Expr, next: Address, builder: &mut ProgramBuilder) -> Option<Address> {
+    if builder.ops.len() >= MAX_PROGRAM_OPS {
         return None;
     }
     match expr {
         Expr::Sequence(children) => children
             .iter()
             .rev()
-            .try_fold(next, |tail, expr| emit(expr, tail, ops)),
+            .try_fold(next, |tail, expr| emit(expr, tail, builder)),
         Expr::Choice(branches) => {
             let mut first = None;
             for branch in branches.iter().rev() {
-                let start = emit(branch, next, ops)?;
+                let start = emit(branch, next, builder)?;
                 first = Some(if let Some(other) = first {
-                    push(
-                        ops,
-                        Op::Split {
-                            first: start,
-                            second: other,
-                        },
-                    )?
+                    builder.push(Op::Split {
+                        first: start,
+                        second: other,
+                    })?
                 } else {
                     start
                 });
@@ -676,43 +781,26 @@ fn emit(expr: &Expr, next: usize, ops: &mut Vec<Op>) -> Option<usize> {
             let mut tail = next;
             for segment in parts(text).into_iter().rev() {
                 tail = if segment.as_bytes()[0].is_ascii_whitespace() {
-                    push(ops, Op::Space { next: tail })?
+                    builder.push(Op::Space { next: tail })?
                 } else {
-                    push(
-                        ops,
-                        Op::Exact {
-                            text: segment.into(),
-                            next: tail,
-                        },
-                    )?
+                    builder.literal(segment, tail)?
                 };
             }
             Some(tail)
         }
         Expr::Hole { slot, can_be_empty } => {
-            let present = push(ops, Op::Hole { slot: *slot, next })?;
+            let present = builder.push(Op::Hole { slot: *slot, next })?;
             if *can_be_empty {
-                push(
-                    ops,
-                    Op::Split {
-                        first: present,
-                        second: next,
-                    },
-                )
+                builder.push(Op::Split {
+                    first: present,
+                    second: next,
+                })
             } else {
                 Some(present)
             }
         }
-        Expr::Opaque => push(ops, Op::Opaque),
+        Expr::Opaque => builder.push(Op::Opaque),
     }
-}
-
-fn push(ops: &mut Vec<Op>, op: Op) -> Option<usize> {
-    (ops.len() < MAX_PROGRAM_OPS).then(|| {
-        let index = ops.len();
-        ops.push(op);
-        index
-    })
 }
 
 fn parts(text: &str) -> Vec<&str> {
@@ -730,8 +818,8 @@ fn parts(text: &str) -> Vec<&str> {
     parts
 }
 
-fn templates(program: &[Op], start: usize) -> Vec<Template> {
-    let mut remaining = vec![(start, String::new())];
+fn templates(program: &Program) -> Vec<Template> {
+    let mut remaining = vec![(program.start, String::new())];
     let mut found = Vec::new();
     let mut distinct = HashSet::new();
     let mut visited = 0;
@@ -743,9 +831,9 @@ fn templates(program: &[Op], start: usize) -> Vec<Template> {
         if value.len() > MAX_TEMPLATE_BYTES {
             continue;
         }
-        match &program[at] {
+        match program.at(at) {
             Op::Finish | Op::Hole { .. } | Op::Opaque => {
-                let unfinished = !matches!(program[at], Op::Finish);
+                let unfinished = !matches!(program.at(at), Op::Finish);
                 if !unfinished {
                     value.truncate(value.trim_end().len());
                 }
@@ -763,8 +851,8 @@ fn templates(program: &[Op], start: usize) -> Vec<Template> {
                 remaining.push((*first, value.clone()));
                 remaining.push((*second, value));
             }
-            Op::Exact { text, next } => {
-                value.push_str(text);
+            Op::Exact { from, to, next } => {
+                value.push_str(program.text(*from, *to));
                 remaining.push((*next, value));
             }
             Op::Space { next } => {
@@ -1002,12 +1090,12 @@ mod tests {
     fn optional_words_choices_tags_and_typed_slots() {
         let p = signature("(1¦send|tell) [the] %strings% to %players%");
         assert!(
-            p.templates
+            p.templates()
                 .iter()
                 .any(|t| t.text == "send the " && t.unfinished)
         );
         assert!(
-            p.templates
+            p.templates()
                 .iter()
                 .any(|t| t.text == "tell " && t.unfinished)
         );
@@ -1055,12 +1143,15 @@ mod tests {
                 .signatures()
                 .filter(|s| {
                     s.metadata.is_some()
-                        && s.program.iter().any(|op| matches!(op, super::Op::Opaque))
+                        && s.program
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op, super::Op::Opaque))
                 })
                 .count();
             let receiver = patterns
                 .signatures()
-                .filter(|s| s.metadata.is_some() && !s.receiver_words.is_empty())
+                .filter(|s| s.metadata.is_some() && !super::receiver_words(&s.program).is_empty())
                 .count();
             eprintln!(
                 "{name} {version}: declarations={entries}, indexed={compiled}, opaque={opaque}, receiver={receiver}, loaded={}, partial={}, capped={}",
@@ -1167,7 +1258,7 @@ mod tests {
     #[test]
     fn regex_never_certifies_source_by_accepting_any_text() {
         let p = signature("send <.*> to %players%");
-        assert!(p.templates.iter().any(|t| t.text == "send "));
+        assert!(p.templates().iter().any(|t| t.text == "send "));
         assert!(
             p.matches("send x to p", &[4, 6, 9, 11], &mut MatchBudget::default())
                 .is_none()

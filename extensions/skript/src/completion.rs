@@ -215,24 +215,17 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
                 && !other.line.code.is_empty()
         })
         .is_some_and(|other| matches!(other.block, Some(Block::If | Block::ElseIf | Block::Then)));
-    for signature in profile.patterns().signatures() {
+    for signature in profile.patterns().matching_prefix(prefix) {
         let kind = signature.kind;
-        if !accepts(context, kind)
-            || (context == Context::Command
-                && signature.title.as_ref() != "Обработчик команды"
-                && !signature
-                    .templates
-                    .iter()
-                    .any(|entry| entry.text == "trigger"))
-            || (context != Context::Command
-                && signature
-                    .templates
-                    .iter()
-                    .any(|entry| entry.text == "trigger"))
-        {
+        if !accepts(context, kind) {
             continue;
         }
-        for template in &signature.templates {
+        let templates = signature.templates();
+        let trigger = templates.iter().any(|entry| entry.text == "trigger");
+        if (context == Context::Command) != trigger {
+            continue;
+        }
+        for template in &templates {
             if !follows_if
                 && (template.text.trim_end().eq_ignore_ascii_case("else")
                     || template.text.starts_with("else if "))
@@ -338,9 +331,10 @@ fn expression_context(
         // литерального префикса зарегистрированного эффекта/секции.
         profile
             .patterns()
-            .signatures()
+            .matching_head(before)
+            .into_iter()
             .filter(|sig| matches!(sig.kind, K::Effect | K::Section))
-            .flat_map(|sig| &sig.templates)
+            .flat_map(|sig| sig.templates())
             .filter(|t| t.unfinished && t.text.ends_with(' ') && starts_with(before, &t.text))
             .map(|t| {
                 (
