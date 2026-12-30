@@ -22,7 +22,7 @@ VERSION = re.compile(r"v?(\d+(?:\.\d+){1,2}(?:[-+][A-Za-z0-9._-]+)?)\Z")
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 COMMIT = re.compile(r"[a-f0-9]{40}\Z")
 PROJECTS = {
-    "SkriptLang--Skript": ("Skript", "GPL-3.0-or-later"),
+    "SkriptLang--Skript": ("Skript", "GPL-3.0"),
     "TPGamesNL--skript-reflect": ("skript-reflect", "MIT"),
     "ShaneBeee--SkBee": ("SkBee", "GPL-3.0"),
     "APickledWalrus--skript-placeholders": ("skript-placeholders", "GPL-3.0"),
@@ -282,12 +282,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshots", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--only-from-manifest", type=Path,
+                        help="ограничить регенерацию источниками существующей закреплённой поставки")
     parser.add_argument("--include-source-revision", action="append", default=[],
                         help="явно включить проверенный untagged commit с версией из plugin.yml")
     args = parser.parse_args()
     if any(not COMMIT.fullmatch(value) for value in args.include_source_revision):
         parser.error("--include-source-revision требует полный SHA исходного commit")
     allowed_revisions = set(args.include_source_revision)
+    only = None
+    if args.only_from_manifest is not None:
+        requested = json.loads(read_small(args.only_from_manifest, 128 * 1024))
+        if not isinstance(requested, list) or len(requested) > MAX_SNAPSHOTS:
+            parser.error("слишком большой список ограничений")
+        only = {(item["name"], item["version"]) for item in requested}
     root = args.snapshots.resolve(strict=True)
     output = args.output
     if output.is_symlink() or (output / "notices").is_symlink():
@@ -307,6 +315,16 @@ def main():
         for snapshot in sorted(project.iterdir()):
             if snapshot.is_symlink() or not snapshot.is_dir() or not (snapshot / "SNAPSHOT.json").is_file():
                 continue
+            if only is not None:
+                try:
+                    metadata = json.loads(read_small(snapshot / "SNAPSHOT.json"))
+                    name, version, _ = exact_identity(
+                        project, snapshot, metadata, PROJECTS[repo][0], allowed_revisions
+                    )
+                except (OSError, ValueError, UnicodeError, KeyError):
+                    continue
+                if (name, version) not in only:
+                    continue
             attempted += 1
             if attempted > MAX_SNAPSHOTS:
                 parser.error("превышен лимит снимков за один запуск")
@@ -326,6 +344,10 @@ def main():
                 ambiguous.add(filename)
             ready[filename] = entry
     rows = [entry for filename, entry in sorted(ready.items()) if filename not in ambiguous]
+    if only is not None:
+        missing = only - {(entry["name"], entry["version"]) for entry in rows}
+        if missing:
+            parser.error(f"не удалось воспроизвести точные источники: {sorted(missing)}")
     coverage = {"ready": rows, "excluded": failed, "ambiguous": sorted(ambiguous)}
     manifest = [{key: row[key] for key in ("name", "version", "file", "sha256", "reference")}
                 for row in rows]

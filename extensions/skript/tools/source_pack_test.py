@@ -55,6 +55,18 @@ class Sources(unittest.TestCase):
         self.assertEqual(emitted[1][1]["name"], "Synthetic event")
         self.assertEqual(emitted[1][1]["description"], "A synthetic event.")
 
+    def test_metadata_does_not_follow_foreign_registered_class(self):
+        source = """
+          import ch.njol.skript.Skript;
+          @Name("Owner class documentation")
+          class Owner {
+            static { Skript.registerEffect(Other.class, "demo use %text%"); }
+          }
+        """
+        _, entry = next(PACK.entries(Path("Owner.java"), source.encode()))
+        self.assertEqual(entry["source_class"], "Other")
+        self.assertEqual(entry["name"], "Other")
+
     def test_modern_key_and_free_text_are_not_combined(self):
         emitted = list(PACK.entries(Path("Modern.java"), MODERN.encode()))
         self.assertEqual(len(emitted), 1)
@@ -62,6 +74,42 @@ class Sources(unittest.TestCase):
         self.assertIn("%objects% contain[1:s] %objects%", emitted[0][1]["patterns"])
         broken = MODERN.replace(".build()", "")
         self.assertEqual(list(PACK.entries(Path("Modern.java"), broken.encode())), [])
+
+    def test_modern_singular_pattern_and_optional_effect_section(self):
+        changed = MODERN.replace(
+            '.addPatterns("%objects% contain[1:s] %objects%", "nothing [:unused]")',
+            '.addPattern("%objects% contain[1:s] %objects%")',
+        )
+        self.assertEqual(len(list(PACK.entries(Path("Modern.java"), changed.encode()))), 1)
+        effect_section = """
+          import ch.njol.skript.Skript;
+          class Synthetic extends EffectSection {
+            static { Skript.registerSection(Synthetic.class, "demo wait %timespan%"); }
+            boolean init() { if (hasSection()) { return load(); } return true; }
+          }
+        """
+        kinds = [kind for kind, _ in PACK.entries(Path("Synthetic.java"), effect_section.encode())]
+        self.assertEqual(kinds, ["sections", "effects"])
+        required = effect_section.replace("return true", "return false")
+        kinds = [kind for kind, _ in PACK.entries(Path("Synthetic.java"), required.encode())]
+        self.assertEqual(kinds, ["sections"])
+
+    def test_paired_patterns_and_conditional_literal_properties(self):
+        source = """
+          import ch.njol.skript.Skript;
+          import ch.njol.skript.util.Patterns;
+          class Example {
+            static final Patterns<Mode> TABLE = new Patterns<>(new Object[][] {
+              {"demo first %text%", Mode.FIRST}, {"demo second %number%", Mode.SECOND}
+            });
+            static { Skript.registerEffect(Example.class, TABLE.getPatterns()); }
+          }
+        """
+        entries = list(PACK.entries(Path("Example.java"), source.encode(), table_api=True))
+        self.assertEqual(entries[0][1]["patterns"], ["demo first %text%", "demo second %number%"])
+        self.assertFalse(list(PACK.entries(Path("Example.java"), source.encode(), table_api=False)))
+        tokens = PACK.tokens('"players" + (condition ? "/entities" : "")')
+        self.assertEqual(PACK.property_values(tokens), ["players/entities", "players"])
 
     def test_skbee_fluent_registration_requires_terminal_call(self):
         source = """

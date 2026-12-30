@@ -168,16 +168,67 @@ def class_docs(ts, groups):
     return value
 
 
-def pattern_list(args):
+def pattern_list(args, tables=None):
     result = []
     for arg in args:
         items = strings(arg)
+        if items is None and tables and len(arg) == 5 and arg[1:] == [".", "getPatterns", "(", ")"]:
+            items = tables.get(arg[0])
         if items is None:
             return []
         for pattern in items:
             if pattern.strip() and len(pattern.encode("utf-8")) <= MAX_PATTERN_BYTES:
                 result.append(pattern.strip())
     return result
+
+
+def supports_paired_patterns(root):
+    path = root / "ch/njol/skript/util/Patterns.java"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
+        return False
+    source = " ".join(tokens(path.read_text(encoding="utf-8")))
+    return (
+        "patterns [ i ] = ( String ) info [ i ] [ 0 ]" in source
+        and "getPatterns ( ) { return patterns ; }" in source
+    )
+
+
+def paired_pattern_tables(ts, groups):
+    tables = {}
+    assigned = defaultdict(int)
+    for i, t in enumerate(ts):
+        if i >= 1 and t == "=" and ts[i - 1].isidentifier() and ts[i+1:i+2] != ["="]:
+            assigned[ts[i - 1]] += 1
+        if ts[i:i+2] != ["new", "Patterns"] or ts[i - 1:i] != ["="] or i < 2:
+            continue
+        name = ts[i - 2]
+        prefix = ts[i+2:i+14]
+        if "(" not in prefix:
+            continue
+        opener = i + 2 + prefix.index("(")
+        args = arguments(ts, groups, opener)
+        if args is None or len(args) != 1:
+            continue
+        array = args[0]
+        if array[:7] != ["new", "Object", "[", "]", "[", "]", "{"]:
+            continue
+        rows = arguments(array, matching_groups(array), 6)
+        if rows is None:
+            continue
+        patterns = []
+        for row in rows:
+            if row[:1] != ["{"]:
+                break
+            fields = arguments(row, matching_groups(row), 0)
+            if fields is None or len(fields) != 2:
+                break
+            raw = strings(fields[0])
+            if raw is None or len(raw) != 1:
+                break
+            patterns.extend(raw)
+        if len(patterns) == len(rows):
+            tables[name] = patterns
+    return {name: patterns for name, patterns in tables.items() if assigned[name] == 1}
 
 
 def event_docs(ts, groups, call_end):
@@ -196,10 +247,14 @@ def event_docs(ts, groups, call_end):
 
 
 def class_reference(arg):
-    return len(arg) >= 3 and arg[-2:] == [".", "class"]
+    return len(arg) >= 3 and arg[-2:] == [".", "class"] and arg[-3].isidentifier()
 
 
-def legacy(ts, groups, index):
+def class_name(arg):
+    return arg[-3] if class_reference(arg) else None
+
+
+def legacy(ts, groups, index, tables=None):
     name = ts[index]
     kind, first_pattern = KINDS[name]
     if ts[index - 2:index] != ["Skript", "."]:
@@ -211,7 +266,7 @@ def legacy(ts, groups, index):
         return None
     if kind == "expressions" and not class_reference(args[1]):
         return None
-    patterns = pattern_list(args[first_pattern:])
+    patterns = pattern_list(args[first_pattern:], tables)
     if not patterns:
         return None
     docs = event_docs(ts, groups, groups[index + 1]) if kind == "events" else {}
@@ -219,10 +274,10 @@ def legacy(ts, groups, index):
         title = strings(args[0]) or ()
         if title:
             docs["name"] = [title[0].lstrip("*")]
-    return kind, patterns, docs
+    return kind, patterns, docs, class_name(args[1 if kind == "events" else 0])
 
 
-def modern(ts, groups, index):
+def modern(ts, groups, index, templates, inherited):
     args = arguments(ts, groups, index + 1)
     if ts[index - 1:index] != ["."] or args is None or len(args) < 2:
         return None
@@ -234,20 +289,39 @@ def modern(ts, groups, index):
         kind = "events"
     else:
         kind = KEYS.get(key[-1]) if registry else None
-    if kind is None or "SyntaxInfo" not in builder or "builder" not in builder:
-        return None
-    if builder[-4:] != [".", "build", "(", ")"]:
+    if kind is None or builder[-4:] != [".", "build", "(", ")"]:
         return None
     nested = matching_groups(builder)
     patterns = []
+    if "infoBuilder" in builder and kind == "expressions":
+        builder_index = builder.index("infoBuilder")
+        if builder[:builder_index] != ["PropertyExpression", "."] and not (builder_index == 0 and inherited):
+            return None
+        builder_args = arguments(builder, nested, builder_index + 1)
+        if builder_args is None or len(builder_args) != 5 or not all(class_reference(arg) for arg in builder_args[:2]):
+            return None
+        target = class_name(builder_args[0])
+        default = builder_args[4]
+        if default not in (["false"], ["true"]):
+            return None
+        template = templates.get(f"infoBuilder:{default[0]}")
+        if template is None:
+            return None
+        patterns.extend(render_properties(builder_args[2:4], template))
+    elif "SyntaxInfo" in builder and "builder" in builder:
+        builder_index = builder.index("builder")
+        builder_args = arguments(builder, nested, builder_index + 1)
+        target = class_name(builder_args[0]) if builder_args else None
+    else:
+        return None
     for i, token in enumerate(builder):
-        if token != "addPatterns" or builder[i + 1:i + 2] != ["("]:
+        if token not in ("addPattern", "addPatterns") or builder[i + 1:i + 2] != ["("]:
             continue
         args = arguments(builder, nested, i + 1)
         if args is None:
             return None
         patterns.extend(pattern_list(args))
-    return (kind, patterns, {}) if patterns else None
+    return (kind, patterns, {}, target) if patterns else None
 
 
 def format_entry(file_name, patterns, docs):
@@ -265,6 +339,62 @@ def format_entry(file_name, patterns, docs):
     return result
 
 
+def concat_template(parts, variables):
+    if not parts or len(parts) % 2 != 1 or any(x != "+" for x in parts[1::2]):
+        return None
+    result = []
+    for part in parts[::2]:
+        if part in variables:
+            result.extend(variables[part])
+        elif (value := java_literal(part)) is not None:
+            result.append(value)
+        else:
+            return None
+    return result
+
+
+def modern_property_templates(ts, groups):
+    result = {}
+    for i, token in enumerate(ts):
+        if token != "patternsOf" or ts[i-2:i] != ["[", "]"] or i + 1 not in groups:
+            continue
+        args = arguments(ts, groups, i + 1)
+        if args is None or len(args) != 3 or not all(len(arg) == 2 for arg in args):
+            continue
+        if [arg[0] for arg in args] != ["String", "String", "boolean"]:
+            continue
+        start = groups[i+1]+1
+        if ts[start:start+1] != ["{"] or start not in groups:
+            continue
+        prop, source, condition = [arg[1] for arg in args]
+        body = ts[start+1:groups[start]]
+        for k, token in enumerate(body):
+            if k < 2 or token != "=" or body[k-2] != "String" or body[k+1:k+3] != [condition, "?"]:
+                continue
+            end = body.index(";", k + 3) if ";" in body[k+3:] else len(body)
+            arms = body[k+3:end]
+            if arms.count(":") != 1:
+                continue
+            sep = arms.index(":")
+            env = {prop: [0], source: [1]}
+            default = concat_template(arms[:sep], env)
+            named = concat_template(arms[sep+1:], env)
+            if default is None or named is None:
+                continue
+            local = body[k-1]
+            for j in range(end + 1, len(body)):
+                if body[j:j+6] != ["return", "new", "String", "[", "]", "{"]:
+                    continue
+                patterns = arguments(body, matching_groups(body), j+5)
+                if patterns is None or len(patterns) != 2:
+                    continue
+                for boolean, choice in (("true", default), ("false", named)):
+                    expanded = [concat_template(item, env | {local: choice}) for item in patterns]
+                    if all(pattern is not None for pattern in expanded):
+                        result[f"infoBuilder:{boolean}"] = expanded
+    return result
+
+
 def property_templates(root):
     """Проверить тела стандартных помощников в тех же исходниках."""
     result = {}
@@ -273,6 +403,7 @@ def property_templates(root):
         return result
     ts = tokens(path.read_text(encoding="utf-8"))
     groups = matching_groups(ts)
+    result.update(modern_property_templates(ts, groups))
     for i, t in enumerate(ts):
         if t not in ("register", "registerDefault") or ts[i - 1:i] != ["void"]:
             continue
@@ -311,7 +442,66 @@ def property_templates(root):
             pieces.append(chain)
         if len(pieces) == 2:
             result[t] = pieces
+    for method, is_default in (("register", "false"), ("registerDefault", "true")):
+        if method not in result and f"infoBuilder:{is_default}" in result:
+            # Современные статические совместимые помощники используют
+            # те же patternsOf через getPatterns/getDefaultPatterns.
+            getter = "getPatterns" if is_default == "false" else "getDefaultPatterns"
+            if any(ts[i:i+5] == [getter, "(", "property", ",", "fromType"]
+                   for i in range(len(ts) - 4)):
+                result[method] = result[f"infoBuilder:{is_default}"]
     return result
+
+
+def property_values(arg, depth=0):
+    """Строчные тернарные варианты, без вычисления проверяемого условия."""
+    if depth > 4 or len(arg) > 96:
+        return []
+    value = strings(arg)
+    if value is not None:
+        return value if len(value) == 1 else []
+    groups = matching_groups(arg)
+    if arg[:1] == ["("] and groups.get(0) == len(arg)-1:
+        return property_values(arg[1:-1], depth + 1)
+    top = []
+    i = 0
+    while i < len(arg):
+        top.append(i)
+        i = groups.get(i, i) + 1
+    question = [i for i in top if arg[i] == "?"]
+    if len(question) == 1:
+        separator = [i for i in top if arg[i] == ":" and i > question[0]]
+        if len(separator) == 1:
+            left = property_values(arg[question[0]+1:separator[0]], depth+1)
+            right = property_values(arg[separator[0]+1:], depth+1)
+            if left and right:
+                return list(dict.fromkeys(left + right))[:8]
+        return []
+    plus = [i for i in top if arg[i] == "+"]
+    if not plus:
+        return []
+    result = [""]
+    start = 0
+    for end in plus + [len(arg)]:
+        options = property_values(arg[start:end], depth+1)
+        if not options or len(result) * len(options) > 8:
+            return []
+        result = [prefix + value for prefix in result for value in options]
+        start = end + 1
+    return result
+
+
+def render_properties(args, template):
+    if len(args) != 2:
+        return []
+    names, types = [property_values(arg) for arg in args]
+    patterns = []
+    for name in names:
+        for from_type in types:
+            values = [name, from_type]
+            patterns.extend("".join(values[part] if isinstance(part, int) else part for part in chain)
+                            for chain in template)
+    return list(dict.fromkeys(p for p in patterns if p.strip() and len(p.encode("utf-8")) <= MAX_PATTERN_BYTES))
 
 
 def property_call(ts, groups, index, inherited, templates, shadowed):
@@ -326,15 +516,8 @@ def property_call(ts, groups, index, inherited, templates, shadowed):
     args = arguments(ts, groups, index + 1)
     if args is None or len(args) != 4 or not all(class_reference(arg) for arg in args[:2]):
         return None
-    literals = [strings(arg) for arg in args[2:]]
-    if any(value is None or len(value) != 1 for value in literals):
-        return None
-    patterns = ["".join(literals[part][0] if isinstance(part, int) else part for part in chain)
-                for chain in templates[method]]
-    if not all(pattern.strip() and len(pattern.encode("utf-8")) <= MAX_PATTERN_BYTES
-               for pattern in patterns):
-        return None
-    return "expressions", patterns, {}
+    patterns = render_properties(args[2:], templates[method])
+    return ("expressions", patterns, {}, class_name(args[0])) if patterns else None
 
 
 def skbee_registration(ts, groups, index):
@@ -359,6 +542,7 @@ def skbee_registration(ts, groups, index):
     args = arguments(ts, groups, index + 1)
     if args is None or len(args) <= first_pattern or not class_reference(args[0]):
         return None
+    target = class_name(args[0])
     if kind in ("events", "expressions") and not class_reference(args[1]):
         return None
     if kind == "sections" and strings(args[1]) is None:
@@ -377,7 +561,7 @@ def skbee_registration(ts, groups, index):
         if args is None:
             return None
         if attribute == "register":
-            return (kind, patterns, dict(docs)) if not args else None
+            return (kind, patterns, dict(docs), target) if not args else None
         if attribute == "noDoc":
             return None
         if name := map_names.get(attribute):
@@ -387,7 +571,25 @@ def skbee_registration(ts, groups, index):
     return None
 
 
-def entries(path, data, templates=None):
+def is_effect_section(ts, groups):
+    if not any(ts[i:i+2] == ["extends", "EffectSection"] for i in range(len(ts) - 1)):
+        return False
+    for i in range(len(ts) - 6):
+        if ts[i:i+7] != ["if", "(", "hasSection", "(", ")", ")", "{"]:
+            continue
+        end = groups.get(i+6)
+        if end is None:
+            continue
+        # Ветка без тела завершается успешно до закрытия того же метода.
+        tail = ts[end+1:end+33]
+        if "}" in tail:
+            tail = tail[:tail.index("}")]
+        if any(tail[j:j+3] == ["return", "true", ";"] for j in range(len(tail) - 2)):
+            return True
+    return False
+
+
+def entries(path, data, templates=None, table_api=False):
     ts = tokens(data.decode("utf-8"))
     groups = matching_groups(ts)
     if not groups:
@@ -414,21 +616,29 @@ def entries(path, data, templates=None):
     inherited = any(ts[i] == "extends" and ts[i + 1] in bases for i in range(len(ts) - 1))
     shadowed = {ts[i] for i in range(1, len(ts) - 1)
                 if ts[i] in templates and ts[i - 1] == "void" and ts[i + 1] == "("}
+    tables = paired_pattern_tables(ts, groups) if table_api and "ch.njol.skript.util.Patterns" in names else {}
+    as_effect = is_effect_section(ts, groups)
     for i in range(2, len(ts) - 1):
         if ts[i + 1] != "(":
             continue
         call = None
         if has_legacy_api and ts[i] in KINDS:
-            call = legacy(ts, groups, i)
+            call = legacy(ts, groups, i, tables)
         if has_modern_api and ts[i] == "register":
-            call = modern(ts, groups, i)
+            call = modern(ts, groups, i, templates, inherited)
         if call is None and ts[i].startswith("new") and "com.github.shanebeee.skr.Registration" in names:
             call = skbee_registration(ts, groups, i)
         if call is None and ts[i] in templates:
             call = property_call(ts, groups, i, inherited, templates, shadowed)
         if call is not None:
-            kind, patterns, extra = call
-            yield kind, format_entry(path.stem, patterns, dict(docs) | extra)
+            kind, patterns, extra, target = call
+            # Аннотации локального класса не описывают чужой класс,
+            # который этот файл регистрирует через API.
+            inherited_docs = dict(docs) if target == path.stem else {}
+            entry = format_entry(target or path.stem, patterns, inherited_docs | extra)
+            yield kind, entry
+            if kind == "sections" and target == path.stem and as_effect:
+                yield "effects", dict(entry)
 
 
 def detect_line_dialect(root):
@@ -503,6 +713,7 @@ def build(root, args):
     content_hash = hashlib.sha256()
     core_source = getattr(args, "core_source", None) or root
     templates = property_templates(core_source)
+    table_api = supports_paired_patterns(core_source)
     for path in source_files:
         relative = path.resolve().relative_to(root).as_posix()
         with path.open("rb") as file:
@@ -517,7 +728,7 @@ def build(root, args):
         content_hash.update(relative.encode("utf-8") + b"\x00")
         content_hash.update(hashlib.sha256(data).digest())
         try:
-            for kind, entry in entries(path, data, templates):
+            for kind, entry in entries(path, data, templates, table_api):
                 result.setdefault(kind, []).append(entry)
         except UnicodeError:
             skipped += 1
