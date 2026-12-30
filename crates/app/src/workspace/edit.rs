@@ -989,20 +989,9 @@ impl Workspace {
         let Some(mut preview) = self.document(id) else {
             return false;
         };
-        let Some(super::AnalysisSnapshot::Authoritative(snapshot)) =
-            preview.metadata.analysis.as_ref()
-        else {
-            return false;
-        };
-        if !matches!(snapshot.analysis, super::SyntaxAnalysis::Provider(..)) {
+        if !preview.invalidate_language_profile() {
             return false;
         }
-        // Предыдущий профиль не доказывает ошибки и подсказки для нового.
-        // Та же геометрия допустима только как визуальная проекция.
-        preview.metadata.analysis = preview.projected_analysis(&preview.text);
-        preview.metadata.first_error = None;
-        preview.metadata.published_counts = None;
-        preview.metadata.paint_override = None;
         self.publish_language_preview(id, preview)
     }
 

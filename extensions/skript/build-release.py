@@ -18,10 +18,10 @@ def sha256(path):
 def read_catalogs(manifest):
     if manifest is None:
         return [], []
-    if manifest.stat().st_size > 64 * 1024:
+    if manifest.stat().st_size > 128 * 1024:
         raise ValueError("список справочников слишком большой")
     items = json.loads(manifest.read_text(encoding="utf-8"))
-    if not isinstance(items, list) or len(items) > 64:
+    if not isinstance(items, list) or len(items) > 512:
         raise ValueError("ожидается ограниченный список версионных справочников")
     files = []
     used_names = set()
@@ -55,6 +55,27 @@ def copy_atomic(source, destination):
         os.replace(temporary, destination)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def copy_notices(catalog_dir, manifest):
+    if manifest is None:
+        return
+    notice_dir = manifest.parent / "notices"
+    if notice_dir.is_dir() and not notice_dir.is_symlink():
+        notices = sorted(notice_dir.glob("*.txt"))
+        if len(notices) > 512:
+            raise ValueError("слишком много текстов об источниках справочников")
+        output = catalog_dir / "notices"
+        output.mkdir(exist_ok=True)
+        if output.is_symlink() or not output.is_dir():
+            raise OSError("каталог установки сведений об источниках недоверенный")
+        for path in notices:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 512 * 1024:
+                raise ValueError("недопустимый файл сведений об источнике")
+            copy_atomic(path, output / path.name)
+    coverage = manifest.parent / "coverage.json"
+    if coverage.is_file() and not coverage.is_symlink() and coverage.stat().st_size <= 2 * 1024 * 1024:
+        copy_atomic(coverage, catalog_dir / coverage.name)
 
 
 def main():
@@ -108,6 +129,7 @@ def main():
             copy_atomic(path, asset)
             if sha256(asset) != catalog["sha256"]:
                 raise ValueError(f"изменился справочник {path.name} при копировании")
+        copy_notices(catalog_dir, args.catalog_manifest)
     copy_atomic(program, destination)
     print(release / f"msstudio{suffix}")
     print(destination)

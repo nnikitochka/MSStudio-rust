@@ -135,6 +135,26 @@ impl PreviewText {
         self.metadata.published_counts = published.published_counts();
     }
 
+    pub(super) fn invalidate_language_profile(&mut self) -> bool {
+        if !matches!(self.syntax_format(), Some(super::SyntaxFormat::Provider(_))) {
+            return false;
+        }
+        let authoritative = matches!(
+            self.metadata.analysis,
+            Some(AnalysisSnapshot::Authoritative(_))
+        );
+        let changed = authoritative || self.metadata.published_counts.is_some();
+        if authoritative {
+            // Ровно тот же текст может сохранять цвета, но не адреса
+            // диагностики и подсказки другого профиля сборки.
+            self.metadata.analysis = self.projected_analysis(&self.text);
+        }
+        self.metadata.first_error = None;
+        self.metadata.published_counts = None;
+        self.metadata.paint_override = None;
+        changed
+    }
+
     pub(crate) fn invalidate_external_diagnostics(&mut self) {
         let Some(SyntaxAnalysis::Hocon(display)) = self.highlight_analysis() else {
             return;
@@ -209,5 +229,29 @@ impl PreviewText {
         }
         self.metadata.published_counts = counts;
         self.metadata.first_error = None;
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn version_change_revokes_published_result_even_during_typing() {
+        use crate::domain::provider::{Analysis, DiagnosticKind};
+        let mut verified = PreviewText::for_path("abc".into(), Path::new("probe.sample"));
+        verified.set_syntax_analysis(SyntaxAnalysis::Provider(
+            "Synthetic",
+            Analysis::unavailable(DiagnosticKind::Unavailable),
+        ));
+        assert!(verified.diagnostics_current());
+        let mut pending = verified.projected_for_test(Arc::from("abcd"));
+        assert!(!pending.diagnostics_current());
+        assert!(pending.published_counts().unwrap().unavailable);
+        assert!(pending.invalidate_language_profile());
+        assert!(!pending.diagnostics_current());
+        assert!(pending.published_counts().is_none());
+        assert!(!pending.invalidate_language_profile());
     }
 }
