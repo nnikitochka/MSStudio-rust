@@ -3,14 +3,14 @@
 
 use std::{collections::HashSet, path::Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_PROVIDERS: usize = 16;
 const MAX_DESCRIPTOR_BYTES: usize = 32 * 1024;
 const MAX_EXTENSIONS: usize = 16;
 const MAX_EXCLUSIONS: usize = 32;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderDescriptor {
     pub id: String,
@@ -23,7 +23,7 @@ pub struct ProviderDescriptor {
     pub exclusions: Vec<PathExclusion>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathExclusion {
     pub components: Vec<String>,
@@ -79,7 +79,7 @@ impl ProviderDescriptor {
         )
     }
 
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         self.artifact_owner.as_ref().is_none_or(|name| {
             !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
         }) && !self.id.is_empty()

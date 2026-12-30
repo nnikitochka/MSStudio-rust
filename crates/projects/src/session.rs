@@ -11,11 +11,15 @@ use crate::projects::{MAX_FILE_BYTES, MAX_ROOTS, ProjectFileId, ProjectId, Serve
 
 mod color_presets;
 mod extension_package;
+mod language_package;
 mod repository;
 #[cfg(test)]
 mod tests;
 
 pub use color_presets::{ColorPreset, ColorPresets};
+pub use language_package::{
+    InstalledLanguageProvider, LanguagePackageError, LanguagePackageInfo, LanguagePackagePreview,
+};
 pub use repository::SessionRepository;
 
 pub const MAX_PROJECTS: usize = 64;

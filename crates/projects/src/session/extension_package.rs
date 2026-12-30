@@ -29,7 +29,7 @@ pub(super) fn read(folder: &Path, name: &str) -> io::Result<Vec<u8>> {
     descriptor(&bytes)
 }
 
-fn descriptor(bytes: &[u8]) -> io::Result<Vec<u8>> {
+pub(super) fn descriptor(bytes: &[u8]) -> io::Result<Vec<u8>> {
     if bytes.len() as u64 > MAX_PACKAGE_BYTES {
         return Err(io::ErrorKind::FileTooLarge.into());
     }

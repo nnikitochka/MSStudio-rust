@@ -23,6 +23,9 @@ saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# Проверка подписи только доверенных локальных языковых пакетов.
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+semver = "=1.0.28"
 image.workspace = true
 # Только проверка точных контрольных сумм официальных ресурсов Mojang.
 sha1 = "=0.10.7"
