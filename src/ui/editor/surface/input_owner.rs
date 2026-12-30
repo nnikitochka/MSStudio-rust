@@ -5,8 +5,8 @@ use msstudio::keymap::ActionId;
 
 use super::{
     Action, Context, EditorBatch, EditorDocument, EditorInput, EditorModel, Event, FileId, Id,
-    Interaction, Key, MAX_PLATFORM_EVENTS, WindowAction, key_command, keyboard_event, markdown,
-    metrics, publishes_keyboard_selection, vertical,
+    ImeEvent, Interaction, Key, MAX_PLATFORM_EVENTS, WindowAction, key_command, keyboard_event,
+    markdown, metrics, publishes_keyboard_selection, vertical,
 };
 
 pub(in crate::ui) fn widget_id(epoch: u64, file: FileId, generation: u64) -> Id {
@@ -367,9 +367,17 @@ pub(in crate::ui) fn take_prepaint_prefix(
     Some(target)
 }
 
+/// Пустое состояние без диапазона приходит от Wayland и при обычном
+/// перемещении каретки. В путях ниже владелец уже проверен и активной
+/// композиции нет; это уведомление остаётся для штатной маршрутизации.
+fn is_empty_preedit_notification(event: &Event) -> bool {
+    matches!(event, Event::Ime(ImeEvent::Preedit { text, active_range_chars: None }) if text.is_empty())
+}
+
 pub(in crate::ui) fn completion_prefix_has_input(events: &[Event], bindings: &Bindings) -> bool {
     events.iter().any(|event| match event {
         Event::Text(text) | Event::Paste(text) => !text.is_empty(),
+        Event::Ime(_) if is_empty_preedit_notification(event) => false,
         Event::Copy | Event::Cut | Event::Ime(_) => true,
         Event::Key {
             key,
@@ -395,6 +403,7 @@ pub(super) fn is_prepaint_event(event: &Event, bindings: &Bindings) -> bool {
     }
     match event {
         Event::Text(_) => true,
+        Event::Ime(_) if is_empty_preedit_notification(event) => true,
         Event::Paste(_) => bindings.matches(ActionId::EditorPaste, event),
         Event::Copy => bindings.matches(ActionId::EditorCopy, event),
         Event::Cut => bindings.matches(ActionId::EditorCut, event),

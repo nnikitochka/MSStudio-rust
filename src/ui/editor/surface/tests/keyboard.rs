@@ -8,6 +8,42 @@ fn default_bindings(os: eframe::egui::os::OperatingSystem) -> crate::ui::keymap:
 }
 
 #[test]
+fn inactive_ime_notification_is_passive_but_composition_input_is_not() {
+    use crate::ui::editor::surface::input_owner::completion_prefix_has_input;
+    use eframe::egui::os::OperatingSystem;
+
+    let bindings = default_bindings(OperatingSystem::Nix);
+    let preedit = |text: &str, active_range_chars| {
+        Event::Ime(ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars,
+        })
+    };
+    let mut inactive = preedit("", None);
+    assert!(!completion_prefix_has_input(
+        std::slice::from_ref(&inactive),
+        &bindings
+    ));
+    assert!(is_prepaint_event(&inactive, &bindings));
+    assert!(keyboard_event(&mut inactive, &bindings).is_none());
+    for event in [
+        preedit("完成", None),
+        preedit("", Some(0..0)),
+        Event::Ime(ImeEvent::Commit("完成".into())),
+        Event::Ime(ImeEvent::DeleteSurrounding {
+            before_chars: 1,
+            after_chars: 0,
+        }),
+    ] {
+        assert!(completion_prefix_has_input(
+            std::slice::from_ref(&event),
+            &bindings
+        ));
+        assert!(!is_prepaint_event(&event, &bindings));
+    }
+}
+
+#[test]
 fn comment_shortcut_uses_physical_slash_independent_of_logical_layout() {
     use crate::presentation::EditorOperation;
     use eframe::egui::os::OperatingSystem;

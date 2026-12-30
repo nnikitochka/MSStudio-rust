@@ -830,6 +830,15 @@ fn hocon_lookup_requires_explicit_completion_and_keeps_only_requested_revision()
 
 #[test]
 fn hocon_repeated_explicit_lookup_orders_typing_before_latest_request_in_one_frame() {
+    assert_hocon_explicit_lookup_after_typing(true);
+}
+
+#[test]
+fn hocon_explicit_lookup_after_empty_wayland_preedit_notification() {
+    assert_hocon_explicit_lookup_after_typing(false);
+}
+
+fn assert_hocon_explicit_lookup_after_typing(same_frame: bool) {
     let source = "server { port=2, policy=3 }\nref=${server.p}\n";
     let mut fixture = EditingFixture::for_file("root.conf", source);
     // Каретка сразу после p, до закрывающей скобки подстановки.
@@ -861,26 +870,40 @@ fn hocon_repeated_explicit_lookup_orders_typing_before_latest_request_in_one_fra
         repeat: false,
         modifiers,
     };
-    // Один native-like пакет: первый Ctrl+Space, два отдельных символа
-    // с отпусканием клавиш, второй явный Ctrl+Space. До выдачи результата
-    // не вызываем poll_completion и не вводим никаких дополнительных букв.
-    lookup_frame(
-        &ctx,
-        &mut studio,
-        vec![
+    let mut events = Vec::new();
+    if same_frame {
+        // Повторная явная команда в том же пакете, до готовности первого запроса.
+        events.extend([
             stroke(Key::Space, true, Modifiers::CTRL),
             stroke(Key::Space, false, Modifiers::CTRL),
-            stroke(Key::O, true, Modifiers::NONE),
-            Event::Text("o".into()),
-            stroke(Key::O, false, Modifiers::NONE),
-            stroke(Key::R, true, Modifiers::NONE),
-            Event::Text("r".into()),
-            stroke(Key::R, false, Modifiers::NONE),
-            stroke(Key::Space, true, Modifiers::CTRL),
-            stroke(Key::Space, false, Modifiers::CTRL),
-        ],
-    )
-    .drop_without_applying_deltas();
+        ]);
+    }
+    events.extend([
+        stroke(Key::O, true, Modifiers::NONE),
+        Event::Text("o".into()),
+        stroke(Key::O, false, Modifiers::NONE),
+        stroke(Key::R, true, Modifiers::NONE),
+        Event::Text("r".into()),
+        stroke(Key::R, false, Modifiers::NONE),
+    ]);
+    if !same_frame {
+        // Нативный Wayland: буквы в одном кадре, затем пустой Preedit,
+        // нажатие Ctrl и явный Complete в следующем, без нового текста.
+        lookup_frame(&ctx, &mut studio, std::mem::take(&mut events)).drop_without_applying_deltas();
+        assert!(studio.completion.requested.is_none());
+        assert!(!studio.project_io.completion_pending());
+    }
+    events.extend([
+        Event::Ime(egui::ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        }),
+        stroke(Key::ControlLeft, true, Modifiers::NONE),
+        Event::ModifiersChanged(Modifiers::CTRL),
+        stroke(Key::Space, true, Modifiers::CTRL),
+        stroke(Key::Space, false, Modifiers::CTRL),
+    ]);
+    lookup_frame(&ctx, &mut studio, events).drop_without_applying_deltas();
     let typed = source.replace("${server.p}", "${server.por}");
     assert_eq!(
         studio
