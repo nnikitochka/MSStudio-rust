@@ -14,7 +14,8 @@ use std::{
 };
 
 use msstudio_extensions::language::{
-    API_VERSION, MAX_RESPONSE_BYTES, Operation, Output, Request, Response, Snapshot, read_frame,
+    API_VERSION, InstalledPlugin, InstalledProfile, MAX_RESPONSE_BYTES, Operation, Output, Request,
+    Response, Snapshot, read_frame,
 };
 use sha2::{Digest, Sha256};
 
@@ -65,7 +66,7 @@ impl Runtime {
         thread::Builder::new()
             .name("msstudio-language-provider".into())
             .spawn(move || {
-                let mut session = None;
+                let mut sessions = ProfileSessions::default();
                 while let Ok(job) = inbox.recv() {
                     if cancelled.load(Ordering::Acquire) {
                         break;
@@ -73,7 +74,7 @@ impl Runtime {
                     if job.cancel.load(Ordering::Acquire) {
                         continue;
                     }
-                    let result = execute(&mut session, provider, job.input, &cancelled);
+                    let result = execute(&mut sessions, provider, job.input, &cancelled);
                     let stopped = result.is_err();
                     if job.reply.send(result).is_ok() {
                         (job.wake)();
@@ -133,7 +134,7 @@ impl Drop for Call {
 }
 
 fn execute(
-    session: &mut Option<Session>,
+    sessions: &mut ProfileSessions,
     provider: &'static Provider,
     input: Input,
     stopping: &AtomicBool,
@@ -146,6 +147,7 @@ fn execute(
         artifacts,
     } = input;
     if preview.text.len() > msstudio_extensions::language::MAX_DOCUMENT_BYTES {
+        sessions.current = None;
         return Ok(match operation {
             Operation::Analyze => {
                 let analysis = Analysis::unavailable(DiagnosticKind::ResourceLimit);
@@ -165,7 +167,9 @@ fn execute(
         operation,
     };
     request.validate().map_err(io::Error::other)?;
-    let result = ensure_session(session, provider)?.call(request, stopping)?;
+    let result = sessions
+        .get(request.profile.as_ref(), || Session::spawn(provider))?
+        .call(request, stopping)?;
     Ok(match result.output {
         Output::Analysis(data) => {
             let analysis = Analysis::from_response(&preview.text, data);
@@ -177,16 +181,72 @@ fn execute(
     })
 }
 
-fn ensure_session<'a>(
-    session: &'a mut Option<Session>,
-    provider: &Provider,
-) -> io::Result<&'a mut Session> {
-    if session.is_none() {
-        *session = Some(Session::spawn(provider)?);
+#[derive(Default)]
+struct ProfileSessions {
+    current: Option<ProfileSession>,
+}
+
+struct ProfileSession {
+    profile: Option<InstalledProfile>,
+    session: Session,
+}
+
+impl ProfileSessions {
+    fn get(
+        &mut self,
+        profile: Option<&InstalledProfile>,
+        spawn: impl FnOnce() -> io::Result<Session>,
+    ) -> io::Result<&mut Session> {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|current| !same_profile(current.profile.as_ref(), profile))
+        {
+            // Реальный переход на другой каталог завершает старый процесс.
+            // Это освобождает его страницы аллокатора независимо от
+            // платформы и не затрагивает последовательный ввод в одном файле.
+            self.current = None;
+            self.current = Some(ProfileSession {
+                profile: profile.map(copy_profile),
+                session: spawn()?,
+            });
+        }
+        self.current
+            .as_mut()
+            .map(|current| &mut current.session)
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
     }
-    session
-        .as_mut()
-        .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+}
+
+fn same_plugin(a: &InstalledPlugin, b: &InstalledPlugin) -> bool {
+    a.name == b.name && a.version == b.version
+}
+
+fn same_profile(a: Option<&InstalledProfile>, b: Option<&InstalledProfile>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            same_plugin(&a.primary, &b.primary)
+                && a.addons.len() == b.addons.len()
+                && a.addons
+                    .iter()
+                    .zip(&b.addons)
+                    .all(|(a, b)| same_plugin(a, b))
+        }
+        _ => false,
+    }
+}
+
+fn copy_profile(profile: &InstalledProfile) -> InstalledProfile {
+    let identity = |item: &InstalledPlugin| InstalledPlugin {
+        name: item.name.clone(),
+        version: item.version.clone(),
+    };
+    InstalledProfile {
+        primary: identity(&profile.primary),
+        addons: profile.addons.iter().map(identity).collect(),
+        complete: profile.complete,
+    }
 }
 
 struct Session {
@@ -498,6 +558,51 @@ fn read(stdin: &mut impl Read, stdout: &mut impl Write) -> io::Result<()> {
         assert!(
             matches!(completed.output, Output::Completion(Some(c)) if c.candidates[0].insert == "summation")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_different_effective_profile_reaps_the_old_process() {
+        let spawn = || {
+            let child = Command::new("/usr/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Session::from_child(child)
+        };
+        let profile = |version: &str, complete| InstalledProfile {
+            primary: InstalledPlugin {
+                name: "Synthetic".into(),
+                version: version.into(),
+            },
+            addons: Vec::new(),
+            complete,
+        };
+        let mut sessions = ProfileSessions::default();
+        let initial = sessions
+            .get(Some(&profile("1.0", false)), spawn)
+            .unwrap()
+            .child
+            .id();
+        let same = sessions
+            .get(Some(&profile("1.0", true)), || {
+                panic!("процесс нужен тот же")
+            })
+            .unwrap()
+            .child
+            .id();
+        assert_eq!(initial, same);
+        let changed = sessions
+            .get(Some(&profile("2.0", true)), spawn)
+            .unwrap()
+            .child
+            .id();
+        assert_ne!(initial, changed);
+        assert!(!PathBuf::from(format!("/proc/{initial}")).exists());
+        drop(sessions);
+        assert!(!PathBuf::from(format!("/proc/{changed}")).exists());
     }
 
     #[cfg(target_os = "linux")]
