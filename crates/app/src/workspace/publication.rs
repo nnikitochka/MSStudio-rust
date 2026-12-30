@@ -52,7 +52,7 @@ impl PreviewText {
                             &self.text,
                         )
                         .new_region();
-                        visual.compose_intervening_visuals(None, analysis, gap, Some(&map));
+                        visual.compose_intervening_visuals(None, analysis, gap, Some(&map), false);
                         AnalysisSnapshot::Projected(SyntaxSnapshot::new(visual, &self.text))
                     })
             } else {
@@ -186,7 +186,7 @@ impl PreviewText {
         };
         let gap =
             msstudio_languages::UnchangedRanges::between(&completed.text, &self.text).new_region();
-        visual.compose_intervening_visuals(self.highlight_analysis(), source, gap, map);
+        visual.compose_intervening_visuals(self.highlight_analysis(), source, gap, map, true);
         let previous = self.published_counts().unwrap_or_default();
         let counts = completed.published_counts().map(|mut total| {
             // Новый счётчик нельзя поднять из-за ошибки, которую уже исправили
