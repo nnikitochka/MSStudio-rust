@@ -53,32 +53,23 @@ pub(super) fn decode(
                 return;
             };
             for &(ch, left, end) in &per_page[&number] {
-                let width = end - left;
-                let height = legacy::CELL_SIDE;
-                let Some(remaining) = pixel_budget.checked_sub(width * height) else {
+                let cell = PageCell::new(ch, left, end, &atlas);
+                let Some(remaining) = pixel_budget.checked_sub(cell.width * legacy::CELL_SIDE)
+                else {
                     break;
                 };
                 *pixel_budget = remaining;
-                let cp = ch as usize;
-                let x = (cp & 15) * height + left;
-                let y = ((cp & 255) >> 4) * height;
-                let mut rgba = Vec::with_capacity(width * height * 4);
-                for row in y..y + height {
-                    for col in x..x + width {
-                        rgba.extend_from_slice(&atlas.get_pixel(col as u32, row as u32).0);
-                    }
+                let mut rgba = Vec::with_capacity(cell.width * legacy::CELL_SIDE * 4);
+                for y in 0..legacy::CELL_SIDE {
+                    rgba.extend_from_slice(cell.row(y));
                 }
-                // Unicode-атлас имеет oversample=2; размеры берутся из метрик,
-                // даже если отдельный глиф полностью прозрачен.
                 result.insert(
                     ch,
                     Glyph {
-                        width,
-                        height,
+                        width: cell.width,
+                        height: legacy::CELL_SIDE,
                         ascent: 14,
-                        // FontRenderer округляет возвращённый шаг вниз,
-                        // а UnicodeTextureGlyphProvider сразу делит целыми.
-                        advance: ((width / 2 + 1) * 2) as f32,
+                        advance: cell.advance(),
                         bold_offset: if classic { 2 } else { 1 },
                         rgba,
                     },
@@ -87,6 +78,72 @@ pub(super) fn decode(
         })
         .ok()?;
     Some(result)
+}
+
+pub(super) struct PageCell<'a> {
+    atlas: &'a image::RgbaImage,
+    first_pixel: usize,
+    pub(super) width: usize,
+}
+
+impl<'a> PageCell<'a> {
+    fn new(ch: char, left: usize, end: usize, atlas: &'a image::RgbaImage) -> Self {
+        let cp = ch as usize;
+        let x = (cp & 15) * legacy::CELL_SIDE + left;
+        let y = ((cp & 255) >> 4) * legacy::CELL_SIDE;
+        Self {
+            atlas,
+            first_pixel: y * legacy::ATLAS_SIDE + x,
+            width: end - left,
+        }
+    }
+
+    pub(super) fn row(&self, y: usize) -> &[u8] {
+        let start = (self.first_pixel + y * legacy::ATLAS_SIDE) * 4;
+        &self.atlas.as_raw()[start..start + self.width * 4]
+    }
+
+    pub(super) fn advance(&self) -> f32 {
+        ((self.width / 2 + 1) * 2) as f32
+    }
+}
+
+// Полный проход требуется только каталогу обфускации, один PNG в памяти за раз.
+pub(super) fn visit_all(
+    sizes: &[u8],
+    pages: &LegacyPages,
+    page_budget: &mut usize,
+    mut emit: impl FnMut(char, PageCell<'_>) -> Option<()>,
+) -> Option<()> {
+    if sizes.len() != LEGACY_SIZES_LEN {
+        return None;
+    }
+    let requested = legacy::needed_pages(sizes).collect::<BTreeSet<_>>();
+    *page_budget = page_budget.checked_sub(requested.len())?;
+    if requested.is_empty() {
+        return Some(());
+    }
+    let mut processed = 0;
+    let mut valid = Some(());
+    pages
+        .visit(&requested, |number, png| {
+            valid = valid.and_then(|()| {
+                let image = atlas(png)?;
+                let start = usize::from(number) * 256;
+                for (offset, &size) in sizes[start..start + 256].iter().enumerate() {
+                    let Some((left, end)) = legacy::bounds(size) else {
+                        continue;
+                    };
+                    if let Some(ch) = char::from_u32((start + offset) as u32) {
+                        emit(ch, PageCell::new(ch, left, end, &image))?;
+                    }
+                }
+                processed += 1;
+                Some(())
+            });
+        })
+        .ok()?;
+    valid.filter(|_| processed == requested.len())
 }
 
 fn atlas(png: &[u8]) -> Option<image::RgbaImage> {

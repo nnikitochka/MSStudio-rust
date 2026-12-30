@@ -135,6 +135,7 @@ impl Composer<'_> {
 fn row_map(physical: usize, range: Range<usize>, typography: Typography) -> RowMap {
     RowMap {
         list_glyphs: None,
+        native_mask: Default::default(),
         last: physical,
         live: false,
         height: typography.line_height(),
@@ -504,7 +505,12 @@ fn compose_row(
         );
         let first = *composer.glyphs;
         let start = composer.job.text.len();
-        let bitmap = value.append(painter, composer.job, typography);
+        let bitmap = value.append(
+            painter,
+            composer.job,
+            typography,
+            &mut composer.map.native_mask,
+        );
         composer.push(
             start,
             interior.clone(),
@@ -539,7 +545,12 @@ fn compose_row(
                 grouped,
             );
             let start = composer.job.text.len();
-            let bitmap = value.append(painter, composer.job, typography);
+            let bitmap = value.append(
+                painter,
+                composer.job,
+                typography,
+                &mut composer.map.native_mask,
+            );
             cursor = interior.end;
             composer.push(
                 start,

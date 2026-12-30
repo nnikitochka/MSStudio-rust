@@ -768,6 +768,13 @@ impl VisualLine {
         if self.clipped_right {
             ellipsis(origin.x + self.galley.size().x + 4., Align2::LEFT_CENTER);
         }
+        let display = self.folded.as_ref().map_or_else(
+            || self.galley.clone(),
+            |map| {
+                map.native_mask
+                    .display(painter, origin, &self.galley, map.range().start)
+            },
+        );
         if let Some(link) = hovered_symbol {
             // Paint each glyph once. Drawing a blue copy over antialiased
             // source text would thicken the name while Ctrl is held.
@@ -776,16 +783,16 @@ impl VisualLine {
                 if slice.is_positive() {
                     painter.with_clip_rect(slice).galley(
                         origin,
-                        self.galley.clone(),
+                        display.clone(),
                         color(palette.text),
                     );
                 }
             }
             painter
                 .with_clip_rect(link)
-                .galley_with_override_text_color(origin, self.galley.clone(), color(palette.link));
+                .galley_with_override_text_color(origin, display.clone(), color(palette.link));
         } else {
-            painter.galley(origin, self.galley.clone(), color(palette.text));
+            painter.galley(origin, display.clone(), color(palette.text));
         }
         if let Some(map) = &self.folded {
             map.paint_previews(painter, &self.galley, origin);

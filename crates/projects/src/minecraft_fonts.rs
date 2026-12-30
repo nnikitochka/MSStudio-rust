@@ -21,6 +21,9 @@ pub struct FontBundle {
     pub partial: bool,
     /// В прежнем кэше нет Unicode-страниц; доступна явная дозагрузка.
     pub needs_legacy_upgrade: bool,
+    /// Индекс замен нужен лишь для видимой обфускации. Впервые вычисляется
+    /// в том же worker, что готовит предпросмотр; разделяется обеими панелями.
+    pub obfuscation: std::sync::OnceLock<render::LoadedObfuscation>,
 }
 
 #[derive(Clone, Debug)]

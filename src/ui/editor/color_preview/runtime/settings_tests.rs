@@ -103,6 +103,7 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
             version: version.into(),
             partial: false,
             needs_legacy_upgrade: false,
+            obfuscation: Default::default(),
             providers: Vec::new(),
         };
         let live = Arc::new(bundle("26.2"));

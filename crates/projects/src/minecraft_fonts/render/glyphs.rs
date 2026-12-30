@@ -11,11 +11,11 @@ use crate::minecraft_fonts::{FontBundle, FontProvider};
 
 use super::{PIXELS_PER_UNIT, PreviewError, legacy_unicode, unihex};
 
-const MAX_PROVIDERS: usize = 64;
+pub(super) const MAX_PROVIDERS: usize = 64;
 const MAX_BITMAP_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ATLAS_SIDE: u32 = 1024;
 const MAX_ATLAS_ALLOCATION: u64 = 8 * 1024 * 1024;
-const MAX_ATLAS_PIXELS: usize = 2 * 1024 * 1024;
+pub(super) const MAX_ATLAS_PIXELS: usize = 2 * 1024 * 1024;
 const MAX_GRID_AXIS: usize = 128;
 const MAX_GRID_CELLS: usize = 4096;
 const MAX_GLYPH_SIDE: usize = 64;
@@ -82,21 +82,21 @@ pub(super) fn resolve(
                     Some((ch, Glyph::space(advance * PIXELS_PER_UNIT)))
                 })
                 .collect(),
-            FontProvider::Bitmap {
-                png,
-                height,
-                ascent,
-                chars,
-            } => bitmap(
-                png,
-                *height,
-                *ascent,
-                chars,
-                wanted,
-                &mut atlas_budget,
-                &mut pixel_budget,
-            )
-            .unwrap_or_default(),
+            provider @ FontProvider::Bitmap { .. } => {
+                let mut glyphs = BTreeMap::new();
+                let result = visit_bitmap(
+                    provider,
+                    |ch| wanted.contains(&ch),
+                    false,
+                    &mut atlas_budget,
+                    |ch, glyph| {
+                        glyphs.insert(ch, glyph);
+                        Some(())
+                    },
+                    &mut pixel_budget,
+                );
+                result.map_or_else(BTreeMap::new, |_| glyphs)
+            }
             FontProvider::LegacyUnicode {
                 sizes,
                 pages,
@@ -130,15 +130,24 @@ pub(super) fn resolve(
     Ok(found)
 }
 
-fn bitmap(
-    png: &[u8],
-    height: u16,
-    ascent: i16,
-    chars: &[String],
-    wanted: &BTreeSet<char>,
+pub(super) fn visit_bitmap(
+    provider: &FontProvider,
+    wanted: impl Fn(char) -> bool,
+    classic_nul: bool,
     atlas_budget: &mut usize,
+    mut emit: impl FnMut(char, Glyph) -> Option<()>,
     pixel_budget: &mut usize,
-) -> Option<BTreeMap<char, Glyph>> {
+) -> Option<bool> {
+    let FontProvider::Bitmap {
+        png,
+        height,
+        ascent,
+        chars,
+    } = provider
+    else {
+        return None;
+    };
+    let (height, ascent) = (*height, *ascent);
     let rows = chars.len();
     let columns = chars.first()?.chars().count();
     if png.len() > MAX_BITMAP_BYTES
@@ -159,7 +168,11 @@ fn bitmap(
                 return None;
             }
             count += 1;
-            if ch != '\0' && wanted.contains(&ch) {
+            if classic_nul && ch == '\0' {
+                // FontRenderer 1.12.2 рисует первый NUL через indexOf, хотя
+                // его ширину для случайной выборки узнаёт из glyph_sizes.
+                positions.entry(ch).or_insert((column, row));
+            } else if ch != '\0' && wanted(ch) {
                 // BitmapProvider сохраняет последнее вхождение code point
                 // внутри одного атласа, но первый провайдер имеет приоритет.
                 positions.insert(ch, (column, row));
@@ -170,7 +183,7 @@ fn bitmap(
         }
     }
     if positions.is_empty() {
-        return Some(BTreeMap::new());
+        return Some(true);
     }
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_ATLAS_SIDE);
@@ -200,7 +213,6 @@ fn bitmap(
     let (cell_w, cell_h) = (png_width / columns, png_height / rows);
     let scale = f32::from(height) / cell_h as f32;
     let target_h = usize::from(height) * PIXELS_PER_UNIT as usize;
-    let mut output = BTreeMap::new();
     for (ch, (column, row)) in positions {
         let (left, top) = (column * cell_w, row * cell_h);
         // В оригинальном BitmapProvider ширина продвижения определяется
@@ -213,7 +225,7 @@ fn bitmap(
             .map_or(0, |x| x + 1);
         let advance = ((ink as f32 * scale).round() + 1.) * PIXELS_PER_UNIT;
         if ink == 0 {
-            output.insert(ch, Glyph::space(advance));
+            emit(ch, Glyph::space(advance))?;
             continue;
         }
         let target_w = (ink as f32 * scale * PIXELS_PER_UNIT).round().max(1.) as usize;
@@ -221,7 +233,7 @@ fn bitmap(
             continue;
         }
         let Some(remaining) = pixel_budget.checked_sub(target_w * target_h) else {
-            break;
+            return Some(false);
         };
         *pixel_budget = remaining;
         let mut rgba = Vec::with_capacity(target_w * target_h * 4);
@@ -232,7 +244,7 @@ fn bitmap(
                 rgba.extend_from_slice(&atlas.get_pixel(sx as u32, sy as u32).0);
             }
         }
-        output.insert(
+        emit(
             ch,
             Glyph {
                 width: target_w,
@@ -242,7 +254,7 @@ fn bitmap(
                 bold_offset: PIXELS_PER_UNIT as i32,
                 rgba,
             },
-        );
+        )?;
     }
-    Some(output)
+    Some(true)
 }

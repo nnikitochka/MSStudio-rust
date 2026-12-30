@@ -106,6 +106,7 @@ struct Rendered {
 pub(super) struct FontPreviewImage {
     pub(super) texture: TextureHandle,
     pub(super) geometry: Arc<SceneGeometry>,
+    pub(super) obfuscation: Option<crate::ui::obfuscation::GameInk>,
     pub(super) fallbacks: Vec<PreviewFallback>,
     pub(super) truncated: bool,
 }
@@ -351,6 +352,7 @@ impl State {
         self.ready = Some(FontPreviewImage {
             texture,
             geometry,
+            obfuscation: raster.obfuscation.map(crate::ui::obfuscation::GameInk::new),
             fallbacks: raster.fallbacks,
             truncated: raster.truncated,
         });
@@ -435,6 +437,7 @@ mod tests {
             providers: Vec::new(),
             partial: true,
             needs_legacy_upgrade: false,
+            obfuscation: Default::default(),
         })
     }
 

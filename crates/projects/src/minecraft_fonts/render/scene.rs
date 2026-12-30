@@ -44,21 +44,12 @@ struct SceneGlyphHit {
     bounds: SceneBounds,
 }
 
-/// Маска не зависит от знака, который скрывает, и не меняется от перекраски.
-pub fn obfuscated_character(index: usize, character: char) -> char {
-    const MASK: [char; 8] = ['A', 'K', 'M', 'R', 'W', 'X', '7', '9'];
-    if character.is_whitespace() {
-        character
-    } else {
-        MASK[index % MASK.len()]
-    }
-}
-
 pub struct SceneGeometry {
     limits: SceneLimits,
     width: i32,
     lines: Vec<Line>,
     glyphs: BTreeMap<char, Glyph>,
+    catalog: Option<std::sync::Arc<super::ObfuscationCatalog>>,
     rows: Vec<SceneBounds>,
     hits: Vec<SceneGlyphHit>,
     truncated: bool,
@@ -74,9 +65,6 @@ impl SceneGeometry {
     ) -> Result<Self, PreviewError> {
         let (mut text_tokens, limited) = tokens(text, spans);
         for token in &mut text_tokens {
-            if token.style.obfuscated {
-                token.character = obfuscated_character(token.offset as usize, token.character);
-            }
             // Раскладка хранит только признаки, которые меняют глиф или его метрики;
             // результат можно перекрасить, не декодируя PNG/Unihex ещё раз.
             token.style = Style {
@@ -85,9 +73,17 @@ impl SceneGeometry {
                 ..Style::default()
             };
         }
+        let mut prepared =
+            PreviewGlyphs::new(bundle, text_tokens.iter().map(|token| token.character))?;
+        if spans.iter().any(|span| span.style.obfuscated) {
+            prepared = prepared.with_obfuscation(bundle);
+        }
         let PreviewGlyphs {
-            glyphs, partial, ..
-        } = PreviewGlyphs::new(bundle, text_tokens.iter().map(|token| token.character))?;
+            glyphs,
+            partial,
+            catalog,
+            ..
+        } = prepared;
         let (lines, layout_limited) = layout(text_tokens, &glyphs, limits.width, limits.rows);
         let width = lines_width(&lines).min(limits.width);
         let too_wide = lines.iter().any(|line| line.width() > width);
@@ -104,6 +100,7 @@ impl SceneGeometry {
             width,
             lines,
             glyphs,
+            catalog,
             rows,
             hits,
             truncated: limited || layout_limited || too_wide,
@@ -130,6 +127,7 @@ impl SceneGeometry {
             &self.glyphs,
             (self.width, self.limits.centered),
             (self.truncated || input_clipped, self.partial),
+            self.catalog.as_ref(),
             default_rgb,
             style_at,
         )

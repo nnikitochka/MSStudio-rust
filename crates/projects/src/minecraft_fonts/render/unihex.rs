@@ -30,6 +30,68 @@ pub(super) fn decode(
     stream_budget: &mut u64,
     pixel_budget: &mut usize,
 ) -> Option<BTreeMap<char, Glyph>> {
+    let mut glyphs = BTreeMap::new();
+    visit(
+        bytes,
+        overrides,
+        stream_budget,
+        |ch| wanted.contains(&ch),
+        |ch, cell| {
+            if cell.blank {
+                glyphs.insert(ch, Glyph::space(cell.advance()));
+            } else if let Some(remaining) = pixel_budget.checked_sub(cell.width * 16) {
+                *pixel_budget = remaining;
+                let mut rgba = Vec::with_capacity(cell.width * 16 * 4);
+                for row in cell.rows {
+                    for bit in cell.left..cell.left + cell.width {
+                        let alpha = if row & (1u32 << (31 - bit)) == 0 {
+                            0
+                        } else {
+                            255
+                        };
+                        rgba.extend_from_slice(&[255, 255, 255, alpha]);
+                    }
+                }
+                glyphs.insert(
+                    ch,
+                    Glyph {
+                        width: cell.width,
+                        height: 16,
+                        ascent: 14,
+                        advance: cell.advance(),
+                        bold_offset: 1,
+                        rgba,
+                    },
+                );
+            }
+            Some(())
+        },
+    )?;
+    Some(glyphs)
+}
+
+pub(super) struct HexCell {
+    pub(super) rows: [u32; 16],
+    pub(super) left: usize,
+    pub(super) width: usize,
+    pub(super) blank: bool,
+}
+
+impl HexCell {
+    pub(super) fn advance(&self) -> f32 {
+        ((self.width / 2 + 1) * 2) as f32
+    }
+}
+
+// Обычный предпросмотр читает только запрошенные глифы. Каталог &k
+// использует тот же декодер, но сохраняет битовые строки без перевода в RGBA.
+pub(super) fn visit(
+    bytes: &[u8],
+    overrides: &[GlyphSizeOverride],
+    stream_budget: &mut u64,
+    wanted: impl Fn(char) -> bool,
+    mut emit: impl FnMut(char, HexCell) -> Option<()>,
+) -> Option<()> {
     if bytes.len() > MAX_ZIP_BYTES
         || overrides.len() > MAX_OVERRIDES
         || overrides
@@ -44,7 +106,6 @@ pub(super) fn decode(
         return None;
     }
     let entries = archive.files().ok()?;
-    let mut glyphs = BTreeMap::new();
     let mut line = Vec::with_capacity(MAX_LINE_BYTES as usize);
     while let Some(entry) = entries.next() {
         let entry = entry.ok()?;
@@ -93,7 +154,7 @@ pub(super) fn decode(
                 // Отдельные Unihex включают зарезервированные code points.
                 continue;
             };
-            if !wanted.contains(&character) {
+            if !wanted(character) {
                 continue;
             }
             let pixels = &line[sep + 1..];
@@ -126,48 +187,21 @@ pub(super) fn decode(
                     },
                     |entry| (usize::from(entry.left), usize::from(entry.right)),
                 );
-            let width = right - left + 1;
-            let advance = ((width / 2 + 1) * 2) as f32;
-            if mask == 0 {
-                glyphs.insert(character, Glyph::space(advance));
-                continue;
-            }
-            let Some(remaining) = pixel_budget.checked_sub(width * 16) else {
-                // Заканчиваем проверку CRC строки/архива, но не сохраняем
-                // дополнительные маски после исчерпания общего бюджета.
-                continue;
-            };
-            *pixel_budget = remaining;
-            let mut rgba = Vec::with_capacity(width * 16 * 4);
-            for row in rows {
-                for bit in left..=right {
-                    let alpha = if row & (1u32 << (31 - bit)) == 0 {
-                        0
-                    } else {
-                        255
-                    };
-                    rgba.extend_from_slice(&[255, 255, 255, alpha]);
-                }
-            }
-            // Unihex oversample = 2, ascent по умолчанию 7 игровых единиц,
-            // advance = floor((right-left+1)/2)+1, bold offset = 0.5.
-            glyphs.insert(
+            emit(
                 character,
-                Glyph {
-                    width,
-                    height: 16,
-                    ascent: 14,
-                    advance,
-                    bold_offset: 1,
-                    rgba,
+                HexCell {
+                    rows,
+                    left,
+                    width: right - left + 1,
+                    blank: mask == 0,
                 },
-            );
+            )?;
         }
         if read != size {
             return None;
         }
     }
-    Some(glyphs)
+    Some(())
 }
 
 fn hex_u32(bytes: &[u8]) -> Option<u32> {

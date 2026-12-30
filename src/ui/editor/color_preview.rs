@@ -83,6 +83,7 @@ pub(super) struct BitmapView {
     texture: TextureHandle,
     width: u32,
     height: u32,
+    obfuscation: Option<crate::ui::obfuscation::GameInk>,
     fallbacks: Vec<PreviewFallback>,
     caret_x: Vec<f32>,
 }
@@ -528,7 +529,10 @@ impl Row {
         self.values
             .iter()
             .filter_map(|v| v.bitmap.as_ref())
-            .map(|b| b.width as usize * b.height as usize * 4)
+            .map(|b| {
+                b.width as usize * b.height as usize * 4
+                    + b.obfuscation.as_ref().map_or(0, |ink| ink.texture_bytes())
+            })
             .sum()
     }
 
@@ -546,6 +550,10 @@ impl Row {
                         + value.boundaries.len() * size_of::<SourceBoundary>()
                         + value.bitmap.as_ref().map_or(0, |bitmap| {
                             size_of::<BitmapView>()
+                                + bitmap
+                                    .obfuscation
+                                    .as_ref()
+                                    .map_or(0, |ink| ink.retained_bytes())
                                 + bitmap.fallbacks.capacity() * size_of::<PreviewFallback>()
                                 + bitmap.caret_x.capacity() * size_of::<f32>()
                         })
@@ -580,6 +588,7 @@ impl Value {
         painter: &Painter,
         job: &mut egui::text::LayoutJob,
         typography: Typography,
+        native_mask: &mut crate::ui::obfuscation::native::Mask,
     ) -> Option<BitmapLayout> {
         let font = FontId::monospace(typography.font_size());
         let padding = preview_padding(typography);
@@ -636,6 +645,15 @@ impl Value {
             ..Default::default()
         };
         job.append(" ", 0., space.clone());
+        let offset = job.text.len();
+        for span in self
+            .styled
+            .spans
+            .iter()
+            .filter(|span| span.style.obfuscated)
+        {
+            native_mask.mark(offset + span.range.start..offset + span.range.end);
+        }
         for section in &styled.sections {
             job.append(
                 &styled.text[section.byte_range.start.0..section.byte_range.end.0],
@@ -685,6 +703,9 @@ impl BitmapLayout {
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             Color32::WHITE,
         );
+        if let Some(ink) = &self.view.obfuscation {
+            ink.paint(&painter, rect, scale);
+        }
         for glyph in &self.view.fallbacks {
             let p = pos2(
                 rect.left() + glyph.x * scale,

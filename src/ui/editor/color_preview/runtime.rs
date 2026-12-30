@@ -404,6 +404,7 @@ impl Runtime {
             }
         }
         let prefs = state.color_preview_settings().clone();
+        crate::ui::obfuscation::set_animation(ctx, prefs.animate_obfuscated_text);
         let needs_bundle = prefs.enabled && prefs.font == ColorPreviewFont::Minecraft;
         let version = if needs_bundle {
             state.editor_minecraft_version()
@@ -632,6 +633,9 @@ impl Runtime {
                                         texture,
                                         width: bitmap.width,
                                         height: bitmap.height,
+                                        obfuscation: bitmap
+                                            .obfuscation
+                                            .map(crate::ui::obfuscation::GameInk::new),
                                         fallbacks: bitmap.fallbacks,
                                         caret_x: bitmap.caret_x,
                                     })
@@ -698,13 +702,22 @@ impl Runtime {
             // предварительно измеренные элементы за границами viewport.
             rows.sort_by_key(|(line, _)| (!work.onscreen.contains(line), *line));
             let glyphs = bundle.as_ref().and_then(|b| {
-                PreviewGlyphs::new(
+                let glyphs = PreviewGlyphs::new(
                     b,
                     rows.iter()
                         .flat_map(|(_, r)| r.values.iter())
                         .flat_map(|v| v.styled.text.chars()),
                 )
-                .ok()
+                .ok()?;
+                if rows
+                    .iter()
+                    .flat_map(|(_, row)| &row.values)
+                    .any(|value| value.styled.spans.iter().any(|span| span.style.obfuscated))
+                {
+                    Some(glyphs.with_obfuscation(b))
+                } else {
+                    Some(glyphs)
+                }
             });
             if let Some(glyphs) = glyphs {
                 let mut remaining = work.bitmap_budget;
@@ -723,7 +736,7 @@ impl Runtime {
                         remaining,
                     ) && bitmap.caret_x.len() == value.boundaries.len()
                     {
-                        remaining -= bitmap.rgba.len();
+                        remaining -= bitmap.texture_bytes();
                         value.bitmap = Some(bitmap);
                     }
                 }

@@ -222,6 +222,7 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
             version: "26.2".into(),
             partial: false,
             needs_legacy_upgrade: false,
+            obfuscation: Default::default(),
             providers: Vec::new(),
         })))
         .unwrap();
