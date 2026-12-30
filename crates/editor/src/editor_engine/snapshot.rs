@@ -12,6 +12,8 @@ pub(super) struct Content {
 /// пока кто-либо ещё держит предыдущий снимок.
 #[derive(Clone)]
 pub struct DocumentSnapshot {
+    // Кроме монотонной ревизии для действий знаем точное состояние Undo/Redo.
+    pub(super) state: u64,
     pub(super) content: Arc<Content>,
     pub(super) revision: Revision,
 }

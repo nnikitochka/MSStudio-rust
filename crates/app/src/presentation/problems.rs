@@ -12,7 +12,7 @@ pub struct ProblemRow {
     pub message: Key,
     pub required_path: Option<Arc<str>>,
     pub line: usize,
-    pub action: Action,
+    pub action: Option<Action>,
 }
 
 impl ProblemRow {
@@ -83,10 +83,11 @@ impl Presentation {
         let mut rows = Vec::new();
         let mut notice = Some(Key::ProblemsUnavailable);
         if let Some(document) = &document {
-            if let Some(analysis) = document.analysis() {
+            if let Some(analysis) = document.highlight_analysis() {
+                let current = document.diagnostics_current();
                 let format = analysis.format();
                 notice = None;
-                for diagnostic in analysis.diagnostics() {
+                for diagnostic in analysis.display_diagnostics() {
                     if diagnostic.kind.is_problem() {
                         let byte = diagnostic.range.start;
                         // В списке нужен номер строки, без лишнего подсчёта
@@ -100,7 +101,9 @@ impl Presentation {
                             ),
                             required_path: required_path(diagnostic.reason).cloned(),
                             line: document.line_index(byte) + 1,
-                            action: Action::NavigateDiagnosticAt(id, generation, revision, byte),
+                            action: current.then_some(Action::NavigateDiagnosticAt(
+                                id, generation, revision, byte,
+                            )),
                         });
                     } else if notice.is_none() {
                         // Лимит/неполный анализ не являются ошибкой в файле.
@@ -111,14 +114,30 @@ impl Presentation {
                         ));
                     }
                 }
+                if !current && document.published_counts().is_some_and(|s| s.unavailable) {
+                    notice = Some(diagnostic_error_key(
+                        format,
+                        SyntaxDiagnosticKind::Unavailable,
+                        None,
+                    ));
+                } else if !current && !rows.is_empty() {
+                    notice = Some(Key::ProblemsChecking);
+                }
                 if rows.is_empty() && notice.is_none() {
-                    notice = Some(Key::ProblemsNone);
+                    notice = Some(if current {
+                        Key::ProblemsNone
+                    } else {
+                        Key::ProblemsChecking
+                    });
                 }
             } else if document.syntax_format().is_some() {
                 notice = Some(Key::ProblemsChecking);
             }
         }
-        let count_label = if notice.is_none() || notice == Some(Key::ProblemsNone) {
+        let count_label = if notice.is_none()
+            || notice == Some(Key::ProblemsNone)
+            || (notice == Some(Key::ProblemsChecking) && !rows.is_empty())
+        {
             Some(Key::ProblemsCount)
         } else if !rows.is_empty() {
             Some(Key::ProblemsPartialCount)
@@ -374,7 +393,7 @@ mod tests {
             .diagnostics()
             .find(|d| d.kind.is_error())
             .unwrap();
-        assert_eq!(state.dispatch(row.action), Effect::Changed);
+        assert_eq!(state.dispatch(row.action.unwrap()), Effect::Changed);
         assert_eq!(
             state.workspace.caret(file),
             old.line_column(expected.range.start)
@@ -393,14 +412,55 @@ mod tests {
                 Path::new("probe.properties"),
             )
         ));
-        assert_eq!(state.dispatch(row.action), Effect::None);
+        assert_eq!(state.dispatch(row.action.unwrap()), Effect::None);
         state.workspace.open(FileId::Plugin);
-        assert_eq!(state.dispatch(row.action), Effect::None);
+        assert_eq!(state.dispatch(row.action.unwrap()), Effect::None);
         let other = state.model().problems.unwrap().file.unwrap();
         assert_eq!(other.id, FileId::Plugin);
         assert!(other.rows.is_empty());
         assert!(other.notice == Some(Key::ProblemsUnavailable));
         assert!(state.problems_model(None).file.is_none());
+    }
+
+    #[test]
+    fn unchanged_problem_remains_visible_without_a_pending_navigation_action() {
+        let mut state = Presentation::default();
+        let id = FileId::ServerProperties;
+        let source = "name=ok\nkey=\\uXYZQ\n";
+        assert!(state.workspace.insert_loaded(
+            id,
+            LoadedDocument::new(source.to_owned(), Ok(None), Path::new("probe.properties"))
+        ));
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        let row = state.model().problems.unwrap().file.unwrap().rows.remove(0);
+        let old_action = row.action.expect("checked row");
+        state.dispatch(Action::FocusEditor);
+        let view = state.workspace.editor_buffer_view(id).unwrap();
+        assert!(
+            state
+                .apply_editor_batch(
+                    EditorBatch {
+                        id,
+                        epoch: state.workspace.epoch(),
+                        generation: state.workspace.edit_generation(id),
+                        revision: view.revision,
+                        commands: vec![EditorInput::ReplaceRange {
+                            range: 5..5,
+                            text: "Ж".to_owned()
+                        }],
+                    },
+                    Instant::now()
+                )
+                .changed
+        );
+        let pending = state.model().problems.unwrap().file.unwrap();
+        assert_eq!(pending.rows.len(), 1);
+        assert!(pending.rows[0].action.is_none());
+        assert_eq!(pending.rows[0].line, row.line);
+        assert!(
+            pending.rows[0].message == row.message && pending.notice == Some(Key::ProblemsChecking)
+        );
+        assert_eq!(state.dispatch(old_action), Effect::None);
     }
 
     #[test]
@@ -413,7 +473,9 @@ mod tests {
             LoadedDocument::new(source.to_owned(), Ok(None), Path::new("probe.properties"))
         ));
         state.dispatch(Action::ActivatePanel(PanelId::Problems));
-        let action = state.model().problems.unwrap().file.unwrap().rows[0].action;
+        let action = state.model().problems.unwrap().file.unwrap().rows[0]
+            .action
+            .unwrap();
         state.dispatch(Action::FocusEditor);
         let view = state.workspace.editor_buffer_view(id).unwrap();
         let changed = state.apply_editor_batch(

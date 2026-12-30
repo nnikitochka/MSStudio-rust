@@ -153,14 +153,14 @@ impl PartialEq for HoconDocumentPin {
 }
 
 pub(super) struct Projection {
-    previous: PreviewMetadata,
+    local: Arc<SyntaxSnapshot>,
     versions: HoconVersions,
     complete: bool,
 }
 
 impl Projection {
     pub(super) fn bytes(&self) -> usize {
-        self.previous.bytes()
+        self.local.bytes()
             + self
                 .versions
                 .iter()
@@ -253,6 +253,19 @@ impl PreviewMetadata {
         self.pending_hocon_usage_labels = (!labels.is_empty()).then_some(labels);
     }
 
+    fn hocon_pin(&self) -> Option<HoconDocumentPin> {
+        let snapshot = self.exact_hocon()?;
+        let root = match &snapshot.hocon_graph {
+            Some(projection) => &projection.local,
+            None => snapshot,
+        };
+        let SyntaxAnalysis::Hocon(analysis) = &root.analysis else {
+            return None;
+        };
+        (analysis.needs_graph() || analysis.has_declarations())
+            .then(|| HoconDocumentPin(Arc::downgrade(root)))
+    }
+
     fn exact_hocon(&self) -> Option<&Arc<SyntaxSnapshot>> {
         let AnalysisSnapshot::Authoritative(snapshot) = self.analysis.as_ref()? else {
             return None;
@@ -262,6 +275,75 @@ impl PreviewMetadata {
 }
 
 impl PreviewText {
+    /// Полный более ранний проход может обновить число у всё ещё той же
+    /// физической строки. На новую версию переходы и списки мест не переносим.
+    fn apply_elapsed_usage_counts(
+        &mut self,
+        completed: &Self,
+        map: Option<&crate::domain::editor_engine::SourceMap>,
+    ) {
+        let Some(snapshot) = completed.hocon_usage_lenses() else {
+            return;
+        };
+        let fallback = map
+            .is_none()
+            .then(|| msstudio_languages::UnchangedRanges::between(&completed.text, &self.text));
+        let unchanged = |range: Range<usize>| match map {
+            Some(map) => map.unchanged(range),
+            None => fallback.as_ref()?.unchanged(range),
+        };
+        let mut labels: BTreeMap<_, _> = self
+            .metadata
+            .pending_hocon_usage_labels
+            .iter()
+            .flat_map(|labels| labels.iter())
+            .map(|label| (range_order(&label.range), label.clone()))
+            .collect();
+        for declaration in &snapshot.declarations {
+            let old = completed.line_range(declaration.line);
+            let Some(mapped) = unchanged(old) else {
+                continue;
+            };
+            let line = self.line_index(mapped.start);
+            if self.line_range(line) != mapped {
+                continue;
+            }
+            let Some(range) = unchanged(declaration.range.clone()) else {
+                continue;
+            };
+            let key = range_order(&range);
+            let proven = snapshot.complete && declaration.complete;
+            if !proven
+                && labels
+                    .get(&key)
+                    .is_some_and(|l| l.count >= declaration.usages.len())
+            {
+                continue;
+            }
+            if declaration.usages.is_empty() {
+                if proven {
+                    labels.remove(&key);
+                }
+            } else {
+                labels.insert(
+                    key,
+                    HoconUsageLabel {
+                        range,
+                        line,
+                        count: declaration.usages.len(),
+                        complete: proven,
+                    },
+                );
+            }
+        }
+        self.metadata.pending_hocon_usage_labels =
+            (!labels.is_empty()).then(|| Arc::new(labels.into_values().collect()));
+    }
+
+    pub(crate) fn hocon_candidate_pin(&self) -> Option<HoconDocumentPin> {
+        self.metadata.hocon_pin()
+    }
+
     pub fn hocon_usage_lenses(&self) -> Option<&Arc<HoconUsageLenses>> {
         self.metadata.exact_hocon()?;
         self.metadata.hocon_usage_lenses.as_ref()
@@ -330,17 +412,17 @@ impl PreviewText {
                     HoconDiagnosticKind::ResourceLimit | HoconDiagnosticKind::Unavailable
                 )
             });
-            let mut previous = self.metadata.clone();
-            // При откате графа возвращаются синтаксические метаданные.
-            // Подписи храним в одном месте, а не в основании проекции.
-            previous.hocon_usage_lenses = None;
-            previous.pending_hocon_usage_labels = None;
+            // Для повторного семантического прохода нужен только локальный AST,
+            // а не вторая копия UI-состояния до прошлой публикации.
+            let Some(local) = self.metadata.exact_hocon().cloned() else {
+                return self;
+            };
             self.set_syntax_analysis(SyntaxAnalysis::Hocon(analysis));
             if let Some(AnalysisSnapshot::Authoritative(snapshot)) = &mut self.metadata.analysis {
                 Arc::get_mut(snapshot)
                     .expect("new syntax snapshot")
                     .hocon_graph = Some(Box::new(Projection {
-                    previous,
+                    local,
                     versions,
                     complete,
                 }));
@@ -352,9 +434,20 @@ impl PreviewText {
     pub(crate) fn with_hocon_usages(mut self, usages: Option<HoconUsageLenses>) -> Self {
         // Файл без импортов сохраняет уже построенный штатный синтаксический
         // снимок; не копируем AST только ради счётчиков использований.
+        let staged = self.metadata.awaiting_graph || self.metadata.paint_override.is_some();
+        self.metadata.awaiting_graph = false;
+        self.metadata.paint_override = None;
+        if staged && let Some(analysis) = self.analysis() {
+            self.metadata.published_counts =
+                Some(analysis::DiagnosticCounts::from_analysis(analysis));
+        }
         if let Some(usages) = usages {
             self.metadata.keep_unconfirmed_usage_labels(&usages);
             self.metadata.hocon_usage_lenses = Some(Arc::new(usages));
+        } else {
+            // Отсутствие результата обратного поиска не значит ноль. Прямая
+            // диагностика готова, старые места нельзя выдавать за текущие.
+            self.metadata.pending_hocon_usage_labels = self.metadata.take_visual_usage_labels();
         }
         self
     }
@@ -378,17 +471,87 @@ impl Workspace {
     }
 
     pub(crate) fn hocon_pin(&self, id: FileId) -> Option<HoconDocumentPin> {
-        let metadata = self.editor_metadata(id)?;
-        let snapshot = metadata.exact_hocon()?;
-        let root = match &snapshot.hocon_graph {
-            Some(projection) => projection.previous.exact_hocon()?,
-            None => snapshot,
+        self.editor_metadata(id)?.hocon_pin()
+    }
+
+    pub(crate) fn revoke_hocon_evidence(&mut self, id: FileId) {
+        if let Some(mut pending) = self.document(id)
+            && pending.syntax_format() == Some(SyntaxFormat::Hocon)
+        {
+            let old = pending.metadata.bytes();
+            pending.invalidate_external_diagnostics();
+            // До резервирования освобождаем прежний производный граф: он
+            // больше не даёт прав ни подсветке, ни переходам.
+            if let Some(local) = pending
+                .metadata
+                .exact_hocon()
+                .and_then(|snap| snap.hocon_graph.as_ref())
+                .map(|g| g.local.clone())
+            {
+                pending.metadata.analysis = Some(AnalysisSnapshot::Authoritative(local));
+                pending.metadata.first_error = None;
+            }
+            let total = self
+                .preview_storage_bytes(id)
+                .unwrap_or_default()
+                .saturating_sub(old)
+                .saturating_add(pending.metadata.bytes());
+            if !self.reserve_preview(id, total) {
+                // Не удерживаем даже корректную визуальную копию сверх лимита.
+                pending.metadata.paint_override = None;
+                if matches!(
+                    pending.metadata.analysis,
+                    Some(AnalysisSnapshot::Projected(_))
+                ) {
+                    pending.metadata.analysis = None;
+                }
+                pending.metadata.published_counts = None;
+            }
+            self.replace_hocon_metadata(id, pending.metadata);
+        }
+    }
+
+    pub(crate) fn mark_hocon_unavailable(&mut self, id: FileId) {
+        self.revoke_hocon_evidence(id);
+        if let Some(mut pending) = self.document(id) {
+            pending.metadata.awaiting_graph = true; // Локальный AST служит только входом следующей попытки.
+            pending
+                .metadata
+                .published_counts
+                .get_or_insert_with(Default::default)
+                .unavailable = true;
+            pending.metadata.hocon_usage_lenses = None;
+            pending.metadata.pending_hocon_usage_labels = None;
+            self.replace_hocon_metadata(id, pending.metadata);
+        }
+    }
+
+    pub(crate) fn publish_elapsed_hocon(&mut self, id: FileId, completed: &PreviewText) -> bool {
+        let Some(mut pending) = self.document(id) else {
+            return false;
         };
-        let SyntaxAnalysis::Hocon(analysis) = &root.analysis else {
-            return None;
+        if pending.analysis().is_some()
+            && !pending.needs_hocon_forward_graph()
+            && pending.hocon_usage_lenses().is_some()
+        {
+            return false;
+        }
+        let map = self.elapsed_source_map(id, completed);
+        pending.publish_elapsed_analysis(completed, map.as_ref());
+        pending.apply_elapsed_usage_counts(completed, map.as_ref());
+        let Some(old) = self.editor_metadata(id) else {
+            return false;
         };
-        (analysis.needs_graph() || analysis.has_declarations())
-            .then(|| HoconDocumentPin(Arc::downgrade(root)))
+        let bytes = self
+            .preview_storage_bytes(id)
+            .unwrap_or_default()
+            .saturating_sub(old.bytes())
+            .saturating_add(pending.metadata.bytes());
+        if !self.reserve_preview(id, bytes) {
+            return false;
+        }
+        self.replace_hocon_metadata(id, pending.metadata);
+        true
     }
 
     pub(crate) fn hocon_depends_on(&self, id: FileId, path: &Path) -> bool {
@@ -430,7 +593,7 @@ impl Workspace {
             .editor_metadata(id)
             .and_then(PreviewMetadata::exact_hocon)
             .and_then(|snapshot| snapshot.hocon_graph.as_ref())
-            .map(|graph| graph.previous.clone());
+            .map(|graph| graph.local.clone());
         self.invalidate_hocon_usages(id, previous, keep_labels);
     }
 
@@ -441,7 +604,7 @@ impl Workspace {
     fn invalidate_hocon_usages(
         &mut self,
         id: FileId,
-        previous: Option<PreviewMetadata>,
+        previous: Option<Arc<SyntaxSnapshot>>,
         keep_labels: bool,
     ) {
         let Some(metadata) = self.editor_metadata(id) else {
@@ -455,10 +618,13 @@ impl Workspace {
             let labels = keep_labels
                 .then(|| current.take_visual_usage_labels())
                 .flatten();
-            let mut metadata = previous.unwrap_or(current);
-            metadata.hocon_usage_lenses = None;
-            metadata.pending_hocon_usage_labels = labels;
-            self.replace_hocon_metadata(id, metadata);
+            if let Some(local) = previous {
+                current.analysis = Some(AnalysisSnapshot::Authoritative(local));
+                current.first_error = None;
+            }
+            current.hocon_usage_lenses = None;
+            current.pending_hocon_usage_labels = labels;
+            self.replace_hocon_metadata(id, current);
         }
     }
 

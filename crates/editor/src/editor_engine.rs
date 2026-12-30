@@ -18,6 +18,8 @@ mod history;
 mod line_index;
 mod selection;
 mod snapshot;
+mod source_map;
+pub use source_map::SourceMap;
 #[cfg(test)]
 mod tests;
 
@@ -208,6 +210,7 @@ impl EditorBuffer {
                     sequence: 0,
                 },
                 content: Arc::new(Content { text, lines }),
+                state: 0,
             },
             limit,
             read_only,
@@ -491,6 +494,8 @@ impl EditorBuffer {
             return Err(EditError::BudgetRejected);
         }
         let entry = Entry {
+            before_state: self.current.state,
+            after_state: sequence,
             changes: plan
                 .into_iter()
                 .map(|edit| Delta {
@@ -514,6 +519,7 @@ impl EditorBuffer {
             new_len,
             full,
         );
+        self.current.state = entry.after_state;
         self.selections = next;
         self.record_change(expected, &entry, true);
         self.history.push(entry);
@@ -714,6 +720,7 @@ impl EditorBuffer {
                 entry.after_len,
                 full,
             );
+            self.current.state = entry.after_state;
             self.selections = entry.after.clone();
             self.record_change(before, &entry, true);
             self.history.undo.push_back(entry);
@@ -725,6 +732,7 @@ impl EditorBuffer {
                 entry.before_len,
                 full,
             );
+            self.current.state = entry.before_state;
             self.selections = entry.before.clone();
             self.record_change(before, &entry, false);
             self.history.redo.push(entry);

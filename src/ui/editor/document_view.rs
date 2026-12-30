@@ -891,6 +891,7 @@ impl Studio {
                 if let Some(pointer) = response.hover_pos()
                     && response.hovered()
                     && galley.rect.translate(origin.to_vec2()).contains(pointer)
+                    && active.document.diagnostics_current()
                     && let Some(crate::workspace::SyntaxAnalysis::Hocon(analysis)) =
                         active.document.analysis()
                     && let Some(diagnostic) =
@@ -996,7 +997,7 @@ impl Studio {
                 || occurrences.is_some()
                 || inspection_status
                     .as_ref()
-                    .is_some_and(|status| !status.pending && status.errors > 0);
+                    .is_some_and(|status| status.errors > 0);
             sticky_hovered = sticky_layout.paint(
                 ui,
                 active,

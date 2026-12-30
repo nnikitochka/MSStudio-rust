@@ -19,34 +19,24 @@ use crate::{
 
 pub(super) struct Pending {
     token: Arc<AtomicBool>,
-    receiver: Receiver<Response>,
-}
-
-enum Response {
-    Forward(PreviewText),
-    Complete(Option<PreviewText>),
+    receiver: Receiver<Option<PreviewText>>,
 }
 
 impl ProjectIo {
     pub fn poll_hocon_graph(&mut self, host: &IoHost, state: &mut Presentation) -> bool {
+        if let Some(watcher) = &self.build_watch.watcher {
+            watcher.set_hocon_inputs(state.watches_hocon_inputs());
+        }
         self.poll_hocon_index(host, state);
         state.sync_hocon_graph();
         let mut changed = false;
         if let Some(pending) = &self.hocon_pending {
-            loop {
-                match pending.receiver.try_recv() {
-                    Ok(Response::Forward(preview)) => {
-                        changed |= state.finish_hocon_graph(&pending.token, preview);
-                    }
-                    Ok(Response::Complete(preview)) => {
-                        if let Some(preview) = preview {
-                            changed |= state.finish_hocon_graph(&pending.token, preview);
-                        }
-                        break;
-                    }
-                    Err(TryRecvError::Disconnected) => break,
-                    Err(TryRecvError::Empty) => return changed,
+            match pending.receiver.try_recv() {
+                Ok(Some(preview)) => changed |= state.finish_hocon_graph(&pending.token, preview),
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    changed |= state.fail_hocon_worker(&pending.token)
                 }
+                Err(TryRecvError::Empty) => return changed,
             }
             self.hocon_pending = None;
         }
@@ -64,14 +54,11 @@ impl ProjectIo {
             .name("msstudio-editor-hocon".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute_with_forward(repository.ok()?, request, |preview| {
-                        let _ = sender.send(Response::Forward(preview));
-                        wake();
-                    })
+                    execute(repository.ok()?, request)
                 }))
                 .ok()
                 .flatten();
-                let _ = sender.send(Response::Complete(result));
+                let _ = sender.send(result);
                 wake();
             });
         if spawn.is_err() {
@@ -81,15 +68,14 @@ impl ProjectIo {
     }
 }
 
-#[cfg(test)]
-fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewText> {
+pub(super) fn execute(repository: ProjectRepository, request: Request) -> Option<PreviewText> {
     execute_with_forward(repository, request, |_| {})
 }
 
 fn execute_with_forward(
     repository: ProjectRepository,
     request: Request,
-    mut forward: impl FnMut(PreviewText),
+    mut forward: impl FnMut(&PreviewText),
 ) -> Option<PreviewText> {
     let Request {
         scope,
@@ -132,7 +118,7 @@ fn execute_with_forward(
     let publish_forward = analysis.is_some() && document.has_hocon_declarations();
     let preview = document.clone().with_hocon_graph(analysis, versions);
     if publish_forward {
-        forward(preview.clone());
+        forward(&preview);
     }
     let usages = if document.has_hocon_declarations() && !cancel.load(Ordering::Relaxed) {
         super::hocon_usages::build(&project, &request)
@@ -497,7 +483,7 @@ mod tests {
         let expected = start..start + "warm Shade".len();
         let other = source.rfind("warmShade").unwrap() + 1;
         let other = other..other + "warmShade".len();
-        let verify = |f: &EditingFixture| {
+        let verify = |f: &EditingFixture, stage: &str| {
             let doc = graphed_document(f);
             let analysis = doc.analysis().unwrap();
             let errors: Vec<_> = analysis
@@ -507,7 +493,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 errors,
-                [(SyntaxDiagnosticKind::UnresolvedReference, expected.clone())]
+                [(SyntaxDiagnosticKind::UnresolvedReference, expected.clone())],
+                "{stage}"
             );
             assert_eq!(
                 analysis.reference_declaration(&other).unwrap().0,
@@ -525,11 +512,11 @@ mod tests {
             });
             f.state.sync_hocon_graph();
         };
-        verify(&f);
+        verify(&f, "confirmed");
         watch(&mut f, "screen.conf");
-        verify(&f);
+        verify(&f, "own save");
         f.state.hocon_index_completed(&scope);
-        verify(&f);
+        verify(&f, "index ready");
         let request = f.state.take_hocon_request().unwrap();
         let token = request.cancel.clone();
         let stale = execute_with_forward(f.repo.clone(), request, |_| {
@@ -541,7 +528,7 @@ mod tests {
         // изменение настоящего импорта в этом промежутке должно снять и прямые ссылки.
         watch(&mut f, "another.conf");
         assert!(!f.state.finish_hocon_graph(&token, stale));
-        verify(&f);
+        verify(&f, "unrelated consumer");
         fs::write(&import, "warmShade = 1\n\"warm Shade\" = 2\n").unwrap();
         watch(&mut f, "colors.conf");
         assert!(
@@ -621,10 +608,12 @@ mod tests {
         pending(&f, start..start + 5, 1, 1);
         let request = f.state.take_hocon_request().expect("новый снимок");
         let token = request.cancel.clone();
-        let mut forwarded = None;
-        let done = execute_with_forward(f.repo.clone(), request, |p| forwarded = Some(p)).unwrap();
-        assert!(f.state.finish_hocon_graph(&token, forwarded.unwrap()));
-        pending(&f, start..start + 5, 1, 1);
+        let done = execute_with_forward(f.repo.clone(), request, |_| {
+            // Прямой проход ещё не публикуется: доступны только прежние визуальные подписи.
+            pending(&f, start..start + 5, 1, 1);
+            assert!(graphed_document(&f).hocon_usage_lenses().is_none());
+        })
+        .unwrap();
         assert!(f.state.finish_hocon_graph(&token, done));
         usages(&f, "label", 1);
         assert_eq!(f.state.dispatch(nav), Effect::None);
@@ -742,7 +731,8 @@ mod tests {
         let token = request.cancel.clone();
         let result = execute(f.repo.clone(), request).unwrap();
         replace(&mut f, end..end, "extra = 1\n");
-        assert!(!f.state.finish_hocon_graph(&token, result));
+        assert!(f.state.finish_hocon_graph(&token, result));
+        assert!(graphed_document(&f).analysis().is_none());
         pending(&f, 0..5, 0, 1);
         analyze(&mut f);
         resolve(&mut f);
@@ -932,7 +922,11 @@ mod tests {
         assert!(problems.rows[0].warning);
         assert!(problems.rows[0].message == crate::localization::Key::HoconEmptyInclude);
         assert_eq!(problems.rows[0].line, 1);
-        assert_ne!(f.state.dispatch(problems.rows[0].action), Effect::None);
+        assert_ne!(
+            f.state
+                .dispatch(problems.rows[0].action.expect("confirmed warning action")),
+            Effect::None
+        );
         let origin = "include \"defaults.conf\"\n";
         replace(&mut f, origin.len()..origin.len(), "# комментарий");
         analyze(&mut f);
@@ -1042,6 +1036,138 @@ mod tests {
         action(&mut f.state, &f.repo, Action::SelectRoot(first));
         resolve(&mut f);
         assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 1);
+    }
+
+    #[test]
+    fn failed_graph_retries_once_then_reports_unavailable_until_new_input() {
+        let mut f = fixture();
+        f.state.sync_build_watch();
+        let request = f.state.take_hocon_request().unwrap();
+        assert!(!f.state.fail_hocon_worker(&request.cancel));
+        let retry = f
+            .state
+            .take_hocon_request()
+            .expect("одна повторная попытка");
+        assert!(f.state.fail_hocon_worker(&retry.cancel));
+        assert!(f.state.take_hocon_request().is_none());
+        f.state.sync_hocon_graph();
+        assert!(f.state.take_hocon_request().is_none());
+        assert!(f.state.model().editor.syntax().unwrap().unavailable);
+        replace(&mut f, SOURCE.len()..SOURCE.len(), "# changed");
+        analyze(&mut f);
+        resolve(&mut f);
+        assert!(graphed_document(&f).diagnostics_current());
+        assert!(!f.state.model().editor.syntax().unwrap().unavailable);
+    }
+
+    #[test]
+    fn in_flight_graph_keeps_own_watch_but_rejects_changed_json_while_typing() {
+        use crate::domain::projects::{HoconChanges, WatchEvent};
+        let source = "include \"values.json\"\nref = ${missing}\n";
+        let mut f = EditingFixture::for_file("screen.conf", source);
+        fs::write(f.root.join("values.json"), "{}").unwrap();
+        let (_, scope) = f.state.sync_build_watch().unwrap();
+        let watch = |f: &mut EditingFixture, path: &str| {
+            f.state.build_watch_event(WatchEvent {
+                scope: scope.clone(),
+                available: true,
+                artifacts: false,
+                hocon_only: true,
+                hocon: HoconChanges::Paths(vec![path.into()]),
+            });
+            f.state.sync_hocon_graph();
+        };
+        let request = f.state.take_hocon_request().unwrap();
+        let token = request.cancel.clone();
+        let old = execute(f.repo.clone(), request).unwrap();
+        watch(&mut f, "screen.conf");
+        assert!(!token.load(Ordering::Relaxed));
+        replace(&mut f, source.len()..source.len(), "# typed");
+        fs::write(f.root.join("values.json"), "{\"missing\": 1}").unwrap();
+        watch(&mut f, "values.json");
+        assert!(token.load(Ordering::Relaxed));
+        assert!(!f.state.finish_hocon_graph(&token, old));
+        analyze(&mut f);
+        resolve(&mut f);
+        assert_eq!(f.state.model().editor.syntax().unwrap().errors, 0);
+    }
+
+    #[test]
+    fn unavailable_backward_facts_do_not_hide_finished_local_diagnostics_or_prove_zero() {
+        let base = "value = 1\nuse = ${value}\n";
+        let mut f = EditingFixture::for_file("screen.conf", base);
+        resolve(&mut f);
+        usages(&f, "value", 1);
+        replace(&mut f, base.len()..base.len(), "# edit");
+        analyze(&mut f);
+        let stage = graphed_document(&f);
+        assert!(!stage.diagnostics_current());
+        let complete = stage.with_hocon_usages(None);
+        assert!(complete.diagnostics_current());
+        assert_eq!(complete.published_counts().unwrap().errors, 0);
+        assert!(complete.hocon_usage_lenses().is_none());
+        let labels = complete.pending_hocon_usage_labels().unwrap();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.range == (0..5) && label.count == 1)
+        );
+    }
+
+    #[test]
+    fn held_hocon_input_publishes_completed_counts_without_stale_navigation_or_dropping_latest() {
+        let base = "include \"defaults.conf\"\nlabel = 1\nfirst = ${label}\n";
+        let mut f = EditingFixture::for_file("screen.conf", base);
+        fs::write(f.root.join("defaults.conf"), "external = 3\n").unwrap();
+        resolve(&mut f);
+        usages(&f, "label", 1);
+        let addition = "second = ${label}\n";
+        replace(&mut f, base.len()..base.len(), addition);
+        let (record, _) = f.state.next_save(Instant::now(), true);
+        let end = base.len() + addition.len();
+        replace(&mut f, end..end, "# a");
+        f.save(record.unwrap()).unwrap();
+        let request = f
+            .state
+            .take_hocon_request()
+            .expect("завершённый, но не последний Record");
+        let token = request.cancel.clone();
+        let done = execute(f.repo.clone(), request).unwrap();
+        // Второе изменение перед декларацией, первое после: общий
+        // prefix/suffix не доказывает неизменность середины, история доказывает.
+        replace(&mut f, 0..0, "#\n");
+        assert!(f.state.finish_hocon_graph(&token, done));
+        let current = graphed_document(&f);
+        assert!(current.analysis().is_none());
+        assert!(!current.diagnostics_current());
+        assert!(current.hocon_usage_lenses().is_none());
+        let start = base.find("label =").unwrap();
+        pending(&f, start + 2..start + 7, 2, 2);
+        analyze(&mut f);
+        resolve(&mut f);
+        usages(&f, "label", 2);
+        assert!(graphed_document(&f).diagnostics_current());
+    }
+
+    #[test]
+    fn latest_yaml_record_crossed_by_typing_updates_only_visual_diagnostics() {
+        let base = "name: ok\n";
+        let mut f = EditingFixture::for_file("screen.yml", base);
+        let bad = "broken: [}\n";
+        replace(&mut f, base.len()..base.len(), bad);
+        let (job, _) = f.state.next_save(Instant::now(), true);
+        let job = job.unwrap();
+        let count = job.analyze().published_counts().unwrap().errors;
+        assert!(count > 0);
+        let end = base.len() + bad.len();
+        replace(&mut f, end..end, "# unrelated");
+        f.save(job).unwrap();
+        let visual = graphed_document(&f);
+        assert_eq!(visual.published_counts().unwrap().errors, count);
+        assert!(visual.analysis().is_none());
+        assert!(!visual.diagnostics_current());
+        analyze(&mut f);
+        assert!(graphed_document(&f).diagnostics_current());
     }
 
     #[test]

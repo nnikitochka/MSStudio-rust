@@ -8,6 +8,7 @@ fn hocon_content_reports_only_the_changed_file_after_creation() {
     let root = area.dir("build");
     std::fs::create_dir(root.join("nested")).unwrap();
     std::fs::write(root.join("nested/nearby.yml"), "old").unwrap();
+    std::fs::write(root.join("nested/input.json"), "{}").unwrap();
     let project = repo.create("Hocon").unwrap();
     let project = repo.add_root(&project.id(), "Build", &root).unwrap();
     let scope = WatchScope {
@@ -45,6 +46,14 @@ fn hocon_content_reports_only_the_changed_file_after_creation() {
         "{event:?}"
     );
     assert_eq!(event.hocon, HoconChanges::Paths(vec![relative.clone()]));
+
+    watcher.set_hocon_inputs(true);
+    let imported = std::path::PathBuf::from("nested/input.json");
+    std::fs::write(root.join(&imported), "{\"value\":1}").unwrap();
+    let event = take();
+    assert!(event.available && event.hocon_only && !event.artifacts);
+    assert_eq!(event.hocon, HoconChanges::Paths(vec![imported]));
+    watcher.set_hocon_inputs(false);
 
     std::fs::remove_file(file).unwrap();
     let event = take();
@@ -452,4 +461,22 @@ fn ordinary_rename_batch_does_not_rearm_but_new_directory_does() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     std::fs::write(incoming.join("new.yml"), "x").unwrap();
     assert!(wait(&watcher).available);
+}
+
+#[test]
+fn json_burst_invalidates_graph_without_reindexing_all_hocon_files() {
+    use super::HoconChanges;
+    let mut hints = HoconChanges::None;
+    for index in 0..180 {
+        hints.add(format!("data/{index}.json").into());
+    }
+    assert_eq!(hints, HoconChanges::GraphRescan(vec![]));
+    hints.merge(HoconChanges::Paths(vec![
+        "changed.conf".into(),
+        "data.json".into(),
+    ]));
+    assert_eq!(
+        hints,
+        HoconChanges::GraphRescan(vec!["changed.conf".into()])
+    );
 }

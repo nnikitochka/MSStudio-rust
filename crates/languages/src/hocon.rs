@@ -50,10 +50,10 @@ impl std::ops::DerefMut for HoconAnalysis {
 impl HoconAnalysis {
     /// Независимый от синтаксиса слой: выделение, токены и ссылки остаются прежними.
     pub fn unused_include_at(&self, byte: usize) -> Option<&HoconDiagnostic> {
-        self.diagnostics
+        self.display_diagnostics()
             .partition_point(|d| d.range.start <= byte)
             .checked_sub(1)
-            .map(|i| &self.diagnostics[i])
+            .map(|i| &self.display_diagnostics()[i])
             .filter(|d| d.kind == HoconDiagnosticKind::UnusedInclude && d.range.contains(&byte))
     }
 
@@ -107,6 +107,22 @@ impl HoconAnalysis {
             .map(PathBuf::as_path)
     }
 
+    /// Внешний файл или права наблюдения изменились: прежнее решение
+    /// графа больше нельзя показывать даже как последний визуальный ответ.
+    pub fn revoke_graph_visuals(&mut self) {
+        self.syntax.retain_visual_diagnostics(|d| {
+            !matches!(
+                d.kind,
+                HoconDiagnosticKind::UnusedInclude | HoconDiagnosticKind::UnresolvedReference
+            )
+        });
+        for token in &mut self.syntax.highlights {
+            if token.kind == HoconHighlightKind::UnresolvedSubstitution {
+                token.kind = HoconHighlightKind::Substitution;
+            }
+        }
+    }
+
     pub fn project_visuals(&self, before: &str, after: &str) -> Option<Self> {
         use HoconHighlightKind as H;
         self.syntax
@@ -130,7 +146,10 @@ impl HoconAnalysis {
                     _ => kind,
                 },
                 H::Number,
-                |_| false,
+                Some((
+                    H::UnresolvedSubstitution,
+                    HoconDiagnosticKind::UnresolvedReference,
+                )),
             )
             .map(|syntax| Self {
                 syntax,

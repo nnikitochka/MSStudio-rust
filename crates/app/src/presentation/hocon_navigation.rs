@@ -45,6 +45,9 @@ impl ReferenceRead {
             return None;
         }
         let document = workspace.document(origin)?;
+        if !document.diagnostics_current() {
+            return None;
+        }
         let analysis = document.analysis()?;
         let (source, path, target) = if let Some(path) = analysis.include_reference(&source) {
             (OriginReference::Include(source), path, 0..0)
@@ -315,6 +318,9 @@ impl Presentation {
         let Some(document) = workspace.document(pin.origin) else {
             return false;
         };
+        if !document.diagnostics_current() {
+            return false;
+        }
         match &pin.source {
             OriginReference::Declaration(source) => {
                 document

@@ -28,6 +28,8 @@ impl Delta {
 }
 
 pub(super) struct Entry {
+    pub(super) before_state: u64,
+    pub(super) after_state: u64,
     pub(super) changes: Box<[Delta]>,
     pub(super) before: SelectionSet,
     pub(super) after: SelectionSet,

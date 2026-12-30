@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::domain::{
-    editor_engine::{DocumentSnapshot, TextLimit},
+    editor_engine::{DocumentSnapshot, SourceMap, TextLimit},
     projects::{
         MAX_FULL_EDIT_BYTES, ProjectError, ProjectFileId, ProjectId, RecoveryDraft,
         validate_edit_text,
@@ -17,6 +17,13 @@ use super::{FileId, PreviewText, TextSource, Workspace};
 
 pub(super) mod buffer;
 use buffer::BufferState;
+
+pub(super) fn elapsed_map(editor: &BufferState, completed: &PreviewText) -> Option<SourceMap> {
+    match &completed.text {
+        TextSource::Buffer(source) => editor.buffer.projection_from(source),
+        TextSource::Static(_) => None,
+    }
+}
 
 pub const MAX_EDIT_BYTES: usize = crate::domain::projects::MAX_FILE_BYTES as usize;
 // A writable large document reserves base + current + confirmed draft, 4MiB
@@ -38,7 +45,6 @@ fn full_weight(limit: usize) -> usize {
     3 * limit + FULL_OVERHEAD
 }
 const SAVE_DELAY: Duration = Duration::from_millis(250);
-const SAVE_MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextEncoding {
@@ -222,6 +228,7 @@ impl LoadedDocument {
                 encoding,
                 revision: u64::from(recovered_draft),
                 saved_revision: 0,
+                published_revision: 0,
                 written,
                 due: recovered_draft.then(Instant::now),
                 since: recovered_draft.then(Instant::now),
@@ -249,6 +256,7 @@ impl LoadedDocument {
                 encoding,
                 revision: 0,
                 saved_revision: 0,
+                published_revision: 0,
                 written: Some(raw),
                 due: None,
                 since: None,
@@ -270,6 +278,8 @@ struct EditState {
     encoding: TextEncoding,
     revision: u64,
     saved_revision: u64,
+    // Не тождественно сохранённым байтам: граф может завершиться позже записи.
+    published_revision: u64,
     // Последняя подтверждённая локальная копия. Сравнение на диске не позволяет
     // заменить независимую копию, созданную другим экземпляром MS Studio.
     written: Option<Arc<str>>,
@@ -331,8 +341,11 @@ impl EditState {
         self.revision = self.revision.wrapping_add(1);
         self.failure = None;
         self.recovered = false;
-        let since = *self.since.get_or_insert(now);
-        self.due = Some((now + SAVE_DELAY).min(since + SAVE_MAX_DELAY));
+        self.due = Some(super::publication::bounded_due(
+            now,
+            &mut self.since,
+            SAVE_DELAY,
+        ));
     }
 
     fn bytes_extra(&self, preview: &PreviewText) -> usize {
@@ -658,6 +671,34 @@ impl Workspace {
                 .is_some_and(|doc| !doc.pathological_editor_size())
     }
 
+    pub(super) fn elapsed_source_map(
+        &self,
+        file: FileId,
+        completed: &PreviewText,
+    ) -> Option<SourceMap> {
+        elapsed_map(
+            self.edits.states.get(&file)?.editor_buffer.as_ref()?,
+            completed,
+        )
+    }
+
+    pub(crate) fn can_publish_revision(&self, file: FileId, sequence: u64) -> bool {
+        self.edits
+            .states
+            .get(&file)
+            .is_some_and(|s| sequence >= s.published_revision && sequence <= s.revision)
+    }
+
+    pub(crate) fn record_published_revision(&mut self, file: FileId, sequence: u64) {
+        if let Some(state) = self.edits.states.get_mut(&file) {
+            state.published_revision = state.published_revision.max(sequence);
+        }
+    }
+
+    pub(crate) fn hocon_edit_sequence(&self, file: FileId) -> u64 {
+        self.edits.states.get(&file).map_or(0, |s| s.revision)
+    }
+
     pub fn edit_generation(&self, id: FileId) -> u64 {
         if let Some(edit) = self.nbt_edit(id) {
             return edit.generation;
@@ -808,6 +849,7 @@ impl Workspace {
             return false;
         }
         let latest = state.revision == job.revision;
+        let ordered = job.revision >= state.published_revision;
         match (job.phase, result, encoded) {
             (SavePhase::Record, Ok(()), Some(raw)) => {
                 state.written = Some(raw);
@@ -828,6 +870,24 @@ impl Workspace {
             (_, Ok(()), None) if latest => state.failure = Some(ProjectError::InvalidText),
             _ => {}
         }
+        if !latest
+            && ordered
+            && let Some(completed) = analysis.as_ref()
+            && completed.hocon_candidate_pin().is_none()
+            && self.active_file == Some(job.file)
+            && let Some(editor) = state.editor_buffer.as_ref()
+        {
+            let mut projected = editor.preview();
+            let map = elapsed_map(editor, completed);
+            projected.publish_elapsed_analysis(completed, map.as_ref());
+            let bytes =
+                editor.retained_with_metadata(&projected.metadata) + state.disk_snapshot_bytes();
+            if self.reserve_preview(job.file, bytes) {
+                self.replace_hocon_metadata(job.file, projected.metadata);
+                self.record_published_revision(job.file, job.revision);
+            }
+            return true;
+        }
         if latest && let Some(mut preview) = analysis {
             // Отсутствие достоверной структуры (например, недописанная
             // кавычка) не отменяет уже перенесённую геометрию этой ревизии.
@@ -835,35 +895,7 @@ impl Workspace {
             if let Some(editor) = state.editor_buffer.as_ref()
                 && matches!(&preview.text, super::TextSource::Buffer(snapshot) if snapshot.revision() == editor.buffer.revision())
             {
-                if preview.may_preserve_hocon_usage_labels() {
-                    preview.metadata.pending_hocon_usage_labels =
-                        editor.metadata.pending_hocon_usage_labels.clone();
-                }
-                if preview.metadata.indent_guides.is_none() {
-                    preview.metadata.indent_guides = editor.metadata.indent_guides.clone();
-                }
-                if preview.metadata.configuration.is_none()
-                    && let Some(previous) = &editor.metadata.configuration
-                {
-                    let mut visual = previous.clone();
-                    visual.confirmed = false;
-                    preview.metadata.configuration = Some(visual);
-                }
-                // SaveJob::analyze создаёт новый SyntaxSnapshot на worker;
-                // результат передаётся по владению, без опубликованных копий.
-                // Не модифицируем чужой Arc, если это когда-нибудь изменится.
-                if let Some(super::AnalysisSnapshot::Authoritative(snapshot)) =
-                    &mut preview.metadata.analysis
-                    && let Some(snapshot) = Arc::get_mut(snapshot)
-                    && let Some(
-                        super::AnalysisSnapshot::Projected(previous)
-                        | super::AnalysisSnapshot::Authoritative(previous),
-                    ) = &editor.metadata.analysis
-                {
-                    snapshot
-                        .analysis
-                        .retain_sticky_if_incomplete(&previous.analysis);
-                }
+                preview.accept_local_projection(&editor.preview());
             }
             let bytes = state
                 .editor_buffer
@@ -877,6 +909,9 @@ impl Workspace {
                 )
                 .max(state.full_limit.map_or(0, full_weight));
             if self.reserve_preview(job.file, bytes) {
+                if preview.hocon_candidate_pin().is_none() {
+                    self.record_published_revision(job.file, job.revision);
+                }
                 if let Some(editor) = self
                     .edits
                     .states

@@ -32,9 +32,11 @@ enum Indicator {
 impl Indicator {
     fn new(status: &SyntaxStatus, current: bool) -> Self {
         let pending = status.pending || !current;
-        let errors = if current { status.errors } else { 0 };
-        let warnings = if current { status.warnings } else { 0 };
-        if errors > 0 || warnings > 0 {
+        let errors = status.errors;
+        let warnings = status.warnings;
+        if pending && status.checked && status.unavailable {
+            Self::Incomplete
+        } else if errors > 0 || warnings > 0 {
             Self::Findings {
                 warnings_only: errors == 0,
                 count: if errors == 0 { warnings } else { errors },
@@ -42,7 +44,7 @@ impl Indicator {
                 pending,
                 partial: status.limited || status.unavailable || status.uncertain,
             }
-        } else if pending {
+        } else if !status.checked {
             Self::Checking
         } else if status.limited || status.unavailable || status.uncertain {
             Self::Incomplete
@@ -75,12 +77,7 @@ impl Indicator {
 
     fn count(self) -> Option<String> {
         match self {
-            Self::Findings {
-                count,
-                pending,
-                partial,
-                ..
-            } => Some(if pending || partial {
+            Self::Findings { count, partial, .. } => Some(if partial {
                 format!("≥{count}")
             } else {
                 count.to_string()
@@ -195,7 +192,7 @@ fn geometry_for(
                             + text_width(ui.painter(), &other, metrics::SMALL_SIZE)
                     })
         }),
-        indicator.navigable(),
+        matches!(indicator, Indicator::Findings { .. }),
         caret,
     )
 }
@@ -283,11 +280,7 @@ impl Studio {
         } else {
             g.status.center()
         };
-        let pending = matches!(indicator, Indicator::Findings { pending: true, .. });
-        let mut icon_painter = painter.clone();
-        if pending {
-            icon_painter.multiply_opacity(0.5);
-        }
+        let icon_painter = &painter;
         let mut center = icon_center;
         for item in [
             Some(indicator),
@@ -296,10 +289,10 @@ impl Studio {
         .into_iter()
         .flatten()
         {
-            paint_indicator(&icon_painter, center, item, palette, self.palette.island);
+            paint_indicator(icon_painter, center, item, palette, self.palette.island);
             if let Some(label) = item.count().filter(|_| !g.compact) {
                 text(
-                    &icon_painter,
+                    icon_painter,
                     center
                         + vec2(
                             metrics::INSPECTION_ICON * 0.5 + metrics::INSPECTION_COUNT_GAP,
@@ -313,7 +306,7 @@ impl Studio {
                 center.x += metrics::INSPECTION_ICON
                     + 2. * metrics::INSPECTION_COUNT_PADDING
                     + metrics::INSPECTION_COUNT_GAP
-                    + text_width(&icon_painter, &label, metrics::SMALL_SIZE);
+                    + text_width(icon_painter, &label, metrics::SMALL_SIZE);
             }
         }
         let response =
@@ -346,11 +339,19 @@ impl Studio {
                 } else {
                     template.replace("{shortcut}", &shortcut)
                 };
-                let response = ui.interact(area, owner.with(key as u32), Sense::click());
+                let response = ui.interact(
+                    area,
+                    owner.with(key as u32),
+                    if indicator.navigable() {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
                 response.widget_info(|| {
                     eframe::egui::WidgetInfo::labeled(
                         eframe::egui::Role::Button,
-                        ui.is_enabled(),
+                        ui.is_enabled() && indicator.navigable(),
                         &label,
                     )
                 });
@@ -372,7 +373,7 @@ impl Studio {
                     [center + vec2(0., 1.75 * dy), center + vec2(3.5, -1.75 * dy)],
                     Stroke::new(1., color(palette.inspection_arrow)),
                 );
-                if response.on_hover_text(label).clicked() && current {
+                if response.on_hover_text(label).clicked() && indicator.navigable() && current {
                     actions.push(Action::NavigateDiagnostic(active.id, direction));
                 }
             }
@@ -457,15 +458,11 @@ impl Studio {
                     Key::ScriptUnavailable,
                 ),
             };
-        let pending = status.pending || !current;
-        let count = if current {
-            if status.errors == 0 {
-                status.warnings
-            } else {
-                status.errors
-            }
+        let pending = (status.pending || !current) && !(status.checked && status.unavailable);
+        let count = if status.errors == 0 {
+            status.warnings
         } else {
-            0
+            status.errors
         };
         let partial = status.limited || status.unavailable || status.uncertain;
         let key = if pending {
@@ -493,7 +490,7 @@ impl Studio {
                 .replace("{count}", &count.to_string())
                 .replace("{format}", status.format.name()),
         );
-        if current && status.errors > 0 && status.warnings > 0 {
+        if status.errors > 0 && status.warnings > 0 {
             ui.label(
                 self.localization
                     .text(Key::SyntaxWarnings)
@@ -638,7 +635,11 @@ mod tests {
             let invalid = PreviewText::for_path(broken.into(), Path::new(path));
             let clean = SyntaxStatus::from_document(&clean).expect(path);
             let invalid = SyntaxStatus::from_document(&invalid).expect(path);
-            assert_eq!(Indicator::new(&clean, false), Indicator::Checking, "{path}");
+            assert_eq!(
+                Indicator::new(&clean, false),
+                Indicator::new(&clean, true),
+                "{path}"
+            );
             assert!(
                 matches!(
                     Indicator::new(&clean, true),
@@ -647,10 +648,11 @@ mod tests {
                 "{path}"
             );
             assert_eq!(
-                Indicator::new(&invalid, false),
-                Indicator::Checking,
+                Indicator::new(&invalid, false).count(),
+                Indicator::new(&invalid, true).count(),
                 "{path}"
             );
+            assert!(!Indicator::new(&invalid, false).navigable());
             let state = Indicator::new(&invalid, true);
             assert!(
                 matches!(state, Indicator::Findings { .. } | Indicator::Incomplete),
@@ -663,6 +665,7 @@ mod tests {
     #[test]
     fn incomplete_pending_and_authoritative_counts_remain_distinct() {
         let mut status = SyntaxStatus {
+            checked: true,
             format: SyntaxFormat::Yaml,
             errors: 3,
             warnings: 0,
@@ -683,9 +686,13 @@ mod tests {
         );
         status.warnings = 0;
         status.pending = true;
-        assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));
+        assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("3"));
         assert!(!Indicator::new(&status, true).navigable());
-        assert_eq!(Indicator::new(&status, false), Indicator::Checking);
+        assert_eq!(Indicator::new(&status, false).count().as_deref(), Some("3"));
+        status.unavailable = true;
+        assert_eq!(Indicator::new(&status, true), Indicator::Incomplete);
+        assert!(!Indicator::new(&status, false).navigable());
+        status.unavailable = false;
         status.pending = false;
         status.limited = true;
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));
