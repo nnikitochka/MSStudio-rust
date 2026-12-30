@@ -21,6 +21,9 @@ const MAX_CANDIDATES_FOR_HEAD: usize = 128;
 enum Slot {
     Number,
     Text,
+    Timespan,
+    Date,
+    Entity,
     Dynamic,
 }
 
@@ -170,16 +173,10 @@ impl PatternIndex {
 
     fn push(&mut self, signature: Signature) {
         let ordinal = self.patterns.len();
-        for hint in signature
-            .templates
-            .iter()
-            .filter_map(|t| first_keys(&t.text))
-        {
-            let key = hint.1.as_ref().unwrap_or(&hint.0);
-            let entries = self.first_words.entry(key.clone()).or_default();
-            if entries.last() != Some(&ordinal) {
-                entries.push(ordinal);
-            }
+        let (keys, capped) = lookup_keys(&signature.program, signature.start);
+        self.limited |= capped;
+        for key in keys {
+            self.first_words.entry(key).or_default().push(ordinal);
         }
         for key in &signature.receiver_words {
             self.receiver_words
@@ -332,7 +329,10 @@ impl Signature {
         let start = emit(&expr, 0, &mut program)?;
         let templates = templates(&program, start);
         let receiver_words = receiver_words(&program, start);
-        (!templates.is_empty() || !receiver_words.is_empty()).then_some(Self {
+        (!templates.is_empty()
+            || !receiver_words.is_empty()
+            || !lookup_keys(&program, start).0.is_empty())
+        .then_some(Self {
             kind,
             title,
             pattern,
@@ -392,10 +392,10 @@ impl Signature {
             let remain = &source[state.at..];
             match &self.program[state.ip] {
                 Op::Finish => {
-                    if remain.trim_ascii().is_empty() {
-                        if let Some(head) = state.head {
-                            best = best.max(Some((state.score, head, state.arguments)));
-                        }
+                    if remain.trim_ascii().is_empty()
+                        && let Some(head) = state.head
+                    {
+                        best = best.max(Some((state.score, head, state.arguments)));
                     }
                 }
                 Op::Split { first, second } => {
@@ -445,11 +445,15 @@ impl Signature {
                 }
                 Op::Hole { slot, next } => {
                     let first = endpoints.partition_point(|&end| end <= state.at);
-                    for &end in endpoints[first..].iter().take(32) {
+                    for (ordinal, &end) in endpoints[first..].iter().take(32).enumerate() {
                         if end > source.len() || !source.is_char_boundary(end) {
                             break;
                         }
-                        if accepts(*slot, &source[state.at..end]) {
+                        let value = &source[state.at..end];
+                        if accepts(*slot, value)
+                            && (state.head.is_some()
+                                || accepts_receiver(*slot, value, ordinal == 0))
+                        {
                             pending.push(State {
                                 ip: *next,
                                 at: end,
@@ -489,6 +493,58 @@ fn first_keys(text: &str) -> Option<(String, Option<String>)> {
     Some((first, second))
 }
 
+fn lookup_keys(program: &[Op], start: usize) -> (Vec<String>, bool) {
+    // Ключ сопоставления не зависит от числа показываемых вариантов.
+    // Достаточно довести до конца первые два слова каждого варианта,
+    // а не раздувать комбинации всех дальнейших частей шаблона.
+    const WORK_LIMIT: usize = 2048;
+    let mut pending = vec![(start, String::new())];
+    let mut visited = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut capped = false;
+    while let Some((at, mut value)) = pending.pop() {
+        if visited.len() == WORK_LIMIT {
+            capped = true;
+            break;
+        }
+        if !visited.insert((at, value.clone())) {
+            continue;
+        }
+        if value.len() > MAX_TEMPLATE_BYTES {
+            capped = true;
+            continue;
+        }
+        match &program[at] {
+            Op::Split { first, second } => {
+                pending.push((*first, value.clone()));
+                pending.push((*second, value));
+            }
+            Op::Exact { text, next } => {
+                value.push_str(text);
+                pending.push((*next, value));
+            }
+            Op::Space { next } => {
+                if let Some((_, Some(two))) = first_keys(&value) {
+                    keys.insert(two);
+                } else {
+                    if !value.is_empty() && !value.ends_with(' ') {
+                        value.push(' ');
+                    }
+                    pending.push((*next, value));
+                }
+            }
+            Op::Hole { .. } | Op::Finish | Op::Opaque => {
+                if let Some((first, pair)) = first_keys(&value) {
+                    keys.insert(pair.unwrap_or(first));
+                }
+            }
+        }
+    }
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort_unstable();
+    (keys, capped)
+}
+
 fn receiver_words(program: &[Op], start: usize) -> Vec<String> {
     let mut pending = vec![(start, false)];
     let mut seen = HashSet::new();
@@ -522,6 +578,60 @@ fn receiver_words(program: &[Op], start: usize) -> Vec<String> {
     anchors
 }
 
+fn accepts_receiver(slot: Slot, text: &str, atomic: bool) -> bool {
+    let value = text.trim_ascii();
+    // Ведущий слот выбирает сам класс синтаксиса. Не поглощаем
+    // неизвестную фразу аддона как якобы конкретный тип выражения.
+    // Динамическая переменная допустима как единый неизвестный атом,
+    // но никогда не доказывает статический тип и не создаёт красную ошибку.
+    if atomic && value.starts_with('{') && value.ends_with('}') {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    let number = atomic && value.parse::<f64>().is_ok_and(f64::is_finite);
+    let quoted = atomic && value.starts_with('"') && value.ends_with('"');
+    let entity = matches!(
+        lower.as_str(),
+        "player"
+            | "event-player"
+            | "loop-player"
+            | "victim"
+            | "attacker"
+            | "entity"
+            | "event-entity"
+            | "loop-entity"
+            | "console"
+            | "all players"
+            | "all entities"
+            | "online players"
+            | "the player"
+            | "the console"
+            | "the entity"
+    );
+    match slot {
+        Slot::Number => number,
+        Slot::Text => quoted,
+        Slot::Entity => entity,
+        Slot::Date => matches!(lower.as_str(), "now" | "today" | "yesterday" | "tomorrow"),
+        Slot::Timespan => {
+            let mut words = lower.split_ascii_whitespace();
+            words
+                .next()
+                .is_some_and(|word| word.parse::<f64>().is_ok_and(f64::is_finite))
+                && words.next().is_some_and(|word| {
+                    matches!(
+                        word.trim_end_matches('s'),
+                        "tick" | "second" | "minute" | "hour" | "day" | "week" | "millisecond"
+                    )
+                })
+                && words.next().is_none()
+        }
+        Slot::Dynamic => {
+            quoted || number || entity || matches!(lower.as_str(), "true" | "false" | "now")
+        }
+    }
+}
+
 fn accepts(slot: Slot, text: &str) -> bool {
     let value = text.trim_ascii();
     if value.is_empty() || value.starts_with([')', ']', ',', ':']) {
@@ -530,9 +640,8 @@ fn accepts(slot: Slot, text: &str) -> bool {
     // Динамическая переменная/подстановка допускает несколько типов, а
     // конкретный литерал должен соответствовать простому известному типу.
     match slot {
-        Slot::Dynamic => true,
         Slot::Number => !value.starts_with('"') || value.contains('%'),
-        Slot::Text => true,
+        Slot::Dynamic | Slot::Text | Slot::Timespan | Slot::Date | Slot::Entity => true,
     }
 }
 
@@ -715,6 +824,11 @@ impl PatternParser<'_> {
                     let kind = match types {
                         "number" | "numbers" | "integer" | "integers" => Slot::Number,
                         "string" | "strings" | "text" | "texts" => Slot::Text,
+                        "timespan" | "timespans" => Slot::Timespan,
+                        "date" | "dates" => Slot::Date,
+                        "player" | "players" | "offlineplayer" | "offlineplayers"
+                        | "commandsender" | "commandsenders" | "entity" | "entities"
+                        | "livingentity" | "livingentities" => Slot::Entity,
                         _ => Slot::Dynamic,
                     };
                     sequence.push(Expr::Hole {
@@ -914,6 +1028,140 @@ mod tests {
             p.matches("tellno \"a\"", &[6, 10], &mut MatchBudget::default())
                 .is_none()
         );
+    }
+
+    #[test]
+    #[ignore = "требуются закреплённые снимки официальных источников на локальном диске"]
+    fn measure_release_catalog_coverage() {
+        use crate::{CatalogSource, Profile, analyze, load_documentation_catalog};
+        use std::{fs, path::PathBuf};
+        let directory = PathBuf::from(std::env::var_os("MSSTUDIO_SKRIPT_CATALOG_DIR").unwrap());
+        let index = fs::read_to_string(directory.join("manifest.json")).unwrap();
+        let packs: Vec<serde_json::Value> = serde_json::from_str(&index).unwrap();
+        let mut totals = (0usize, 0usize, 0usize, 0usize);
+        let mut by_release = Vec::new();
+        for entry in &packs {
+            let name = entry["name"].as_str().unwrap();
+            let version = entry["version"].as_str().unwrap();
+            let source = CatalogSource::new(name, version).unwrap();
+            let (catalog, selected) = load_documentation_catalog(&directory, &[source], &index);
+            let patterns = super::PatternIndex::new(&catalog);
+            let entries = catalog.definitions().len();
+            let compiled = patterns
+                .signatures()
+                .filter(|s| s.metadata.is_some())
+                .count();
+            let opaque = patterns
+                .signatures()
+                .filter(|s| {
+                    s.metadata.is_some()
+                        && s.program.iter().any(|op| matches!(op, super::Op::Opaque))
+                })
+                .count();
+            let receiver = patterns
+                .signatures()
+                .filter(|s| s.metadata.is_some() && !s.receiver_words.is_empty())
+                .count();
+            eprintln!(
+                "{name} {version}: declarations={entries}, indexed={compiled}, opaque={opaque}, receiver={receiver}, loaded={}, partial={}, capped={}",
+                selected.loaded_sources,
+                selected.partial,
+                patterns.limited()
+            );
+            totals.0 += entries;
+            totals.1 += compiled;
+            totals.2 += opaque;
+            totals.3 += receiver;
+            if name == "Skript" && ["2.7.2", "2.8.3", "2.17.2"].contains(&version) {
+                let profile = Profile::from_installed(version, []).with_catalog(catalog);
+                let text = concat!(
+                    "on join:\n",
+                    "  if player has permission \"sample\":\n",
+                    "    send \"hello\" to player\n",
+                    "    broadcast \"hello\"\n",
+                    "    set {_name} to player's tab list name\n",
+                    "    loop all players:\n",
+                    "      teleport loop-player to {_location}\n",
+                    "      wait 1 tick\n",
+                    "      cancel event\n",
+                    "      give 1 stone to player\n",
+                    "      stop\n",
+                    "on quit:\n  stop"
+                );
+                let result = analyze(text, &profile);
+                let words = [
+                    "on join",
+                    "has permission",
+                    "send ",
+                    "broadcast",
+                    "set ",
+                    "tab list name",
+                    "loop all",
+                    "teleport",
+                    "wait 1",
+                    "cancel",
+                    "give ",
+                    "on quit",
+                ];
+                let mut hit = 0usize;
+                for word in &words {
+                    let at = text.find(word).unwrap();
+                    if let Some(hover) = result.hover_at(at) {
+                        eprintln!("  {word}: {}", hover.title);
+                        hit += 1;
+                    } else {
+                        eprintln!("  {word}: Нет подтверждённых вариантов");
+                    }
+                }
+                by_release.push((version.to_string(), hit, words.len()));
+            }
+        }
+        eprintln!(
+            "TOTAL: declarations={}, indexed={}, opaque={}, receiver={}",
+            totals.0, totals.1, totals.2, totals.3
+        );
+        eprintln!("ACTUAL POSITIVE: {by_release:?}");
+    }
+
+    #[test]
+    fn lookup_does_not_depend_on_the_truncated_display_variant_list() {
+        use crate::{CatalogBuilder, CatalogSource, Profile, analyze};
+        let mut builder = CatalogBuilder::default();
+        let source = CatalogSource::new("Example", "3").unwrap();
+        builder.add_documentation_json(&source, "fixture", br#"{
+            "version":{"major":2},
+            "source":{"name":"Example","version":"3"},
+            "events":[{"name":"Actual Quit","patterns":["(quit[ting]|disconnect[ing]|log[ ]out|logging out|leav(e|ing))"]}]
+        }"#).unwrap();
+        let text = "on quit:\n  stop";
+        let result = analyze(text, &Profile::default().with_catalog(builder.finish()));
+        assert_eq!(result.hover_at(3).unwrap().title, "Actual Quit");
+    }
+
+    #[test]
+    fn unknown_addon_phrase_is_not_misclassified_as_date_arithmetic() {
+        use crate::{CatalogBuilder, CatalogSource, DefinitionKind, Profile, analyze};
+        let mut builder = CatalogBuilder::default();
+        let source = CatalogSource::new("Example", "3").unwrap();
+        builder.add_declaration(
+            &source,
+            DefinitionKind::Expression,
+            "%timespan% (from|after) %date%",
+            "Date Later",
+            "Synthetic",
+        );
+        let profile = Profile::default().with_catalog(builder.finish());
+        let text = "on join:\n  set {_x} to placeholder \"%%other%%\" from player\n  set {_y} to 2 hours from now";
+        let result = analyze(text, &profile);
+        assert!(result.hover_at(text.find("from player").unwrap()).is_none());
+        assert_eq!(
+            result
+                .hover_at(text.find("from now").unwrap())
+                .unwrap()
+                .title,
+            "Date Later"
+        );
+        assert!(result.diagnostics.is_empty());
     }
 
     #[test]

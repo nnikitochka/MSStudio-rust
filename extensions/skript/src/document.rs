@@ -79,13 +79,27 @@ impl Document {
         let mut last_child = [None; MAX_LEVEL + 1];
         let mut continued = false;
         let mut block_comment = false;
+        let mut paired_markers = if dialect == LineDialect::Unknown {
+            // В неизвестной версии один заголовок "###" может быть
+            // обычным комментарием старого синтаксиса.
+            physical_lines(source)
+                .filter(|range| source[range.clone()].trim() == "###")
+                .count()
+                / 2
+                * 2
+        } else {
+            0
+        };
         for range in physical_lines(source) {
             if doc.rows.len() == MAX_LINES || tokens >= MAX_TOKENS {
                 doc.limited = true;
                 break;
             }
-            let marker =
-                dialect == LineDialect::QuotedHash && source[range.clone()].trim() == "###";
+            let marker = (dialect == LineDialect::QuotedHash || paired_markers > 0)
+                && source[range.clone()].trim() == "###";
+            if marker && dialect == LineDialect::Unknown {
+                paired_markers -= 1;
+            }
             if marker || block_comment {
                 if marker {
                     block_comment = !block_comment;

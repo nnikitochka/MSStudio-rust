@@ -233,7 +233,7 @@ fn comment_start(bytes: &[u8], dialect: LineDialect) -> Option<usize> {
     if bytes.first() == Some(&b'#') {
         return Some(0);
     }
-    if dialect == LineDialect::QuotedHash {
+    if dialect != LineDialect::Legacy {
         return modern_comment_start(bytes);
     }
     let mut at = 0;
@@ -251,7 +251,7 @@ fn comment_start(bytes: &[u8], dialect: LineDialect) -> Option<usize> {
 }
 
 fn modern_comment_start(bytes: &[u8]) -> Option<usize> {
-    // Node.splitLine в 2.9.1+ последовательно обрабатывает %, " и #;
+    // Node.splitLine в 2.9.0+ последовательно обрабатывает %, " и #;
     // внутри строки # остаётся настоящим символом, а ## не сворачивается.
     let mut quoted = false;
     let mut previous = false;

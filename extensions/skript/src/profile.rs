@@ -9,8 +9,9 @@ const MAX_IDENTITY_BYTES: usize = 256;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum LineDialect {
     Legacy,
-    #[default]
     QuotedHash,
+    #[default]
+    Unknown,
 }
 /// Снимок версий и статически подтверждённых регистраций одной сборки.
 /// Даже известная версия не гарантирует полный набор runtime-регистраций.
@@ -64,7 +65,8 @@ impl Profile {
     pub(crate) fn line_dialect(&self) -> LineDialect {
         match self.catalog.line_dialect() {
             Some(CatalogLineDialect::LegacyHash) => LineDialect::Legacy,
-            Some(CatalogLineDialect::QuotedHash) | None => LineDialect::QuotedHash,
+            Some(CatalogLineDialect::QuotedHash) => LineDialect::QuotedHash,
+            None => LineDialect::Unknown,
         }
     }
 
