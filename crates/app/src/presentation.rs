@@ -105,9 +105,9 @@ pub use projects::{
 pub use projects::{ProjectListEntry, RootDialog};
 pub use resource_browser::{
     ResourceAction, ResourceCacheRequest, ResourceCatalogRequest, ResourceHandle, ResourceListRow,
-    ResourcePlayRequest, ResourcePreloadModel, ResourcePreloadPhase, ResourcePreloadRequest,
-    ResourceProgressModel, ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel,
-    resource_error_key,
+    ResourcePart, ResourcePlayRequest, ResourcePreloadModel, ResourcePreloadPhase,
+    ResourcePreloadRequest, ResourceProgressModel, ResourceReadiness, ResourceReadinessModel,
+    ResourceRow, ResourceTab, ResourceVariantRow, ResourcesModel, resource_error_key,
 };
 pub use search::{
     ContentRow, ContentSummary, SearchAction, SearchEntry, SearchIcon, SearchModel, SearchTab,
@@ -1225,6 +1225,14 @@ third: value
             };
         }
         if self.settings_open() && !matches!(action, Action::Window(_)) {
+            if self.resource_readiness_open()
+                && let Action::Resource(
+                    command
+                    @ (ResourceAction::CloseReadiness | ResourceAction::ManageReadiness(..)),
+                ) = action
+            {
+                return self.dispatch_resource(command);
+            }
             return if action == Action::Escape {
                 self.dispatch_settings(SettingsAction::Cancel)
             } else {

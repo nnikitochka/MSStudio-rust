@@ -8,7 +8,7 @@ from subprocess import check_output
 from PIL import Image
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "editor-menu-icons"
-ICONS = ("cut", "copy", "paste", "chevronRight")
+ICONS = ("cut", "copy", "paste", "chevronRight", "hide")
 EDGES = (16, 20, 24, 32, 48)
 
 for edge in EDGES:

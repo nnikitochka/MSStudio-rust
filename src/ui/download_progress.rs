@@ -1,6 +1,8 @@
 //! Компактный индикатор фоновой операции и её подробности. Размер полосы,
 //! палитра и размещение взяты из ProgressComponent/DarculaProgressBarUI IDEA.
+mod inline;
 mod model;
+mod popup;
 mod view;
 use super::{
     Action, Studio, modal_action,
@@ -14,7 +16,7 @@ use eframe::egui::{self, Align2, Color32, Frame, Id, Modal, Painter, Rect, Sense
 pub(super) use model::Tracker;
 use model::{Outcome, Snapshot};
 use msstudio::minecraft_fonts::{DownloadStage, FontError};
-use std::{borrow::Cow, time::Duration};
+use std::time::Duration;
 pub(super) use view::Status;
 use view::{Bar, Cancel, Task, TaskDetail, Tone, font_bar, storage_task};
 
@@ -52,8 +54,15 @@ fn paint_bar(ui: &Ui, painter: &Painter, rect: Rect, bar: Bar) {
         return;
     }
     painter.rect_filled(rect, STRIPE / 2., color(TRACK));
-    if let Some(value) = bar.fraction {
-        let width = value * rect.width();
+    if let Some(value) = bar
+        .fraction
+        .filter(|v| *v > 0. || bar.tone != Tone::Running)
+    {
+        let width = if bar.tone == Tone::Running {
+            (1. + 99. * value).floor() / 100. * rect.width()
+        } else {
+            value * rect.width()
+        };
         if width > 0. {
             let fill = rect.with_max_x(rect.min.x + width);
             let rgb = match bar.tone {
@@ -67,12 +76,12 @@ fn paint_bar(ui: &Ui, painter: &Painter, rect: Rect, bar: Bar) {
     } else if bar.tone == Tone::Running {
         // Циклический градиент IDEA. Перерисовка только при видимой полосе
         // и неизвестном размере ответа; без непрерывного рендера в простое.
-        // DarculaProgressBarUI: cycle=800ms, interval=50ms, step=6px,
+        // DarculaProgressBarUI: cycle=800ms, interval=50ms, step=12px,
         // 16 кадров; циклический градиент имеет полупериод 96px.
         let phase = (ui.input(|i| i.time) * 20.).floor().rem_euclid(16.) as f32 * 12.;
         let tint = |x: f32| {
             let t = (((x - phase) / 96.).rem_euclid(2.) - 1.).abs();
-            let a = color(BLUE);
+            let a = color(0x376BCE);
             let b = color(LIGHT_BLUE);
             let lerp = |v: u8, w: u8| (v as f32 + (w as f32 - v as f32) * t).round() as u8;
             Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
@@ -88,7 +97,13 @@ fn paint_bar(ui: &Ui, painter: &Painter, rect: Rect, bar: Bar) {
         let mut x = rect.left() + cap;
         let end = rect.right() - cap;
         while x < end {
-            let next = (x + 4.).min(end);
+            // Между соседними вершинами градиента цвет строго линейный.
+            // Один квад на 96px вместо тесселяции каждых нескольких пикселей.
+            let stop = ((x - rect.left() - phase) / 96.).floor() + 1.;
+            let next = (rect.left() + phase + 96. * stop).min(end);
+            if next <= x {
+                break;
+            }
             let idx = mesh.vertices.len() as u32;
             let left = tint(x - rect.left());
             let right = tint(next - rect.left());
@@ -124,193 +139,31 @@ impl Studio {
         let font = self
             .color_preview
             .progress
-            .inline()
+            .snapshot()
+            .filter(|(_, s)| s.outcome.active())
             .map(|(version, snapshot)| font_task(version, snapshot));
         let [catalog, cache, preload] = self
             .download_status
             .resources(self.presentation.resource_progress_model());
         let storage = self.presentation.storage_progress_model().map(storage_task);
-        [font, catalog, cache, preload, storage]
+        self.download_status
+            .ordered([font, catalog, cache, preload, storage])
     }
 
-    pub(super) fn hide_download_progress(&self) {
+    pub(super) fn hide_download_progress(&self, ctx: &egui::Context) {
+        super::dialog_geometry::clear(ctx, popup::id());
         self.download_status.close();
-        self.color_preview.progress.acknowledge_if_finished();
-        if let Some(model) = self.presentation.resource_progress_model()
-            && let Some((operation, _)) = model.preload
-            && self.download_status.resources(Some(model))[2].is_some_and(|task| !task.active())
-        {
-            self.download_status.acknowledge(operation);
-        }
     }
 
     fn cancel_download_task(&self, task: Task<'_>, actions: &mut Vec<Action>) {
         match task.cancel() {
-            Some(Cancel::Font) => self.color_preview.progress.cancel(),
+            Some(Cancel::Font(operation)) => self.color_preview.progress.cancel(operation),
             Some(Cancel::Resource(action)) => actions.push(Action::Resource(action)),
             Some(Cancel::Storage(operation)) => {
                 actions.push(Action::CancelStorageOperation(operation))
             }
             None => {}
         }
-    }
-
-    /// Одна компактная полоса для всех владельцев загрузок. При нескольких
-    /// операциях показывает текущую активную и число остальных; подробнее —
-    /// в одном общем окне. Не складываем несопоставимые проценты.
-    pub(super) fn download_progress_inline(
-        &self,
-        ui: &mut Ui,
-        region: Rect,
-        actions: &mut Vec<Action>,
-    ) -> f32 {
-        let tasks = self.download_progress_tasks();
-        let count = tasks.iter().flatten().count();
-        let Some(task) = tasks
-            .iter()
-            .flatten()
-            .copied()
-            .find(|task| task.active())
-            .or_else(|| tasks.iter().flatten().copied().next())
-        else {
-            return 0.;
-        };
-        let caption = self.localization.text(task.caption);
-        let caption = if count > 1 {
-            Cow::Owned(
-                self.localization
-                    .text(Key::DownloadProgressMultiple)
-                    .replace("{current}", caption)
-                    .replace("{count}", &(count - 1).to_string()),
-            )
-        } else {
-            Cow::Borrowed(caption)
-        };
-        let caption = caption.as_ref();
-        let cancel_size = if task.cancel().is_some() { 20. } else { 0. };
-        let requested_width =
-            text_width(ui.painter(), caption, metrics::SMALL_SIZE) + 104. + 8. + 12. + cancel_size;
-        let width = region.width().min(requested_width);
-        if width < 70. {
-            return 0.;
-        }
-        let rect = region.with_min_x(region.right() - width);
-        let p = ui.painter().with_clip_rect(rect);
-        let body = rect.with_max_x(rect.right() - cancel_size);
-        let response = control_response(ui, "download-progress-open", body, caption, true);
-        if !self.download_status.docked()
-            && response.hovered()
-            && !ui.input(|input| input.pointer.any_down())
-        {
-            let info = tasks
-                .iter()
-                .flatten()
-                .map(|task| {
-                    if task.version.is_empty() {
-                        format!(
-                            "{}\n{}",
-                            self.localization.text(task.title),
-                            self.localization.text(task.caption)
-                        )
-                    } else {
-                        format!(
-                            "{} · {}\n{}",
-                            self.localization.text(task.title),
-                            task.version,
-                            self.localization.text(task.caption)
-                        )
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            response.clone().on_hover_text(info);
-        }
-        // InfoAndProgressPanel.handle открывает popup при MOUSE_PRESSED.
-        // Подсветка целого виджета и текста соответствует StatusBar.Widget.
-        let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
-        if hovered {
-            let hit = Rect::from_min_max(rect.min + vec2(4., 3.), rect.max - vec2(4., 1.));
-            p.rect_filled(hit, 2., color(self.palette.toolbar_hover));
-        }
-        let pressed = ui.is_enabled()
-            && (response.hovered() || response.is_pointer_button_down_on())
-            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
-        // Клавиатурная активация остаётся доступной через штатный Response.
-        if pressed || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary)) {
-            if self.download_status.docked() {
-                self.hide_download_progress();
-            } else {
-                self.download_status.open();
-            }
-            ui.ctx().request_repaint();
-        }
-        let bar_width = (body.width() - 12.).clamp(1., 104.);
-        let stripe = Rect::from_center_size(
-            pos2(body.right() - 4. - bar_width / 2., body.center().y),
-            vec2(bar_width, STRIPE),
-        );
-        let label_rect = body.with_max_x(stripe.left() - 8.);
-        if label_rect.width() > 0. {
-            let tint = color(if hovered {
-                self.palette.primary
-            } else {
-                self.palette.muted
-            });
-            let mut job = egui::text::LayoutJob::simple(
-                caption.to_owned(),
-                egui::FontId::proportional(metrics::SMALL_SIZE),
-                tint,
-                label_rect.width(),
-            );
-            job.wrap.max_rows = 1;
-            let galley = p.layout_job(job);
-            p.with_clip_rect(label_rect).galley(
-                pos2(
-                    label_rect.right() - galley.size().x,
-                    label_rect.center().y - galley.size().y / 2.,
-                ),
-                galley,
-                tint,
-            );
-        }
-        paint_bar(ui, &p, stripe, task.bar);
-        if cancel_size > 0. {
-            let stop = Rect::from_center_size(
-                pos2(rect.right() - cancel_size / 2., rect.center().y),
-                vec2(cancel_size, rect.height()),
-            );
-            let response = control_response(
-                ui,
-                ("download-progress-stop", task.widget_id()),
-                stop,
-                self.localization.text(Key::DownloadProgressCancel),
-                true,
-            );
-            // expui/progress/stop_dark.svg и stopHovered_dark.svg:
-            // 16px полупрозрачный круг с нейтральным крестиком.
-            let response =
-                response.on_hover_text(self.localization.text(Key::DownloadProgressCancel));
-            let center = stop.center();
-            p.circle_filled(
-                center,
-                8.,
-                Color32::from_rgba_unmultiplied(
-                    240,
-                    241,
-                    242,
-                    if response.hovered() { 48 } else { 33 },
-                ),
-            );
-            let stroke = egui::Stroke::new(1., color(0x868A91));
-            p.line_segment([center + vec2(-3.5, -3.5), center + vec2(3.5, 3.5)], stroke);
-            p.line_segment([center + vec2(-3.5, 3.5), center + vec2(3.5, -3.5)], stroke);
-            action_focus(&p, stop, &response, true, self.palette);
-            if response.clicked() {
-                self.cancel_download_task(task, actions);
-                ui.ctx().request_repaint();
-            }
-        }
-        width + 8.
     }
 
     pub(super) fn font_progress_dialog(&self, ui: &mut Ui) {
@@ -341,126 +194,6 @@ impl Studio {
         if response.should_close() {
             self.color_preview.progress.hide();
         }
-    }
-
-    /// ProcessPopup IDEA: одно перемещаемое окно над правым краем статус-бара.
-    /// В нём доступны все текущие операции, включая одновременные шрифт и звук.
-    pub(super) fn download_progress_docked(&mut self, ui: &mut Ui) {
-        if !self.download_status.docked() || self.color_preview.progress.opened() {
-            return;
-        }
-        let mut actions = Vec::new();
-        let mut close = false;
-        {
-            let tasks = self.download_progress_tasks();
-            let count = tasks.iter().flatten().count();
-            if count == 0 {
-                self.download_status.close();
-                return;
-            }
-            let first = *tasks.iter().flatten().next().unwrap();
-            let title = self.localization.text(if count == 1 {
-                first.title
-            } else {
-                Key::DownloadProgressTitle
-            });
-            let area = ui.ctx().content_rect();
-            let width = area.width().clamp(300., 460.);
-            let mut open = true;
-            let ctx = ui.ctx();
-            let original = ctx.global_style();
-            let mut popup_style = (*original).clone();
-            popup_style.visuals.widgets.open.weak_bg_fill = color(self.palette.popup);
-            ctx.set_global_style(popup_style);
-            egui::Window::new(title)
-                .id(Id::unique("download-progress-docked"))
-                .default_pos(pos2(
-                    (area.right() - width - 20.).max(area.left()),
-                    (area.bottom() - metrics::STATUS_HEIGHT - 330. - 10.).max(area.top()),
-                ))
-                .default_size(vec2(width, 300.))
-                .min_width(300.)
-                .collapsible(false)
-                .resizable(true)
-                .scroll([false, true])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    let hide = if tasks.iter().flatten().any(|task| task.active()) {
-                        Key::DownloadProgressHide
-                    } else {
-                        Key::DownloadProgressClose
-                    };
-                    for task in tasks.iter().flatten().copied() {
-                        ui.push_id(task.widget_id(), |ui| {
-                            if count > 1 {
-                                ui.strong(self.localization.text(task.title));
-                            }
-                            match task.detail {
-                                TaskDetail::Font(snapshot) => {
-                                    self.font_progress_body(ui, task.version, snapshot)
-                                }
-                                _ => self.operation_progress_body(ui, task),
-                            }
-                            close |= self.progress_footer(
-                                ui,
-                                Some(task),
-                                (count == 1).then_some(hide),
-                                &mut actions,
-                            );
-                        });
-                    }
-                    if count > 1 {
-                        close |= self.progress_footer(ui, None, Some(hide), &mut actions);
-                    }
-                });
-            ctx.set_global_style(original);
-            close |= !open;
-        }
-        if close {
-            self.hide_download_progress();
-        }
-        self.apply_actions(ui.ctx(), actions);
-    }
-
-    fn operation_progress_body(&self, ui: &mut Ui, task: Task<'_>) {
-        let t = self.localization;
-        if !task.version.is_empty() {
-            ui.weak(format!(
-                "{} {}",
-                t.text(Key::ResourcesVersion),
-                task.version
-            ));
-        }
-        ui.add_space(6.);
-        let stripe = ui
-            .allocate_exact_size(vec2(ui.available_width(), STRIPE), Sense::hover())
-            .0;
-        paint_bar(ui, ui.painter(), stripe, task.bar);
-        if let TaskDetail::Preload(_, model, _) = task.detail {
-            let progress = model.progress;
-            if progress.total > 0 {
-                let count = t
-                    .text(Key::ResourcesPreloadCount)
-                    .replace("{completed}", &progress.completed.to_string())
-                    .replace("{total}", &progress.total.to_string());
-                let bytes = t
-                    .text(Key::ResourcesPreloadBytes)
-                    .replace(
-                        "{ready}",
-                        &format!("{:.2}", progress.ready_bytes as f64 / 1_000_000.),
-                    )
-                    .replace(
-                        "{total}",
-                        &format!("{:.2}", progress.total_bytes as f64 / 1_000_000.),
-                    );
-                ui.weak(count);
-                ui.weak(bytes);
-            }
-            if let Some(error) = model.error {
-                ui.colored_label(color(FAILURE), t.text(error));
-            }
-        }
-        ui.label(t.text(task.caption));
     }
 
     /// Общая площадка Hide/Close и адресных Cancel/Resume для любого владельца.

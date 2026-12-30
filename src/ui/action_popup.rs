@@ -6,10 +6,9 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-use super::{icons::glyph, widgets::color};
+use super::{icons::glyph, reference_icons, widgets::color};
 
 mod context;
-mod editor_icons;
 
 pub(super) use context::{
     Entry, Trigger, context_menu, cursor_anchor, show_context, window_focused,
@@ -179,7 +178,7 @@ fn menu_row(
         } else {
             palette.menu_disabled
         };
-        if !editor_icons::paint(&painter, icon, center, color(rgb)) {
+        if !reference_icons::paint(&painter, icon, center, 16., color(rgb)) {
             glyph(&painter, icon, center, 16., rgb);
         }
     }
@@ -220,7 +219,7 @@ fn menu_row(
             } else {
                 EDITOR_MENU_ARROW_COLOR
             };
-            if !editor_icons::paint(&painter, Icon::ChevronRight, center, color(rgb)) {
+            if !reference_icons::paint(&painter, Icon::ChevronRight, center, 16., color(rgb)) {
                 glyph(&painter, Icon::ChevronRight, center, 16., rgb);
             }
         }
