@@ -345,17 +345,18 @@ mod tests {
         studio.color_preview.progress.start("test".into());
         studio.color_preview.progress.hide();
         studio.download_status.open();
-        let frame = |s: &mut Studio| {
+        let frame = |s: &mut Studio, time: f64| {
             ctx.run_headless_ui(
                 RawInput {
+                    time: Some(time),
                     screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1180., 760.))),
                     ..Default::default()
                 },
                 |ui| s.download_progress_docked(ui),
             )
         };
-        frame(&mut studio).drop_without_applying_deltas();
-        let visible = frame(&mut studio);
+        frame(&mut studio, 0.).drop_without_applying_deltas();
+        let visible = frame(&mut studio, 1.);
         let bounds = studio.download_status.bounds.get().unwrap();
         assert!(studio.download_status.docked());
         assert_eq!(bounds.height(), 141.);
@@ -378,9 +379,9 @@ mod tests {
         assert!(!studio.color_preview.progress.take_cancel());
         assert!(studio.color_preview.progress.active());
         studio.download_status.open();
-        frame(&mut studio).drop_without_applying_deltas();
+        frame(&mut studio, 2.).drop_without_applying_deltas();
         studio.color_preview.progress.finish(Ok(false));
-        frame(&mut studio).drop_without_applying_deltas();
+        frame(&mut studio, 3.).drop_without_applying_deltas();
         assert!(!studio.download_status.docked());
     }
     #[test]
