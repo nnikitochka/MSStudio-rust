@@ -1,5 +1,5 @@
-//! Одна операция по явному действию в настройках. В простое нет потока,
-//! сканирования пакетов или запущенного исполняемого расширения.
+//! Одна операция по явному действию в настройках. У менеджера пакетов
+//! в простое нет потока, сканирования или автоматического запуска кода.
 
 use std::{
     path::PathBuf,
@@ -58,7 +58,10 @@ impl ExtensionIo {
         let started = std::thread::Builder::new()
             .name("msstudio-extension-package".into())
             .spawn(move || {
-                let result = execute(&repository, request, || choose(title, filter));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute(&repository, request, || choose(title, filter))
+                }))
+                .unwrap_or(ExtensionOutcome::Failed(Key::SettingsExtensionsPackageIo));
                 if send.send(result).is_ok() {
                     wake();
                 }
