@@ -315,24 +315,26 @@ impl Layout {
         })
     }
 
-    fn at(&self, pos: Pos2) -> Option<&Mark> {
+    fn at(&self, pos: Pos2, diagnostics_current: bool) -> Option<&Mark> {
         let distance = |mark: &Mark| {
             (mark.rect.top() - pos.y)
                 .max(pos.y - mark.rect.bottom())
                 .max(0.)
         };
-        self.nearby(pos).min_by(|a, b| {
-            distance(a)
-                .total_cmp(&distance(b))
-                // Совпавший видимый отрезок должен вести именно к ошибке.
-                .then_with(|| b.target.priority().cmp(&a.target.priority()))
-                .then_with(|| {
-                    (a.rect.top() - pos.y)
-                        .abs()
-                        .total_cmp(&(b.rect.top() - pos.y).abs())
-                })
-                .then_with(|| a.target.start().cmp(&b.target.start()))
-        })
+        self.nearby(pos)
+            .filter(|m| diagnostics_current || !m.target.is_diagnostic())
+            .min_by(|a, b| {
+                distance(a)
+                    .total_cmp(&distance(b))
+                    // Совпавший видимый отрезок должен вести именно к ошибке.
+                    .then_with(|| b.target.priority().cmp(&a.target.priority()))
+                    .then_with(|| {
+                        (a.rect.top() - pos.y)
+                            .abs()
+                            .total_cmp(&(b.rect.top() - pos.y).abs())
+                    })
+                    .then_with(|| a.target.start().cmp(&b.target.start()))
+            })
     }
 
     pub(super) fn interact(
@@ -348,13 +350,11 @@ impl Layout {
             return None;
         }
         let clip = ui.clip_rect().intersect(self.stripe.track);
+        let diagnostics_current = active.document.diagnostics_current();
         let at = |pos: Pos2| {
             (clip.contains(pos) && !obscured(pos))
-                .then(|| self.at(pos))
+                .then(|| self.at(pos, diagnostics_current))
                 .flatten()
-                .filter(|mark| {
-                    !mark.target.is_diagnostic() || active.document.diagnostics_current()
-                })
         };
         let hover = ui
             .input(|input| input.pointer.hover_pos())
@@ -640,8 +640,15 @@ mod tests {
             },
             stripe,
         };
-        assert!(layout.at(pos2(92., 43.)).unwrap().target.is_diagnostic());
-        assert_eq!(layout.at(pos2(92., 65.)).unwrap().target.start(), 5);
+        assert!(
+            layout
+                .at(pos2(92., 43.), true)
+                .unwrap()
+                .target
+                .is_diagnostic()
+        );
+        assert_eq!(layout.at(pos2(92., 43.), false).unwrap().target.start(), 5);
+        assert_eq!(layout.at(pos2(92., 65.), true).unwrap().target.start(), 5);
     }
 
     #[test]
@@ -685,10 +692,10 @@ mod tests {
             stripe,
             marks,
         };
-        assert_eq!(layout.at(pos2(92., 43.)).unwrap().target.start(), 8);
+        assert_eq!(layout.at(pos2(92., 43.), true).unwrap().target.start(), 8);
         assert_eq!(layout.nearby(pos2(92., 43.)).count(), 2);
-        assert_eq!(layout.at(pos2(92., 90.)).unwrap().target.start(), 20);
-        assert!(layout.at(pos2(70., 43.)).is_none());
-        assert!(layout.at(pos2(92., 140.)).is_none());
+        assert_eq!(layout.at(pos2(92., 90.), true).unwrap().target.start(), 20);
+        assert!(layout.at(pos2(70., 43.), true).is_none());
+        assert!(layout.at(pos2(92., 140.), true).is_none());
     }
 }

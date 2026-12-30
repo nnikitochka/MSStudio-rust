@@ -1615,7 +1615,7 @@ impl Workspace {
             }
             if text_changed && let Some(before) = before {
                 let mut current = editor.preview();
-                current.project_edit_visuals(&before);
+                current.project_edit_visuals_from(&before, Some(&editor.buffer));
                 if self.reserve_preview(
                     input.id,
                     editor.retained_with_metadata(&current.metadata) + disk_bytes,

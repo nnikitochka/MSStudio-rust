@@ -24,6 +24,9 @@ pub(super) struct Pending {
 
 impl ProjectIo {
     pub fn poll_hocon_graph(&mut self, host: &IoHost, state: &mut Presentation) -> bool {
+        if let Some(watcher) = &self.build_watch.watcher {
+            watcher.set_hocon_inputs(state.watches_hocon_inputs());
+        }
         self.poll_hocon_index(host, state);
         state.sync_hocon_graph();
         let mut changed = false;
@@ -31,7 +34,7 @@ impl ProjectIo {
             match pending.receiver.try_recv() {
                 Ok(Some(preview)) => changed |= state.finish_hocon_graph(&pending.token, preview),
                 Ok(None) | Err(TryRecvError::Disconnected) => {
-                    state.abandon_hocon_graph(&pending.token)
+                    changed |= state.fail_hocon_worker(&pending.token)
                 }
                 Err(TryRecvError::Empty) => return changed,
             }
@@ -1036,6 +1039,60 @@ mod tests {
     }
 
     #[test]
+    fn failed_graph_retries_once_then_reports_unavailable_until_new_input() {
+        let mut f = fixture();
+        f.state.sync_build_watch();
+        let request = f.state.take_hocon_request().unwrap();
+        assert!(!f.state.fail_hocon_worker(&request.cancel));
+        let retry = f
+            .state
+            .take_hocon_request()
+            .expect("одна повторная попытка");
+        assert!(f.state.fail_hocon_worker(&retry.cancel));
+        assert!(f.state.take_hocon_request().is_none());
+        f.state.sync_hocon_graph();
+        assert!(f.state.take_hocon_request().is_none());
+        assert!(f.state.model().editor.syntax().unwrap().unavailable);
+        replace(&mut f, SOURCE.len()..SOURCE.len(), "# changed");
+        analyze(&mut f);
+        resolve(&mut f);
+        assert!(graphed_document(&f).diagnostics_current());
+        assert!(!f.state.model().editor.syntax().unwrap().unavailable);
+    }
+
+    #[test]
+    fn in_flight_graph_keeps_own_watch_but_rejects_changed_json_while_typing() {
+        use crate::domain::projects::{HoconChanges, WatchEvent};
+        let source = "include \"values.json\"\nref = ${missing}\n";
+        let mut f = EditingFixture::for_file("screen.conf", source);
+        fs::write(f.root.join("values.json"), "{}").unwrap();
+        let (_, scope) = f.state.sync_build_watch().unwrap();
+        let watch = |f: &mut EditingFixture, path: &str| {
+            f.state.build_watch_event(WatchEvent {
+                scope: scope.clone(),
+                available: true,
+                artifacts: false,
+                hocon_only: true,
+                hocon: HoconChanges::Paths(vec![path.into()]),
+            });
+            f.state.sync_hocon_graph();
+        };
+        let request = f.state.take_hocon_request().unwrap();
+        let token = request.cancel.clone();
+        let old = execute(f.repo.clone(), request).unwrap();
+        watch(&mut f, "screen.conf");
+        assert!(!token.load(Ordering::Relaxed));
+        replace(&mut f, source.len()..source.len(), "# typed");
+        fs::write(f.root.join("values.json"), "{\"missing\": 1}").unwrap();
+        watch(&mut f, "values.json");
+        assert!(token.load(Ordering::Relaxed));
+        assert!(!f.state.finish_hocon_graph(&token, old));
+        analyze(&mut f);
+        resolve(&mut f);
+        assert_eq!(f.state.model().editor.syntax().unwrap().errors, 0);
+    }
+
+    #[test]
     fn unavailable_backward_facts_do_not_hide_finished_local_diagnostics_or_prove_zero() {
         let base = "value = 1\nuse = ${value}\n";
         let mut f = EditingFixture::for_file("screen.conf", base);
@@ -1076,14 +1133,16 @@ mod tests {
             .expect("завершённый, но не последний Record");
         let token = request.cancel.clone();
         let done = execute(f.repo.clone(), request).unwrap();
-        replace(&mut f, end + 3..end + 3, "b");
+        // Второе изменение перед декларацией, первое после: общий
+        // prefix/suffix не доказывает неизменность середины, история доказывает.
+        replace(&mut f, 0..0, "#\n");
         assert!(f.state.finish_hocon_graph(&token, done));
         let current = graphed_document(&f);
         assert!(current.analysis().is_none());
         assert!(!current.diagnostics_current());
         assert!(current.hocon_usage_lenses().is_none());
         let start = base.find("label =").unwrap();
-        pending(&f, start..start + 5, 1, 2);
+        pending(&f, start + 2..start + 7, 2, 2);
         analyze(&mut f);
         resolve(&mut f);
         usages(&f, "label", 2);

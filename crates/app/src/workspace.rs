@@ -622,7 +622,7 @@ impl PreviewText {
     pub fn projected_for_test(&self, text: Arc<str>) -> Self {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
-        document.project_edit_visuals(self);
+        document.project_edit_visuals_from(self, None);
         document
     }
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::domain::{
-    editor_engine::{DocumentSnapshot, TextLimit},
+    editor_engine::{DocumentSnapshot, SourceMap, TextLimit},
     projects::{
         MAX_FULL_EDIT_BYTES, ProjectError, ProjectFileId, ProjectId, RecoveryDraft,
         validate_edit_text,
@@ -17,6 +17,13 @@ use super::{FileId, PreviewText, TextSource, Workspace};
 
 pub(super) mod buffer;
 use buffer::BufferState;
+
+pub(super) fn elapsed_map(editor: &BufferState, completed: &PreviewText) -> Option<SourceMap> {
+    match &completed.text {
+        TextSource::Buffer(source) => editor.buffer.projection_from(source),
+        TextSource::Static(_) => None,
+    }
+}
 
 pub const MAX_EDIT_BYTES: usize = crate::domain::projects::MAX_FILE_BYTES as usize;
 // A writable large document reserves base + current + confirmed draft, 4MiB
@@ -38,7 +45,6 @@ fn full_weight(limit: usize) -> usize {
     3 * limit + FULL_OVERHEAD
 }
 const SAVE_DELAY: Duration = Duration::from_millis(250);
-const SAVE_MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextEncoding {
@@ -335,8 +341,11 @@ impl EditState {
         self.revision = self.revision.wrapping_add(1);
         self.failure = None;
         self.recovered = false;
-        let since = *self.since.get_or_insert(now);
-        self.due = Some((now + SAVE_DELAY).min(since + SAVE_MAX_DELAY));
+        self.due = Some(super::publication::bounded_due(
+            now,
+            &mut self.since,
+            SAVE_DELAY,
+        ));
     }
 
     fn bytes_extra(&self, preview: &PreviewText) -> usize {
@@ -662,6 +671,17 @@ impl Workspace {
                 .is_some_and(|doc| !doc.pathological_editor_size())
     }
 
+    pub(super) fn elapsed_source_map(
+        &self,
+        file: FileId,
+        completed: &PreviewText,
+    ) -> Option<SourceMap> {
+        elapsed_map(
+            self.edits.states.get(&file)?.editor_buffer.as_ref()?,
+            completed,
+        )
+    }
+
     pub(crate) fn can_publish_revision(&self, file: FileId, sequence: u64) -> bool {
         self.edits
             .states
@@ -858,7 +878,8 @@ impl Workspace {
             && let Some(editor) = state.editor_buffer.as_ref()
         {
             let mut projected = editor.preview();
-            projected.publish_elapsed_analysis(completed);
+            let map = elapsed_map(editor, completed);
+            projected.publish_elapsed_analysis(completed, map.as_ref());
             let bytes =
                 editor.retained_with_metadata(&projected.metadata) + state.disk_snapshot_bytes();
             if self.reserve_preview(job.file, bytes) {

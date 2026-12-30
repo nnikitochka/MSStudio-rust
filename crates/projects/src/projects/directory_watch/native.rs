@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::Instant,
@@ -62,6 +63,7 @@ impl State {
     }
 }
 pub(super) struct Shared {
+    hocon_inputs: AtomicBool,
     state: Mutex<State>,
     signal: SyncSender<()>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -104,6 +106,10 @@ pub(super) struct Signal {
     id: u64,
 }
 impl Signal {
+    pub fn hocon_inputs(&self) -> bool {
+        self.shared.hocon_inputs.load(Ordering::Relaxed)
+    }
+
     fn register(shared: &Arc<Shared>, serial: u64) -> Self {
         let mut state = shared.state.lock().unwrap();
         let id = state.next_source;
@@ -195,6 +201,7 @@ impl DirectoryWatcher {
     ) -> io::Result<Self> {
         let (signal, receiver) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared {
+            hocon_inputs: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             signal,
             wake: Box::new(wake),
@@ -218,6 +225,13 @@ impl DirectoryWatcher {
         let (sender, receiver) = mpsc::channel();
         *self.shared.idle.lock().unwrap() = Some(sender);
         receiver
+    }
+
+    /// Это только фильтр существующих событий, а не новая подписка.
+    pub fn set_hocon_inputs(&self, enabled: bool) {
+        if self.shared.hocon_inputs.load(Ordering::Relaxed) != enabled {
+            self.shared.hocon_inputs.store(enabled, Ordering::Relaxed);
+        }
     }
 
     pub fn sync(&mut self, scope: Option<WatchScope>) {

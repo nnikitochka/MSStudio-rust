@@ -7,6 +7,16 @@ use super::{
 use crate::domain::editor_engine::{EditorBuffer, Revision};
 use std::sync::Arc;
 
+/// Начинаем проверку после короткой паузы, но непрерывный ввод не
+/// переносит взятие следующего снимка дольше секунды.
+pub(super) fn bounded_due(
+    now: std::time::Instant,
+    since: &mut Option<std::time::Instant>,
+    quiet: std::time::Duration,
+) -> std::time::Instant {
+    (now + quiet).min(*since.get_or_insert(now) + std::time::Duration::from_secs(1))
+}
+
 impl PreviewMetadata {
     pub(super) fn begin_edit(&mut self, buffer: &EditorBuffer, previous: Revision) {
         self.first_error = None;
@@ -23,8 +33,31 @@ impl PreviewMetadata {
 }
 
 impl PreviewText {
-    pub(super) fn project_edit_visuals(&mut self, previous: &Self) {
-        self.metadata.analysis = previous.projected_analysis(&self.text);
+    pub(super) fn project_edit_visuals_from(
+        &mut self,
+        previous: &Self,
+        buffer: Option<&EditorBuffer>,
+    ) {
+        self.metadata.analysis =
+            if let (Some(buffer), super::TextSource::Buffer(source), Some(analysis)) =
+                (buffer, &previous.text, previous.highlight_analysis())
+                && buffer.has_intervening_edits(source)
+                && let Some(map) = buffer.projection_from(source)
+            {
+                analysis
+                    .project_highlights(&previous.text, &self.text)
+                    .map(|mut visual| {
+                        let gap = msstudio_languages::UnchangedRanges::between(
+                            &previous.text,
+                            &self.text,
+                        )
+                        .new_region();
+                        visual.compose_intervening_visuals(None, analysis, gap, Some(&map));
+                        AnalysisSnapshot::Projected(SyntaxSnapshot::new(visual, &self.text))
+                    })
+            } else {
+                previous.projected_analysis(&self.text)
+            };
         self.metadata.published_counts = previous.published_counts();
         self.metadata.indent_guides = previous.projected_guides(self);
         self.metadata.configuration = previous.projected_configuration(&self.text);
@@ -134,26 +167,34 @@ impl PreviewText {
 
     /// Поздний результат worker: только визуальное представление для
     /// текущего текста. Он не получает права публиковать AST или навигацию.
-    pub(crate) fn publish_elapsed_analysis(&mut self, completed: &Self) {
-        if self.syntax_format() == completed.syntax_format() && self.syntax_format().is_some() {
-            let Some(mut visual) = completed
-                .highlight_analysis()
-                .and_then(|a| a.project_highlights(&completed.text, &self.text))
-            else {
-                return;
-            };
-            if let Some(live) = self.highlight_analysis() {
-                let gap = msstudio_languages::UnchangedRanges::between(&completed.text, &self.text)
-                    .new_region();
-                visual.retain_intervening_colors(live, gap);
-            }
+    pub(crate) fn publish_elapsed_analysis(
+        &mut self,
+        completed: &Self,
+        map: Option<&crate::domain::editor_engine::SourceMap>,
+    ) {
+        if self.syntax_format().is_none() || self.syntax_format() != completed.syntax_format() {
+            return;
+        }
+        let Some(source) = completed.highlight_analysis() else {
+            return;
+        };
+        let Some(mut visual) = source.project_highlights(&completed.text, &self.text) else {
+            return;
+        };
+        let gap =
+            msstudio_languages::UnchangedRanges::between(&completed.text, &self.text).new_region();
+        visual.compose_intervening_visuals(self.highlight_analysis(), source, gap, map);
+        let paint = SyntaxSnapshot::new(visual, &self.text);
+        if self.hocon_candidate_pin().is_some() {
+            // Точный local новой версии всё ещё нужен следующему graph worker.
+            self.metadata.paint_override = Some(paint);
+            self.metadata.awaiting_graph = true;
+        } else {
             self.metadata.paint_override = None;
             self.metadata.awaiting_graph = false;
-            self.metadata.analysis = Some(AnalysisSnapshot::Projected(SyntaxSnapshot::new(
-                visual, &self.text,
-            )));
-            self.metadata.published_counts = completed.metadata.published_counts;
-            self.metadata.first_error = None;
+            self.metadata.analysis = Some(AnalysisSnapshot::Projected(paint));
         }
+        self.metadata.published_counts = completed.published_counts();
+        self.metadata.first_error = None;
     }
 }

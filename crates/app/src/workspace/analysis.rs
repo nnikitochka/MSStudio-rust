@@ -546,35 +546,42 @@ impl SyntaxAnalysis {
         }
     }
 
-    pub(super) fn retain_intervening_colors(&mut self, live: &Self, gap: Range<usize>) {
+    pub(super) fn compose_intervening_visuals(
+        &mut self,
+        live: Option<&Self>,
+        completed: &Self,
+        gap: Range<usize>,
+        map: Option<&crate::domain::editor_engine::SourceMap>,
+    ) {
         use crate::domain::{
             hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
             properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
         };
-        match (self, live) {
-            (Self::Yaml(a), Self::Yaml(b)) => a.retain_intervening_colors(b, gap, |k| k),
-            (Self::Json(a), Self::Json(b)) => a.retain_intervening_colors(b, gap, |k| {
-                if k == J::InvalidEscape { J::Escape } else { k }
-            }),
-            (Self::Toml(a), Self::Toml(b)) => a.retain_intervening_colors(b, gap, |k| {
-                if k == T::InvalidEscape { T::Escape } else { k }
-            }),
-            (Self::Properties(a), Self::Properties(b)) => {
-                a.retain_intervening_colors(b, gap, |k| {
-                    if k == P::InvalidEscape { P::Escape } else { k }
-                })
-            }
-            (Self::Hocon(a), Self::Hocon(b)) => a.retain_intervening_colors(b, gap, |k| match k {
-                H::UnresolvedSubstitution => H::Substitution,
-                H::InvalidEscape => H::Escape,
-                _ => k,
-            }),
-            (Self::Snbt(a), Self::Snbt(b)) => a.retain_intervening_colors(b, gap, |k| k),
-            (Self::Script(ka, a), Self::Script(kb, b)) if ka == kb => {
-                a.retain_intervening_colors(b, gap, |k| k)
-            }
-            _ => {}
+        macro_rules! typed {
+            ($a:expr,$b:expr,$live:expr,$neutral:expr) => {{
+                let neutral = $neutral;
+                if let Some(live) = $live {
+                    $a.retain_intervening_colors(live, gap.clone(), neutral);
+                }
+                if let Some(map) = map {
+                    $a.restore_mapped_regions($b, gap, map, neutral);
+                }
+            }};
         }
+        macro_rules! compose { ($($v:ident => $neutral:expr),+) => {
+            match (self, completed) {
+                $((Self::$v(a),Self::$v(b)) => typed!(a,b,if let Some(Self::$v(c))=live {Some(c)} else {None},$neutral),)+
+                (Self::Script(ka,a),Self::Script(kb,b)) if ka==kb => typed!(a,b,if let Some(Self::Script(kc,c))=live && ka==kc {Some(c)} else {None},|k| k),
+                _ => {}
+            }
+        }; }
+        compose!(
+            Yaml=>|k| k, Json=>|k| if k==J::InvalidEscape {J::Escape} else{k},
+            Toml=>|k| if k==T::InvalidEscape {T::Escape} else{k},
+            Properties=>|k| if k==P::InvalidEscape {P::Escape} else{k},
+            Hocon=>|k| match k { H::InvalidEscape=>H::Escape, H::UnresolvedSubstitution=>H::Substitution, _=>k },
+            Snbt=>|k| k
+        );
     }
 
     /// Ссылки и метки задач извлекаются из одного набора лексических
@@ -935,6 +942,60 @@ mod visual_projection_tests {
                 .into_iter()
                 .map(|(r, k)| (r.start + 2..r.end + 2, k))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn elapsed_worker_keeps_only_its_own_errors_between_disjoint_edits() {
+        use crate::domain::editor_engine::{EditorBuffer, Replacement, Selection, TextLimit};
+        fn run(path: &str, initial: &str, checked: &str, remains: bool) {
+            let previous = document(initial, path);
+            assert!(!visual_errors(&previous).is_empty());
+            let mut buffer =
+                EditorBuffer::new(checked.to_owned(), TextLimit::new(4096, false, false)).unwrap();
+            let origin = buffer.view().clone();
+            let worker = PreviewText::for_engine_snapshot(origin.clone(), Path::new(path));
+            let mut displayed = previous.projected_for_test(Arc::from(checked));
+            assert!(!visual_errors(&displayed).is_empty());
+            for (offset, text) in [(0, "# Ж\n"), (buffer.text().len() + 5, "end")] {
+                let edit = Replacement {
+                    range: offset..offset,
+                    text,
+                };
+                buffer
+                    .apply(buffer.revision(), &[edit], &[Selection::caret(0)], 0)
+                    .unwrap();
+                displayed = displayed.projected_for_test(Arc::from(buffer.text()));
+            }
+            assert!(!visual_errors(&displayed).is_empty());
+            let map = buffer.projection_from(&origin).unwrap();
+            displayed.publish_elapsed_analysis(&worker, Some(&map));
+            let errors = visual_errors(&displayed);
+            assert_eq!(errors.len(), usize::from(remains));
+            assert_eq!(
+                displayed.published_counts().unwrap().errors,
+                usize::from(remains)
+            );
+            assert!(!displayed.diagnostics_current() && displayed.first_error().is_none());
+            if remains {
+                assert!(displayed.text[errors[0].0.clone()].contains("\\u"));
+                let Some(SyntaxAnalysis::Properties(a)) = displayed.highlight_analysis() else {
+                    panic!()
+                };
+                assert!(
+                    a.highlights
+                        .iter()
+                        .any(|h| h.kind == properties::PropertiesHighlightKind::InvalidEscape)
+                );
+            }
+        }
+        let src = "first=1\nbad=\\uXYZQ\nlast=ok\n";
+        run("probe.properties", src, src, true);
+        run(
+            "probe.yml",
+            "dup: 1\ndup: 2\nlast: ok\n",
+            "one: 1\ndup: 2\nlast: ok\n",
+            false,
         );
     }
 

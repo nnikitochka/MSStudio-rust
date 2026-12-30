@@ -277,11 +277,21 @@ impl PreviewMetadata {
 impl PreviewText {
     /// Полный более ранний проход может обновить число у всё ещё той же
     /// физической строки. На новую версию переходы и списки мест не переносим.
-    fn apply_elapsed_usage_counts(&mut self, completed: &Self) {
+    fn apply_elapsed_usage_counts(
+        &mut self,
+        completed: &Self,
+        map: Option<&crate::domain::editor_engine::SourceMap>,
+    ) {
         let Some(snapshot) = completed.hocon_usage_lenses() else {
             return;
         };
-        let delta = msstudio_languages::UnchangedRanges::between(&completed.text, &self.text);
+        let fallback = map
+            .is_none()
+            .then(|| msstudio_languages::UnchangedRanges::between(&completed.text, &self.text));
+        let unchanged = |range: Range<usize>| match map {
+            Some(map) => map.unchanged(range),
+            None => fallback.as_ref()?.unchanged(range),
+        };
         let mut labels: BTreeMap<_, _> = self
             .metadata
             .pending_hocon_usage_labels
@@ -291,14 +301,14 @@ impl PreviewText {
             .collect();
         for declaration in &snapshot.declarations {
             let old = completed.line_range(declaration.line);
-            let Some(mapped) = delta.unchanged(old) else {
+            let Some(mapped) = unchanged(old) else {
                 continue;
             };
             let line = self.line_index(mapped.start);
             if self.line_range(line) != mapped {
                 continue;
             }
-            let Some(range) = delta.unchanged(declaration.range.clone()) else {
+            let Some(range) = unchanged(declaration.range.clone()) else {
                 continue;
             };
             let key = range_order(&range);
@@ -468,7 +478,50 @@ impl Workspace {
         if let Some(mut pending) = self.document(id)
             && pending.syntax_format() == Some(SyntaxFormat::Hocon)
         {
+            let old = pending.metadata.bytes();
             pending.invalidate_external_diagnostics();
+            // До резервирования освобождаем прежний производный граф: он
+            // больше не даёт прав ни подсветке, ни переходам.
+            if let Some(local) = pending
+                .metadata
+                .exact_hocon()
+                .and_then(|snap| snap.hocon_graph.as_ref())
+                .map(|g| g.local.clone())
+            {
+                pending.metadata.analysis = Some(AnalysisSnapshot::Authoritative(local));
+                pending.metadata.first_error = None;
+            }
+            let total = self
+                .preview_storage_bytes(id)
+                .unwrap_or_default()
+                .saturating_sub(old)
+                .saturating_add(pending.metadata.bytes());
+            if !self.reserve_preview(id, total) {
+                // Не удерживаем даже корректную визуальную копию сверх лимита.
+                pending.metadata.paint_override = None;
+                if matches!(
+                    pending.metadata.analysis,
+                    Some(AnalysisSnapshot::Projected(_))
+                ) {
+                    pending.metadata.analysis = None;
+                }
+                pending.metadata.published_counts = None;
+            }
+            self.replace_hocon_metadata(id, pending.metadata);
+        }
+    }
+
+    pub(crate) fn mark_hocon_unavailable(&mut self, id: FileId) {
+        self.revoke_hocon_evidence(id);
+        if let Some(mut pending) = self.document(id) {
+            pending.metadata.awaiting_graph = true; // Локальный AST служит только входом следующей попытки.
+            pending
+                .metadata
+                .published_counts
+                .get_or_insert_with(Default::default)
+                .unavailable = true;
+            pending.metadata.hocon_usage_lenses = None;
+            pending.metadata.pending_hocon_usage_labels = None;
             self.replace_hocon_metadata(id, pending.metadata);
         }
     }
@@ -477,17 +530,15 @@ impl Workspace {
         let Some(mut pending) = self.document(id) else {
             return false;
         };
-        if pending.analysis().is_some() {
-            // Уже пришёл новый точный local; оставляем его входом следующего
-            // запроса, сменив лишь неинтерактивное представление.
-            if !pending.needs_hocon_forward_graph() && pending.hocon_usage_lenses().is_some() {
-                return false;
-            }
-            pending.retain_pending_diagnostics(completed);
-        } else {
-            pending.publish_elapsed_analysis(completed);
+        if pending.analysis().is_some()
+            && !pending.needs_hocon_forward_graph()
+            && pending.hocon_usage_lenses().is_some()
+        {
+            return false;
         }
-        pending.apply_elapsed_usage_counts(completed);
+        let map = self.elapsed_source_map(id, completed);
+        pending.publish_elapsed_analysis(completed, map.as_ref());
+        pending.apply_elapsed_usage_counts(completed, map.as_ref());
         let Some(old) = self.editor_metadata(id) else {
             return false;
         };

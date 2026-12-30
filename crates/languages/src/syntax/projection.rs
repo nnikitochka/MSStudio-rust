@@ -172,6 +172,110 @@ impl<H: Copy + Eq, D: Copy + Eq> Analysis<H, D> {
         );
     }
 
+    /// Внутри общего diff могут оставаться совершенно неизменённые байты.
+    /// Возвращаем именно цвет и диагностику завершённого worker через
+    /// геометрию реальных правок, не старые марки из live-проекции.
+    pub fn restore_mapped_regions(
+        &mut self,
+        completed: &Self,
+        gap: Range<usize>,
+        map: &msstudio_editor::editor_engine::SourceMap,
+        neutral: impl Fn(H) -> H,
+    ) {
+        if gap.is_empty() {
+            return;
+        }
+        let mut blocks = map
+            .regions()
+            .iter()
+            .filter_map(|(old, start)| {
+                let lo = (*start).max(gap.start);
+                let hi = (start + old.len()).min(gap.end);
+                (lo < hi).then(|| (old.start + (lo - start), lo..hi))
+            })
+            .peekable();
+        if blocks.peek().is_none() {
+            return;
+        }
+
+        fn copy<H: Copy + Eq>(
+            spans: &[Highlight<H>],
+            range: Range<usize>,
+            start: usize,
+            out: &mut Vec<Highlight<H>>,
+            role: impl Fn(&Highlight<H>) -> H,
+        ) -> Option<()> {
+            let i = spans.partition_point(|h| h.range.end <= range.start);
+            for h in spans[i..].iter().take_while(|h| h.range.start < range.end) {
+                let lo = h.range.start.max(range.start);
+                let hi = h.range.end.min(range.end);
+                if lo < hi {
+                    append(
+                        out,
+                        (start + (lo - range.start))..(start + (hi - range.start)),
+                        role(h),
+                    )?;
+                }
+            }
+            Some(())
+        }
+        let mut out = Vec::with_capacity(self.highlights.len().min(MAX_HIGHLIGHTS));
+        let mut cursor = 0;
+        for (old, new) in blocks {
+            if copy(&self.highlights, cursor..new.start, cursor, &mut out, |h| {
+                h.kind
+            })
+            .is_none()
+                || copy(
+                    &completed.highlights,
+                    old..old + new.len(),
+                    new.start,
+                    &mut out,
+                    |h| {
+                        if map.unchanged(h.range.clone()).is_some() {
+                            h.kind
+                        } else {
+                            neutral(h.kind)
+                        }
+                    },
+                )
+                .is_none()
+            {
+                return;
+            }
+            cursor = new.end;
+        }
+        if copy(
+            &self.highlights,
+            cursor..usize::MAX,
+            cursor,
+            &mut out,
+            |h| h.kind,
+        )
+        .is_none()
+        {
+            return;
+        }
+        self.highlights = out;
+
+        for error in completed.display_diagnostics() {
+            if let Some(range) = map.unchanged(error.range.clone())
+                && range.start < gap.end
+                && gap.start < range.end
+            {
+                self.visual_evidence.errors.push(Diagnostic {
+                    range,
+                    kind: error.kind,
+                    reason: error.reason.clone(),
+                });
+            }
+        }
+        self.visual_evidence
+            .errors
+            .sort_by_key(|e| (e.range.start, e.range.end));
+        self.visual_evidence.errors.dedup();
+    }
+
     /// Переносит только подсветку на новую версию. Семантические ошибки и адреса старой
     /// версии не становятся результатом новой проверки; виды ошибочных токенов можно
     /// нейтрализовать до повторной проверки.

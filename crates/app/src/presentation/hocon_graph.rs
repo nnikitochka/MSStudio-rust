@@ -32,6 +32,7 @@ pub(crate) struct PublishedNotices {
     owner: (u64, FileId, u64),
     missing: bool,
     unused: bool,
+    unavailable: bool,
 }
 
 pub(crate) struct Active {
@@ -42,6 +43,7 @@ pub(crate) struct Active {
     generation: u64,
     sequence: u64,
     in_flight: bool,
+    failures: u8,
     forward_pending: bool,
     inspect_unused: bool,
     inventory_revision: Option<(u64, RootHealth)>,
@@ -97,12 +99,56 @@ impl Presentation {
         }));
     }
 
-    pub(crate) fn abandon_hocon_graph(&mut self, token: &Arc<AtomicBool>) {
+    fn complete_hocon_worker(&mut self, token: &Arc<AtomicBool>) {
         if let Some(active) = self.hocon_active.as_deref_mut()
             && Arc::ptr_eq(&active.cancel, token)
         {
             active.in_flight = false;
+            active.failures = 0;
         }
+    }
+
+    pub(crate) fn fail_hocon_worker(&mut self, token: &Arc<AtomicBool>) -> bool {
+        let Some(active) = self.hocon_active.as_deref_mut() else {
+            return false;
+        };
+        if !Arc::ptr_eq(token, &active.cancel) || token.load(Ordering::Relaxed) {
+            return false;
+        }
+        active.in_flight = false;
+        if active.sequence != self.workspace.hocon_edit_sequence(active.file) {
+            self.hocon_active = None;
+            return false;
+        }
+        if active.failures == 0 {
+            // Одна повторная попытка без таймера и без перезапуска на каждом кадре.
+            active.failures = 1;
+            active.cancel.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let file = active.file;
+        let owner = (active.epoch, file, active.generation);
+        // Пин остаётся завершённым: следующая правка/смена зависимости
+        // создаёт новый запрос, а кадр сам по себе не запускает ничего.
+        self.workspace.mark_hocon_unavailable(file);
+        let mut notices =
+            self.hocon_notices
+                .filter(|n| n.owner == owner)
+                .unwrap_or(PublishedNotices {
+                    owner,
+                    missing: false,
+                    unused: false,
+                    unavailable: false,
+                });
+        if !notices.unavailable {
+            self.notify_warning(
+                super::NotificationSource::Files,
+                crate::localization::Key::HoconUnavailable,
+            );
+            notices.unavailable = true;
+        }
+        self.hocon_notices = Some(notices);
+        true
     }
 
     /// Вызывается до/после получения результатов, не читает диск. На
@@ -169,6 +215,30 @@ impl Presentation {
         self.workspace.remove_hocon_usages(active.file);
     }
 
+    pub(super) fn acknowledge_hocon_owner_watch(
+        &mut self,
+        scope: &WatchScope,
+        paths: &[PathBuf],
+        previous: Option<(u64, RootHealth)>,
+    ) {
+        let Some(active) = self.hocon_active.as_deref_mut() else {
+            return;
+        };
+        if active.scope == *scope
+            && active.inventory_revision == previous
+            && let Some(source) = self
+                .workspace
+                .file(active.file)
+                .and_then(|f| f.source.as_ref())
+            && !paths.is_empty()
+            && paths.iter().all(|p| p == source.relative_path())
+        {
+            // Индекс увеличивает поколение даже при записи самого буфера.
+            // Источник текущего запроса остаётся его неизменяемым снимком.
+            active.inventory_revision = self.workspace.hocon_inventory_revision(scope.binding.id());
+        }
+    }
+
     pub(crate) fn hocon_files_changed(&mut self, scope: &WatchScope, paths: Option<&[PathBuf]>) {
         if self
             .workspace
@@ -177,6 +247,7 @@ impl Presentation {
             .and_then(|file| file.source.as_ref())
             .is_some_and(|origin| {
                 origin.root_id() == scope.binding.id()
+                    && DiskKind::from_path(origin.relative_path()) == DiskKind::Hocon
                     && paths
                         .is_none_or(|paths| paths.iter().any(|path| path != origin.relative_path()))
             })
@@ -190,11 +261,7 @@ impl Presentation {
                 && let Some(origin) = self.workspace.file(file).and_then(|f| f.source.as_ref())
                 && origin.root_id() == scope.binding.id()
                 && DiskKind::from_path(origin.relative_path()) == DiskKind::Hocon
-                && paths.is_none_or(|paths| {
-                    paths.iter().any(|p| {
-                        p != origin.relative_path() && DiskKind::from_path(p) == DiskKind::Hocon
-                    })
-                })
+                && paths.is_none_or(|paths| paths.iter().any(|p| p != origin.relative_path()))
             {
                 self.workspace.revoke_hocon_evidence(file);
             }
@@ -215,13 +282,16 @@ impl Presentation {
         // Сохранение самого открытого буфера не меняет его снапшот/наложение.
         let other = || paths.iter().filter(|p| Some(p.as_path()) != owner);
         if other().any(|path| {
-            (active.in_flight
-                && active.forward_pending
-                && DiskKind::from_path(path) == DiskKind::Hocon)
+            (active.in_flight && active.forward_pending)
                 || self.workspace.hocon_depends_on(active.file, path)
         }) {
             self.invalidate_hocon_reference(active.file);
-        } else if other().any(|path| DiskKind::from_path(path) == DiskKind::Hocon) {
+        } else if other().any(|path| {
+            matches!(
+                DiskKind::from_path(path),
+                DiskKind::Hocon | DiskKind::Json | DiskKind::Properties
+            )
+        }) {
             self.refresh_hocon_usages();
         }
     }
@@ -335,6 +405,16 @@ impl Presentation {
         }
         let inventory_revision = self.workspace.hocon_inventory_revision(source.root_id());
         let inspect_unused = self.observes_hocon_root(source.root_id());
+        let failures = self
+            .hocon_active
+            .as_ref()
+            .filter(|a| {
+                a.pin == pin
+                    && a.sequence == sequence
+                    && a.generation == generation
+                    && a.epoch == self.workspace.epoch()
+            })
+            .map_or(0, |a| a.failures);
         self.hocon_active = Some(Box::new(Active {
             scope: scope.clone(),
             epoch: self.workspace.epoch(),
@@ -343,6 +423,7 @@ impl Presentation {
             generation,
             sequence,
             in_flight: true,
+            failures,
             forward_pending: document.needs_hocon_forward_graph(),
             inspect_unused,
             inventory_revision,
@@ -378,7 +459,7 @@ impl Presentation {
         let owner = (active.epoch, file, active.generation);
         let pin = active.pin.clone();
         let exact = self.workspace.hocon_edit_sequence(file) == sequence;
-        self.abandon_hocon_graph(token);
+        self.complete_hocon_worker(token);
         if !self.workspace.can_publish_revision(file, sequence) {
             return false;
         }
@@ -427,6 +508,7 @@ impl Presentation {
                 owner,
                 missing,
                 unused,
+                unavailable: false,
             });
         }
         changed
@@ -444,11 +526,27 @@ impl Presentation {
                     .file(file)
                     .and_then(|file| file.source.as_ref()),
             )
-            .is_some_and(|(origin, changed)| origin.root_id() == changed.root_id())
+            .is_some_and(|(origin, changed)| {
+                origin.root_id() == changed.root_id()
+                    && DiskKind::from_path(origin.relative_path()) == DiskKind::Hocon
+            })
         {
             self.hocon_lookup_generation = self.hocon_lookup_generation.wrapping_add(1);
         }
         let Some(active) = self.hocon_active.as_deref() else {
+            if let Some(owner) = self.workspace.active_file().filter(|&id| id != file)
+                && self
+                    .workspace
+                    .file(owner)
+                    .and_then(|f| f.source.as_ref())
+                    .zip(self.workspace.file(file).and_then(|f| f.source.as_ref()))
+                    .is_some_and(|(owner, edited)| {
+                        owner.root_id() == edited.root_id()
+                            && DiskKind::from_path(owner.relative_path()) == DiskKind::Hocon
+                    })
+            {
+                self.workspace.revoke_hocon_evidence(owner);
+            }
             return;
         };
         let Some(source) = self
@@ -467,15 +565,16 @@ impl Presentation {
             }
             return;
         }
-        if (active.in_flight
-            && active.forward_pending
-            && DiskKind::from_path(source.relative_path()) == DiskKind::Hocon)
+        if (active.in_flight && active.forward_pending)
             || self
                 .workspace
                 .hocon_depends_on(active.file, source.relative_path())
         {
             self.invalidate_hocon_reference(active.file);
-        } else if DiskKind::from_path(source.relative_path()) == DiskKind::Hocon {
+        } else if matches!(
+            DiskKind::from_path(source.relative_path()),
+            DiskKind::Hocon | DiskKind::Json | DiskKind::Properties
+        ) {
             self.refresh_hocon_usages();
         }
     }
