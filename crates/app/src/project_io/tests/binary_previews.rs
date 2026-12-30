@@ -439,12 +439,94 @@ fn nbt_snbt_save_never_uses_text_autosave_and_retains_conflicts() {
     assert!(!invalid.nbt_edit.unwrap().can_save);
     assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
     assert!(state.next_nbt_job(now + Duration::from_secs(2)).0.is_none());
-    assert!(state.update_text(level, "{ x: 43 new: 1b }".into(), now));
-    let outdated = state.next_nbt_job(now + Duration::from_secs(2)).0.unwrap();
-    assert!(state.update_text(level, "{ x: 44, new: 1b }".into(), now));
-    assert!(!state.finish_nbt_job(
+    assert!(state.update_text(level, "{ x: 43, new: 1b }".into(), now));
+    settle(&mut state);
+    assert_eq!(
+        state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .published_counts()
+            .unwrap()
+            .errors,
+        0
+    );
+    // Набор с интервалами меньше 150 мс не должен бесконечно переносить
+    // анализ; завершённый снимок виден ещё до отпускания клавиши.
+    assert!(state.update_text(level, r#"{ x: 43 new: "test" }"#.into(), now));
+    for n in 1..=10 {
+        let when = now + Duration::from_millis(n * 90);
+        let text = format!(r#"{{ x: 43 new: "{}" }}"#, "t".repeat(n as usize));
+        assert!(state.update_text(level, text, when));
+        let (job, wake) = state.next_nbt_job(when);
+        assert!(job.is_none());
+        assert_eq!(
+            wake,
+            Some((when + Duration::from_millis(150)).min(now + Duration::from_secs(1)))
+        );
+    }
+    let outdated = state.next_nbt_job(now + Duration::from_secs(1)).0.unwrap();
+    let outdated_id = outdated.id;
+    let repeated = outdated.text.clone();
+    assert!(state.update_text(
+        level,
+        r#"{ x: 43 new: "more typing" }"#.into(),
+        now + Duration::from_millis(1_050),
+    ));
+    assert!(state.finish_nbt_job(
         outdated.id,
         nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), outdated)
+    ));
+    let during = state.model().editor.document.unwrap();
+    assert!(during.document.published_counts().unwrap().errors > 0);
+    assert!(!during.document.diagnostics_current());
+    assert!(during.document.analysis().is_none());
+    assert!(during.document.first_error().is_none());
+    assert!(during.nbt_edit.as_ref().unwrap().notice.is_none());
+    assert!(during.nbt_edit.as_ref().unwrap().can_save);
+    // Визуальный ответ на старый текст не блокирует Ctrl+S и не запускает
+    // запись. Только текущий текст проверяется заново в записи.
+    let before_invalid_save = fs::read(&path).unwrap();
+    assert_eq!(state.dispatch(Action::SaveNbt(level)), Effect::Changed);
+    let rejected_save = state
+        .next_nbt_job(now + Duration::from_millis(1_050))
+        .0
+        .unwrap();
+    assert!(rejected_save.id.is_save());
+    assert!(state.finish_nbt_job(
+        rejected_save.id,
+        nbt::execute(Ok(repo.clone()), Ok(recovery.clone()), rejected_save)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before_invalid_save);
+    assert!(
+        state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .diagnostics_current()
+    );
+    // Повторный поздний ответ не отзывает подтверждённое состояние новой
+    // ревизии и не отменяет проверку точного текста.
+    let (preview, validation) = crate::workspace::PreviewText::for_snbt_snapshot(repeated, None);
+    assert!(!state.finish_nbt_job(outdated_id, NbtOutcome::Analyzed(validation, preview)));
+    assert!(
+        !state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .nbt_edit
+            .unwrap()
+            .can_save
+    );
+    assert!(state.update_text(
+        level,
+        "{ x: 44, new: 1b }".into(),
+        now + Duration::from_millis(1_100)
     ));
     settle(&mut state);
     let repaired = state.model().editor.document.unwrap();

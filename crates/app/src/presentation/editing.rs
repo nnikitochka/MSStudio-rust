@@ -131,6 +131,7 @@ impl Presentation {
         job: crate::workspace::NbtJobId,
         outcome: crate::workspace::NbtOutcome,
     ) -> bool {
+        let current = self.workspace.nbt_job_is_current(job);
         let notice = match &outcome {
             crate::workspace::NbtOutcome::Failed(key) if job.is_save() => Some(*key),
             crate::workspace::NbtOutcome::Analyzed(Err(error), _) if job.is_save() => {
@@ -139,7 +140,7 @@ impl Presentation {
             _ => None,
         };
         let changed = self.workspace.finish_nbt_job(job, outcome);
-        if changed {
+        if changed && current {
             if let Some(key) = notice {
                 self.session_notice(key);
             } else if !job.is_save()
