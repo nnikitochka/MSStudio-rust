@@ -649,7 +649,7 @@ mod hocon_lookup {
         let source = "server { port=1, pool=2 }\nref=${server.po}\n";
         let mut f = EditingFixture::for_file("root.conf", source);
         caret(&mut f, source.rfind("po").unwrap() + 2);
-        let request = f.state.automatic_completion_request().unwrap();
+        let request = f.state.completion_request(false).unwrap();
         let target = request.target.clone();
         let before = f.state.completion_snapshot(&target).unwrap();
         let mut items = match request.resolve(Err(
@@ -689,7 +689,7 @@ mod hocon_lookup {
     }
 
     #[test]
-    fn automatic_lookup_is_not_opened_for_plain_strings_comments_or_other_formats() {
+    fn explicit_lookup_has_no_substitution_context_in_strings_comments_or_other_formats() {
         for (name, marked) in [
             ("root.conf", "key=1\n# ${ke|}"),
             ("root.conf", "key=1\nvalue=\"${ke|}\""),
@@ -699,7 +699,15 @@ mod hocon_lookup {
             let byte = marked.find('|').unwrap();
             let mut f = EditingFixture::for_file(name, &marked.replacen('|', "", 1));
             caret(&mut f, byte);
-            assert!(f.state.automatic_completion_request().is_none(), "{marked}");
+            if let Some(request) = f.state.completion_request(false) {
+                assert!(
+                    matches!(
+                        request.resolve(Ok(f.repo.clone())),
+                        CompletionOutcome::NoContext
+                    ),
+                    "{marked}"
+                );
+            }
         }
     }
 }
