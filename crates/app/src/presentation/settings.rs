@@ -34,6 +34,7 @@ pub enum ColorPreviewResourceStatus {
     Missing,
     Loading,
     Cached,
+    NeedsUpgrade,
     Ready,
     Partial,
     Failed,
@@ -640,6 +641,7 @@ impl Presentation {
                         resource.status,
                         ColorPreviewResourceStatus::Missing
                             | ColorPreviewResourceStatus::Cached
+                            | ColorPreviewResourceStatus::NeedsUpgrade
                             | ColorPreviewResourceStatus::Failed
                     )
                 {

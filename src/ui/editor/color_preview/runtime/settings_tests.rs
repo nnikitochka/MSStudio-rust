@@ -102,6 +102,7 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
         let bundle = |version: &str| FontBundle {
             version: version.into(),
             partial: false,
+            needs_legacy_upgrade: false,
             providers: Vec::new(),
         };
         let live = Arc::new(bundle("26.2"));
@@ -168,7 +169,7 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
             revision: runtime.settings_revision,
             rx: probe_rx,
         });
-        probe_tx.send(Ok(true)).unwrap();
+        probe_tx.send(Ok(FontCacheStatus::Cached)).unwrap();
         runtime.sync(&ctx, &mut state);
         assert_eq!(
             state.settings_model().unwrap().minecraft_font_status,
@@ -216,9 +217,13 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
             revision: runtime.settings_revision,
             rx: rx_probe,
         });
-        tx_probe.send(Ok(true)).unwrap();
+        tx_probe.send(Ok(FontCacheStatus::NeedsUpgrade)).unwrap();
         state.dispatch_settings(SettingsAction::Page(SettingsPage::ColorPreview));
         runtime.sync(&ctx, &mut state);
+        assert_eq!(
+            state.settings_model().unwrap().minecraft_font_status,
+            Status::NeedsUpgrade
+        );
         let Effect::DownloadMinecraftFonts(version) =
             state.dispatch_settings(SettingsAction::DownloadMinecraftFonts)
         else {
@@ -303,7 +308,7 @@ fn old_settings_probe_cannot_publish_after_returning_to_the_same_version() {
     });
     runtime.set_settings_version(Some("1.21.4"));
     runtime.set_settings_version(Some("26.2"));
-    tx.send(Ok(true)).unwrap();
+    tx.send(Ok(FontCacheStatus::Cached)).unwrap();
     runtime.sync_settings_resource(&ctx, &mut state, false);
     assert!(runtime.settings_resource.as_ref().unwrap().status.is_none());
     assert!(runtime.settings_probe.is_none());

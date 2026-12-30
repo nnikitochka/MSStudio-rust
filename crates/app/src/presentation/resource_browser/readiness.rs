@@ -19,6 +19,7 @@ pub enum ResourceReadiness {
     Missing,
     Partial,
     Cached,
+    NeedsUpgrade,
     Downloading,
     WaitingForPlayback,
     Paused,
@@ -58,6 +59,7 @@ impl Presentation {
                 Some(Font::Missing) => R::Missing,
                 Some(Font::Loading) => R::Checking,
                 Some(Font::Cached) => R::Cached,
+                Some(Font::NeedsUpgrade) => R::NeedsUpgrade,
                 Some(Font::Ready) => R::Ready,
                 Some(Font::Partial) => R::Partial,
                 Some(Font::Failed) => R::Failed,
@@ -110,7 +112,7 @@ impl Presentation {
             (
                 ResourcePart::Font,
                 font,
-                matches!(font, R::Missing | R::Cached | R::Failed)
+                matches!(font, R::Missing | R::Cached | R::NeedsUpgrade | R::Failed)
                     && !self.storage_clearing(CacheKind::MinecraftFonts),
             ),
             (

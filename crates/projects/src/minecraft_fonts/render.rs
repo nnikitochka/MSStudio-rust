@@ -9,6 +9,7 @@ use msstudio_editor::text_colors::{Color, MAX_SPANS, Span, Style, StyledText};
 use super::{FontBundle, FontProvider};
 
 mod glyphs;
+mod legacy_unicode;
 mod scene;
 mod unihex;
 

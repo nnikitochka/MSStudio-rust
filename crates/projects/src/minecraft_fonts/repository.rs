@@ -3,20 +3,23 @@ use std::{
     fs,
     io::{self, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     local_metadata,
-    minecraft_resources::manifest::{AssetSelector, Transfer, check_cancel, valid_version},
+    minecraft_resources::{
+        manifest::{AssetSelector, Transfer, check_cancel, valid_version},
+        policy::{MAX_TOTAL_FONT_ENTRIES, legacy_resource},
+    },
     project_files::safe_open,
     user_paths,
 };
 
 use super::{
-    DownloadProgress, DownloadStage, FontBundle, FontError,
+    DownloadProgress, DownloadStage, FontBundle, FontError, FontProvider,
     resources::{self, BUNDLE_LIMIT, MAX_FONT_ENTRIES, Resources, VERSION_MARKER},
 };
 
@@ -25,6 +28,14 @@ const CACHE_FORMAT: &str = "v1-";
 const CACHE_FILE_LIMIT: u64 = BUNDLE_LIMIT + 64 * 1024;
 pub(crate) const CACHE_TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
 pub(crate) const CACHE_ENTRY_LIMIT: usize = 256;
+
+/// Результат быстрой проверки архива без декодирования шрифта.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FontCacheStatus {
+    Missing,
+    Cached,
+    NeedsUpgrade,
+}
 
 /// Общий для всех проектов и сборок локальный каталог версии Minecraft.
 /// Чтение и загрузка выполняются вызывающей стороной вне потока интерфейса.
@@ -52,18 +63,17 @@ impl FontRepository {
         read_cache(&directory, &filename, version, || Ok(()))
     }
 
-    /// Проверяет маркер локального архива без загрузки данных глифов.
+    /// Проверяет маркер и полноту Unicode-страниц без загрузки PNG.
     /// Это не подтверждает целостность остальных ресурсов или готовность шрифта.
-    pub fn probe_cached(&self, version: &str) -> Result<bool, FontError> {
+    pub fn probe_cached(&self, version: &str) -> Result<FontCacheStatus, FontError> {
         let filename = cache_filename(version)?;
         let Some(directory) = self.local_directory()? else {
-            return Ok(false);
+            return Ok(FontCacheStatus::Missing);
         };
         let Some(file) = open_cache(&directory, &filename)? else {
-            return Ok(false);
+            return Ok(FontCacheStatus::Missing);
         };
-        resources::probe_cache_version(file, version)?;
-        Ok(true)
+        resources::probe_cache_version(file, version)
     }
 
     fn local_directory(&self) -> Result<Option<PathBuf>, FontError> {
@@ -128,38 +138,74 @@ impl FontRepository {
         jar.rewind().map_err(|_| FontError::Storage)?;
         let mut jar_entries =
             resources::read_archive(jar, false, || transfer.check().map_err(FontError::from))?;
-        let mut selected = Resources::new();
-        let mut total = 0;
-        let bundle = resources::resolve(version, |name| {
+        let (mut bundle, selected) = resolve_selected(version, |name, remaining| {
             transfer.check()?;
-            if let Some(data) = selected.get(name) {
-                return Ok(Some(Arc::clone(data)));
-            }
             // Встроенные пустые include/unifont.json переопределяются
             // точным объектом assetIndex той же версии клиента.
-            let data = if let Some(asset) = index.get(name) {
+            if let Some(asset) = index.get(name) {
                 let max = resources::resource_limit(name).ok_or(FontError::Format)?;
-                let remaining = BUNDLE_LIMIT - total;
-                Some(Arc::from(transfer.asset(asset, max.min(remaining))?))
+                Ok(Some(Arc::from(transfer.asset(asset, max.min(remaining))?)))
             } else {
-                jar_entries.remove(name)
-            };
-            if let Some(data) = &data {
-                total += data.len() as u64;
-                if total > BUNDLE_LIMIT || selected.len() >= MAX_FONT_ENTRIES {
-                    return Err(FontError::Limit);
-                }
-                selected.insert(name.to_owned(), Arc::clone(data));
+                Ok(jar_entries.remove(name))
             }
-            Ok(data)
         })?;
         transfer.check()?;
         // Недостающие или недопустимые источники не создают частичный кэш.
         report(DownloadProgress::stage(DownloadStage::Save));
-        publish(&directory, &filename, version, &selected, || {
+        let file = publish(&directory, &filename, version, &selected, || {
             transfer.check().map_err(FontError::from)
         })?;
+        use_cache(&mut bundle, file);
         Ok(bundle)
+    }
+}
+
+fn resolve_selected(
+    version: &str,
+    mut get: impl FnMut(&str, u64) -> Result<Option<Arc<[u8]>>, FontError>,
+) -> Result<(FontBundle, Resources), FontError> {
+    let mut selected = Resources::new();
+    let mut total = 0;
+    let mut ordinary = 0;
+    let bundle = resources::resolve(version, |name| {
+        if let Some(data) = selected.get(name) {
+            return Ok(Some(Arc::clone(data)));
+        }
+        let data = get(name, BUNDLE_LIMIT - total)?;
+        if let Some(data) = &data {
+            total += data.len() as u64;
+            if !legacy_resource(name) {
+                ordinary += 1;
+            }
+            if total > BUNDLE_LIMIT
+                || selected.len() >= MAX_TOTAL_FONT_ENTRIES
+                || ordinary > MAX_FONT_ENTRIES
+            {
+                return Err(FontError::Limit);
+            }
+            selected.insert(name.to_owned(), Arc::clone(data));
+        }
+        Ok(data)
+    })?;
+    if bundle.needs_legacy_upgrade {
+        return Err(FontError::Format);
+    }
+    Ok((bundle, selected))
+}
+
+fn use_cache(bundle: &mut FontBundle, file: fs::File) {
+    if !bundle
+        .providers
+        .iter()
+        .any(|provider| matches!(provider, FontProvider::LegacyUnicode { .. }))
+    {
+        return;
+    }
+    let file = Arc::new(Mutex::new(file));
+    for provider in &mut bundle.providers {
+        if let FontProvider::LegacyUnicode { pages, .. } = provider {
+            pages.use_cache(Arc::clone(&file));
+        }
     }
 }
 
@@ -171,7 +217,8 @@ fn usable_cache(
         Err(
             FontError::Integrity | FontError::Format | FontError::Unsupported | FontError::Limit,
         ) => Ok(None),
-        other => other,
+        Ok(result) => Ok(result.filter(|bundle| !bundle.needs_legacy_upgrade)),
+        Err(error) => Err(error),
     }
 }
 
@@ -196,18 +243,19 @@ fn read_cache(
     check: impl Fn() -> Result<(), FontError>,
 ) -> Result<Option<FontBundle>, FontError> {
     check()?;
-    let Some(file) = open_cache(directory, filename)? else {
+    let Some(mut file) = open_cache(directory, filename)? else {
         return Ok(None);
     };
-    let entries = resources::read_archive(file, true, &check)?;
+    let entries = resources::read_archive(&mut file, true, &check)?;
     if entries.get(VERSION_MARKER).map(AsRef::as_ref) != Some(version.as_bytes()) {
         return Err(FontError::Integrity);
     }
-    resources::resolve(version, |name| {
+    let mut bundle = resources::resolve(version, |name| {
         check()?;
         Ok(entries.get(name).cloned())
-    })
-    .map(Some)
+    })?;
+    use_cache(&mut bundle, file);
+    Ok(Some(bundle))
 }
 
 fn open_cache(directory: &Path, filename: &str) -> Result<Option<fs::File>, FontError> {
@@ -256,7 +304,7 @@ fn publish(
     version: &str,
     resources: &Resources,
     check: impl Fn() -> Result<(), FontError>,
-) -> Result<(), FontError> {
+) -> Result<fs::File, FontError> {
     check()?;
     let size = resources
         .values()
@@ -264,7 +312,14 @@ fn publish(
             sum.checked_add(data.len() as u64)
         })
         .ok_or(FontError::Limit)?;
-    if size > BUNDLE_LIMIT || resources.len() > MAX_FONT_ENTRIES {
+    if size > BUNDLE_LIMIT
+        || resources.len() > MAX_TOTAL_FONT_ENTRIES
+        || resources
+            .keys()
+            .filter(|name| !legacy_resource(name))
+            .count()
+            > MAX_FONT_ENTRIES
+    {
         return Err(FontError::Limit);
     }
     let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|_| FontError::Storage)?;
@@ -300,8 +355,7 @@ fn publish(
     // Путь версии публикуется только целой атомарной заменой; в случае
     // ошибки/отмены временный файл уничтожается владельцем RAII.
     temp.persist(directory.join(filename))
-        .map_err(|_| FontError::Storage)?;
-    Ok(())
+        .map_err(|_| FontError::Storage)
 }
 
 #[cfg(test)]
@@ -351,7 +405,10 @@ mod tests {
         let area = tempfile::tempdir().unwrap();
         let root = area.path().join("not-created");
         let archive = FontRepository::new(root.clone());
-        assert!(!archive.probe_cached("1.21.4").unwrap());
+        assert_eq!(
+            archive.probe_cached("1.21.4").unwrap(),
+            FontCacheStatus::Missing
+        );
         assert!(!root.exists());
         fs::create_dir(&root).unwrap();
         let mut files = fixture();
@@ -360,11 +417,233 @@ mod tests {
             Arc::from(b"invalid JSON".as_slice()),
         );
         publish(&root, "v1-1.21.4.zip", "1.21.4", &files, || Ok(())).unwrap();
-        assert!(archive.probe_cached("1.21.4").unwrap());
+        assert_eq!(
+            archive.probe_cached("1.21.4").unwrap(),
+            FontCacheStatus::Cached
+        );
         assert!(archive.load("1.21.4").is_err());
         assert!(usable_cache(archive.load("1.21.4")).unwrap().is_none());
         publish(&root, "v1-1.21.4.zip", "1.21.0", &fixture(), || Ok(())).unwrap();
         assert_eq!(archive.probe_cached("1.21.4"), Err(FontError::Integrity));
+    }
+
+    fn legacy_fixture() -> Resources {
+        let mut files = fixture();
+        files.insert(
+            "minecraft/font/default.json".into(),
+            Arc::from(br#"{"providers":[{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"chars":["ab","cd"]},{"type":"legacy_unicode","sizes":"minecraft:font/glyph_sizes.bin","template":"minecraft:font/unicode_page_%s.png"}]}"#.as_slice()),
+        );
+        files
+    }
+
+    fn legacy_page_with_pixel(x: usize) -> Arc<[u8]> {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        let mut pixels = vec![0; 256 * 256 * 4];
+        // ➥ расположен в ячейке A5. Направление цвета проверяем отдельно.
+        let at = ((10 * 16 + 3) * 256 + 5 * 16 + x) * 4;
+        pixels[at..at + 4].copy_from_slice(&[255; 4]);
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 256, 256, ExtendedColorType::Rgba8)
+            .unwrap();
+        png.into()
+    }
+
+    fn legacy_metrics() -> Vec<u8> {
+        let mut metrics = vec![0; 65_536];
+        metrics['➥' as usize] = 0x0e;
+        metrics
+    }
+
+    fn draw_legacy(bundle: &FontBundle) -> crate::minecraft_fonts::render::RasterPreview {
+        use crate::minecraft_fonts::render::rasterize_preview;
+        use msstudio_editor::text_colors::{FormatPolicy, parse};
+        rasterize_preview(bundle, &parse("&c➥", FormatPolicy::LOGS), [255; 3]).unwrap()
+    }
+
+    #[test]
+    fn legacy_cache_upgrade_retains_old_preview_then_uses_original_page_from_disk() {
+        let area = tempfile::tempdir().unwrap();
+        let version = "1.16.5";
+        let filename = cache_filename(version).unwrap();
+        let repository = FontRepository::new(area.path().to_owned());
+        let mut files = legacy_fixture();
+        publish(area.path(), &filename, version, &files, || Ok(())).unwrap();
+        assert_eq!(
+            repository.probe_cached(version).unwrap(),
+            FontCacheStatus::NeedsUpgrade
+        );
+        let old = repository.load(version).unwrap().unwrap();
+        assert!(old.needs_legacy_upgrade && old.partial);
+        assert!(matches!(old.providers[1], FontProvider::Bitmap { .. }));
+        assert_eq!(draw_legacy(&old).fallbacks[0].character, '➥');
+        assert!(usable_cache(Ok(Some(old))).unwrap().is_none());
+
+        files.insert(
+            "minecraft/font/glyph_sizes.bin".into(),
+            legacy_metrics().into(),
+        );
+        files.insert(
+            "minecraft/textures/font/unicode_page_27.png".into(),
+            legacy_page_with_pixel(0),
+        );
+        let (mut downloaded, selected) =
+            resolve_selected(version, |name, _| Ok(files.remove(name))).unwrap();
+        let file = publish(area.path(), &filename, version, &selected, || Ok(())).unwrap();
+        use_cache(&mut downloaded, file);
+        let result = draw_legacy(&downloaded);
+        assert_eq!(result.caret_x, [0., 16.]);
+        assert_eq!(
+            result.rgba[(3 * result.width * 4) as usize..][..4],
+            [255, 85, 85, 255]
+        );
+        assert!(result.fallbacks.is_empty());
+        assert_eq!(
+            repository.probe_cached(version).unwrap(),
+            FontCacheStatus::Cached
+        );
+        let loaded = repository.load(version).unwrap().unwrap();
+        assert!(!loaded.partial);
+        assert_eq!(draw_legacy(&loaded).rgba, result.rgba);
+    }
+
+    #[test]
+    fn lazy_legacy_pages_stay_bound_to_archive_after_atomic_replacement() {
+        let area = tempfile::tempdir().unwrap();
+        let version = "1.16.5";
+        let filename = cache_filename(version).unwrap();
+        let repository = FontRepository::new(area.path().to_owned());
+        let mut files = legacy_fixture();
+        files.insert(
+            "minecraft/font/glyph_sizes.bin".into(),
+            legacy_metrics().into(),
+        );
+        files.insert(
+            "minecraft/textures/font/unicode_page_27.png".into(),
+            legacy_page_with_pixel(0),
+        );
+        publish(area.path(), &filename, version, &files, || Ok(())).unwrap();
+        let old = repository.load(version).unwrap().unwrap();
+        let before = draw_legacy(&old).rgba;
+        files.insert(
+            "minecraft/textures/font/unicode_page_27.png".into(),
+            legacy_page_with_pixel(12),
+        );
+        publish(area.path(), &filename, version, &files, || Ok(())).unwrap();
+        let updated = repository.load(version).unwrap().unwrap();
+        assert_eq!(draw_legacy(&old).rgba, before);
+        assert_ne!(draw_legacy(&updated).rgba, before);
+    }
+
+    #[test]
+    fn local_legacy_bundle_keeps_available_pages_while_waiting_for_upgrade() {
+        use crate::minecraft_fonts::render::rasterize_preview;
+        use msstudio_editor::text_colors::{FormatPolicy, parse};
+        let area = tempfile::tempdir().unwrap();
+        let version = "1.16.5";
+        let filename = cache_filename(version).unwrap();
+        let repository = FontRepository::new(area.path().to_owned());
+        let mut files = legacy_fixture();
+        let mut metrics = legacy_metrics();
+        metrics['漢' as usize] = 0x0f;
+        files.insert("minecraft/font/glyph_sizes.bin".into(), metrics.into());
+        files.insert(
+            "minecraft/textures/font/unicode_page_27.png".into(),
+            legacy_page_with_pixel(0),
+        );
+        assert_eq!(
+            resolve_selected(version, |name, _| Ok(files.get(name).cloned())).unwrap_err(),
+            FontError::Format
+        );
+        publish(area.path(), &filename, version, &files, || Ok(())).unwrap();
+        assert_eq!(
+            repository.probe_cached(version).unwrap(),
+            FontCacheStatus::NeedsUpgrade
+        );
+        let loaded = repository.load(version).unwrap().unwrap();
+        let raster =
+            rasterize_preview(&loaded, &parse("➥漢", FormatPolicy::LOGS), [255; 3]).unwrap();
+        assert!(loaded.needs_legacy_upgrade && raster.partial);
+        assert_eq!(raster.fallbacks.len(), 1);
+        assert_eq!(raster.fallbacks[0].character, '漢');
+        assert_eq!(raster.fallbacks[0].x, 16.);
+    }
+
+    #[test]
+    #[ignore = "требуются оригинальные клиентские JAR, сеть не используется"]
+    fn production_legacy_paths_load_real_client_assets() {
+        use crate::minecraft_fonts::render::rasterize_preview;
+        use msstudio_editor::text_colors::{FormatPolicy, parse};
+        let clients = std::env::var_os("MSSTUDIO_TEST_MINECRAFT_CLIENTS")
+            .expect("укажите каталог версий с minecraft-<version>-client.jar");
+        let clients = PathBuf::from(clients);
+        let area = tempfile::tempdir().unwrap();
+        let repository = FontRepository::new(area.path().to_owned());
+        for version in ["1.12.2", "1.16.5", "1.18.2", "1.19.2", "1.19.4"] {
+            let client = clients
+                .join(version)
+                .join(format!("minecraft-{version}-client.jar"));
+            let mut entries =
+                resources::read_archive(fs::File::open(client).unwrap(), false, || Ok(())).unwrap();
+            let (mut prepared, files) =
+                resolve_selected(version, |name, _| Ok(entries.remove(name))).unwrap();
+            assert_eq!(
+                files
+                    .keys()
+                    .filter(|name| crate::minecraft_resources::policy::legacy_page(name).is_some())
+                    .count(),
+                221
+            );
+            assert!(
+                !files
+                    .keys()
+                    .any(|name| name.starts_with("minecraft/sounds/"))
+            );
+            let filename = cache_filename(version).unwrap();
+            let file = publish(area.path(), &filename, version, &files, || Ok(())).unwrap();
+            use_cache(&mut prepared, file);
+            let cached = repository.load(version).unwrap().unwrap();
+            assert!(!cached.needs_legacy_upgrade, "{version}");
+            assert_eq!(
+                repository.probe_cached(version).unwrap(),
+                FontCacheStatus::Cached
+            );
+            let sample = parse("&x&f&f&7&3&0&0➥❖✦漢龍", FormatPolicy::LOGS);
+            let initial = rasterize_preview(&prepared, &sample, [255; 3]).unwrap();
+            let reloaded = rasterize_preview(&cached, &sample, [255; 3]).unwrap();
+            assert!(
+                reloaded.fallbacks.is_empty(),
+                "{version}: {:?}",
+                reloaded.fallbacks
+            );
+            assert_eq!(reloaded.caret_x[1], 16., "{version}");
+            assert_eq!(reloaded.rgba, initial.rgba, "{version}");
+            let styled = parse("&l➥", FormatPolicy::LOGS);
+            let bold = rasterize_preview(&cached, &styled, [255; 3]).unwrap();
+            assert_eq!(
+                bold.caret_x[1],
+                if version == "1.12.2" { 18. } else { 17. },
+                "{version}"
+            );
+        }
+        if let Some(directory) = std::env::var_os("MSSTUDIO_TEST_LEGACY_STAGE") {
+            // Отдельный новый каталог для проверки полного кэша 1.16.5
+            // в приложении; пользовательское хранилище не затрагивается.
+            let directory = PathBuf::from(directory);
+            fs::create_dir(&directory).unwrap();
+            let filename = cache_filename("1.16.5").unwrap();
+            fs::copy(area.path().join(&filename), directory.join(&filename)).unwrap();
+            let staged = FontRepository::new(directory);
+            assert_eq!(
+                staged.probe_cached("1.16.5").unwrap(),
+                FontCacheStatus::Cached
+            );
+            assert!(
+                draw_legacy(&staged.load("1.16.5").unwrap().unwrap())
+                    .fallbacks
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -391,7 +670,7 @@ mod tests {
                 Ok(())
             }
         });
-        assert_eq!(result, Err(FontError::Cancelled));
+        assert_eq!(result.unwrap_err(), FontError::Cancelled);
         assert_eq!(fs::read_dir(area.path()).unwrap().count(), 0);
     }
 

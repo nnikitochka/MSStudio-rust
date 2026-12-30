@@ -1225,6 +1225,14 @@ mod tests {
         p.resources.change_scope(Some(a), true);
         let cat = p.take_resource_catalog_request().unwrap();
         p.complete_resource_catalog(&cat, Ok(Some(fixture_catalog("26.2"))));
+        p.set_color_preview_resource(
+            Some("26.2"),
+            crate::presentation::ColorPreviewResourceStatus::NeedsUpgrade,
+        );
+        assert_eq!(
+            p.resource_readiness_model().rows[0],
+            (ResourcePart::Font, ResourceReadiness::NeedsUpgrade, true)
+        );
         let sounds = |state: &Presentation| state.resource_readiness_model().rows[2];
         assert!(!p.resources.browser_visible);
         assert_eq!(

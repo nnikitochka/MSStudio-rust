@@ -23,7 +23,10 @@ use ureq::{
 
 use super::{
     DownloadProgress, DownloadStage, ResourceError,
-    policy::{MAX_FONT_ENTRIES, MAX_SOUND_INDEX_ENTRIES, font_resource_limit, sound_metadata},
+    policy::{
+        MAX_FONT_ENTRIES, MAX_SOUND_INDEX_ENTRIES, MAX_TOTAL_FONT_ENTRIES, font_resource_limit,
+        legacy_resource, sound_metadata,
+    },
 };
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -209,7 +212,7 @@ impl AssetSelector {
 
     fn limit(self) -> usize {
         match self {
-            Self::Fonts => MAX_FONT_ENTRIES,
+            Self::Fonts => MAX_TOTAL_FONT_ENTRIES,
             Self::SoundMetadata => MAX_SOUND_INDEX_ENTRIES,
         }
     }
@@ -285,10 +288,19 @@ impl<'de> Visitor<'de> for ObjectSeed {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut selected = BTreeMap::new();
+        let mut ordinary_fonts = 0;
         while let Some(name) = map.next_key::<String>()? {
             if !self.0.includes(&name) {
                 map.next_value::<IgnoredAny>()?;
                 continue;
+            }
+            if matches!(self.0, AssetSelector::Fonts) && !legacy_resource(&name) {
+                ordinary_fonts += 1;
+                if ordinary_fonts > MAX_FONT_ENTRIES {
+                    return Err(serde::de::Error::custom(
+                        "превышен лимит обычных ресурсов шрифта",
+                    ));
+                }
             }
             if selected.len() >= self.0.limit() {
                 return Err(serde::de::Error::custom("превышен лимит объектов индекса"));
