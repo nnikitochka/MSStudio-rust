@@ -1,13 +1,19 @@
 //! Нормализация локальных снимков документации, а не загрузка сайтов.
 
 use std::{
+    fmt,
     fs::OpenOptions,
     io::{self, Read},
+    ops::Deref,
     path::Path,
     sync::Arc,
 };
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, SeqAccess, Visitor},
+};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -26,6 +32,24 @@ const MAX_EXAMPLE_BYTES: usize = 512;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogDocumentation {
+    pub provenance: Arc<CatalogProvenance>,
+    pub documentation_id: Option<Box<str>>,
+    pub since: Box<str>,
+    pub examples: Box<[Box<str>]>,
+    pub returns: Option<Box<str>>,
+    pub requirements: Box<[Box<str>]>,
+}
+
+impl Deref for CatalogDocumentation {
+    type Target = CatalogProvenance;
+
+    fn deref(&self) -> &Self::Target {
+        &self.provenance
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogProvenance {
     pub reference: Arc<str>,
     pub pattern_source: DocumentationPatternSource,
     pub source_tag: Option<Arc<str>>,
@@ -33,14 +57,9 @@ pub struct CatalogDocumentation {
     pub source_license: Option<Arc<str>>,
     pub source_tree_sha256: Option<Arc<str>>,
     pub documentation_sha256: Option<Arc<str>>,
-    pub documentation_id: Option<Box<str>>,
     /// Заявленная контрольная сумма релизного артефакта, не доказательство
     /// идентичности локального JAR.
     pub release_sha256: Option<Arc<str>>,
-    pub since: Box<str>,
-    pub examples: Box<[Box<str>]>,
-    pub returns: Option<Box<str>>,
-    pub requirements: Box<[Box<str>]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,26 +72,42 @@ pub enum DocumentationPatternSource {
 impl CatalogDocumentation {
     pub(super) fn memory_charge(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.reference.len()
-            + self.source_tag.as_ref().map_or(0, |value| value.len())
-            + self.source_license.as_ref().map_or(0, |value| value.len())
             + self
-                .source_tree_sha256
+                .documentation_id
                 .as_ref()
                 .map_or(0, |value| value.len())
-            + self.release_sha256.as_ref().map_or(0, |value| value.len())
-            + self
-                .requirements
-                .iter()
-                .map(|value| std::mem::size_of::<Box<str>>() + value.len())
-                .sum::<usize>()
             + self.since.len()
             + self.returns.as_ref().map_or(0, |name| name.len())
             + self
                 .examples
                 .iter()
-                .map(|example| std::mem::size_of::<Box<str>>() + example.len())
+                .map(|value| std::mem::size_of::<Box<str>>() + value.len())
                 .sum::<usize>()
+            + self
+                .requirements
+                .iter()
+                .map(|value| std::mem::size_of::<Box<str>>() + value.len())
+                .sum::<usize>()
+    }
+}
+
+impl CatalogProvenance {
+    fn memory_charge(&self) -> usize {
+        const ARC_OVERHEAD: usize = 2 * std::mem::size_of::<usize>();
+        std::mem::size_of::<Self>()
+            + 2 * ARC_OVERHEAD
+            + self.reference.len()
+            + [
+                &self.source_tag,
+                &self.source_license,
+                &self.source_tree_sha256,
+                &self.documentation_sha256,
+                &self.release_sha256,
+            ]
+            .into_iter()
+            .filter_map(Option::as_ref)
+            .map(|value| ARC_OVERHEAD + value.len())
+            .sum::<usize>()
     }
 }
 
@@ -100,18 +135,26 @@ pub struct DocumentationSelection {
 }
 
 #[derive(Deserialize)]
-struct Snapshot {
+struct Snapshot<'a> {
     schema: Option<String>,
     version: Option<JsonVersion>,
     source: Source,
-    events: Option<Vec<Entry>>,
-    structures: Option<Vec<Entry>>,
-    sections: Option<Vec<Entry>>,
-    effects: Option<Vec<Entry>>,
-    conditions: Option<Vec<Entry>>,
-    expressions: Option<Vec<Entry>>,
-    types: Option<Vec<Entry>>,
-    functions: Option<Vec<Entry>>,
+    #[serde(borrow)]
+    events: Option<&'a RawValue>,
+    #[serde(borrow)]
+    structures: Option<&'a RawValue>,
+    #[serde(borrow)]
+    sections: Option<&'a RawValue>,
+    #[serde(borrow)]
+    effects: Option<&'a RawValue>,
+    #[serde(borrow)]
+    conditions: Option<&'a RawValue>,
+    #[serde(borrow)]
+    expressions: Option<&'a RawValue>,
+    #[serde(borrow)]
+    types: Option<&'a RawValue>,
+    #[serde(borrow)]
+    functions: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +197,28 @@ struct Entry {
     returns: Option<ReturnType>,
     requirements: Option<Vec<String>>,
     conditional: Option<bool>,
+}
+
+struct StreamEntries<F>(F);
+
+impl<'de, F: FnMut(Entry) -> bool> Visitor<'de> for StreamEntries<F> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("список объявлений")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut entries: A) -> Result<(), A::Error> {
+        while let Some(entry) = entries.next_element::<Entry>()? {
+            if !(self.0)(entry) {
+                // Проверяем синтаксис оставшихся записей, но больше не
+                // материализуем их описания и строки шаблонов.
+                while entries.next_element::<IgnoredAny>()?.is_some() {}
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -233,7 +298,7 @@ impl CatalogBuilder {
             return Err(DocumentationError::InvalidReference);
         }
         self.documentation_input_bytes += bytes.len();
-        let snapshot: Snapshot =
+        let snapshot: Snapshot<'_> =
             serde_json::from_slice(bytes).map_err(|_| DocumentationError::InvalidJson)?;
         let pattern_source = match (snapshot.schema.as_deref(), &snapshot.version) {
             (None, Some(JsonVersion { major: 2 })) => DocumentationPatternSource::CleanedExport,
@@ -281,14 +346,33 @@ impl CatalogBuilder {
             .artifact_sha256
             .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .map(Arc::from);
-        if pinned
+        let line_dialect = if pinned
             && source.name.as_ref() == "Skript"
             && pattern_source == DocumentationPatternSource::ReleaseSnapshot
             && snapshot.source.revision_only != Some(true)
         {
-            self.line_dialect = snapshot.source.line_dialect;
-        }
+            snapshot.source.line_dialect
+        } else {
+            None
+        };
+        let provenance = Arc::new(CatalogProvenance {
+            reference,
+            pattern_source,
+            source_tag,
+            source_revision_only: snapshot.source.revision_only.unwrap_or(false),
+            source_license,
+            source_tree_sha256,
+            documentation_sha256,
+            release_sha256,
+        });
+        let marker = self.mark_output();
         let mut report = DocumentationReport::default();
+        let shared_charge = provenance.memory_charge();
+        if self.catalog_bytes.saturating_add(shared_charge) > super::MAX_CATALOG_BYTES {
+            report.partial = true;
+            return Ok(report);
+        }
+        self.catalog_bytes += shared_charge;
         for (kind, group) in [
             (DefinitionKind::Event, snapshot.events),
             (DefinitionKind::Structure, snapshot.structures),
@@ -299,23 +383,27 @@ impl CatalogBuilder {
             (DefinitionKind::Type, snapshot.types),
             (DefinitionKind::Function, snapshot.functions),
         ] {
-            for entry in group.into_iter().flatten() {
+            let Some(group) = group else {
+                continue;
+            };
+            let mut reader = serde_json::Deserializer::from_str(group.get());
+            let stream = StreamEntries(|entry: Entry| {
                 if self.output_exhausted() {
                     report.partial = true;
-                    return Ok(report);
+                    return false;
                 }
                 let Some(patterns) = entry.patterns else {
-                    continue;
+                    return true;
                 };
                 let Some(title) = entry.name.filter(|name| valid_text(name, MAX_TITLE_BYTES))
                 else {
                     report.partial = true;
-                    continue;
+                    return true;
                 };
                 let title: Arc<str> = Arc::from(title);
                 let availability = if pinned
                     && pattern_source == DocumentationPatternSource::LocalClassSnapshot
-                    && release_sha256.is_some()
+                    && provenance.release_sha256.is_some()
                     && entry.conditional == Some(false)
                 {
                     Availability::SnapshotRegistration
@@ -325,19 +413,12 @@ impl CatalogBuilder {
                 let description: Arc<str> =
                     Arc::from(limited_text(entry.description, MAX_DOC_BYTES));
                 let metadata = Arc::new(CatalogDocumentation {
-                    reference: Arc::clone(&reference),
-                    pattern_source,
-                    source_tag: source_tag.clone(),
-                    source_revision_only: snapshot.source.revision_only.unwrap_or(false),
-                    source_license: source_license.clone(),
-                    source_tree_sha256: source_tree_sha256.clone(),
-                    documentation_sha256: documentation_sha256.clone(),
+                    provenance: Arc::clone(&provenance),
                     documentation_id: entry
                         .documentation_id
                         .or(entry.id)
                         .filter(|value| valid_text(value, MAX_TITLE_BYTES))
                         .map(String::into_boxed_str),
-                    release_sha256: release_sha256.clone(),
                     since: limited_text(entry.since, MAX_TITLE_BYTES).into_boxed_str(),
                     examples: entry
                         .examples
@@ -381,7 +462,21 @@ impl CatalogBuilder {
                         report.partial = true;
                     }
                 }
+                true
+            });
+            if reader
+                .deserialize_seq(stream)
+                .and_then(|_| reader.end())
+                .is_err()
+            {
+                self.restore_output(marker);
+                return Err(DocumentationError::InvalidJson);
             }
+        }
+        if report.added_patterns == 0 {
+            self.restore_output(marker);
+        } else if let Some(line_dialect) = line_dialect {
+            self.line_dialect = Some(line_dialect);
         }
         Ok(report)
     }
@@ -491,7 +586,7 @@ fn read_snapshot(path: &Path, remaining: &mut u64) -> io::Result<Vec<u8>> {
     if !same_snapshot(&entry, &opened)? {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
     (&file).take(opened.len() + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != opened.len() || !same_snapshot(&opened, &file.metadata()?)? {
         return Err(io::Error::from(io::ErrorKind::InvalidData));

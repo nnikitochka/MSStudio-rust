@@ -48,7 +48,7 @@ pub enum Availability {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Definition {
     pub kind: DefinitionKind,
-    pub pattern: Box<str>,
+    pub pattern: Arc<str>,
     pub title: Arc<str>,
     pub documentation: Arc<str>,
     pub origin: Arc<str>,
@@ -284,6 +284,7 @@ impl CatalogBuilder {
         }
         let charge = std::mem::size_of::<Definition>()
             + pattern.len()
+            + 2 * std::mem::size_of::<usize>()
             + if group.shared_charged {
                 0
             } else {

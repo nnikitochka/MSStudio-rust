@@ -603,3 +603,40 @@ fn local_archive_probe_does_not_execute_class_code() {
         begin.elapsed(),
     );
 }
+
+#[test]
+fn streamed_snapshot_rolls_back_late_failure_and_shares_provenance_by_pack() {
+    let source = source();
+    let mut builder = CatalogBuilder::default();
+    let broken = br#"{
+      "version":{"major":2}, "source":{"name":"Synthetic","version":"2.3.4"},
+      "effects":[{"name":"First","patterns":["demo valid"]},{"name":"Broken","patterns":123}]
+    }"#;
+    assert_eq!(
+        builder.add_documentation_json(&source, "broken", broken),
+        Err(DocumentationError::InvalidJson),
+    );
+    assert!(builder.definitions.is_empty());
+    assert_eq!(builder.catalog_bytes, 0);
+    assert_eq!(builder.documentation_input_bytes, broken.len());
+
+    let intact = br#"{
+      "effects":[{"name":"First","patterns":["demo good"]},{"name":"Second","patterns":["demo another"]}],
+      "version":{"major":2}, "source":{"name":"Synthetic","version":"2.3.4"}
+    }"#;
+    assert_eq!(
+        builder
+            .add_documentation_json(&source, "intact", intact)
+            .unwrap()
+            .added_patterns,
+        2,
+    );
+    let catalog = builder.finish();
+    let [first, second] = catalog.definitions() else {
+        panic!("обе записи должны выжить после разбора заголовка в конце файла");
+    };
+    assert!(Arc::ptr_eq(
+        &first.metadata.as_ref().unwrap().provenance,
+        &second.metadata.as_ref().unwrap().provenance,
+    ));
+}
