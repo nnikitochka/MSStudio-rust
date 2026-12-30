@@ -174,7 +174,7 @@ impl Studio {
                 t.text(Key::DownloadProgressHide),
                 self.palette,
             );
-            controls[0] = Some(chrome.hide.id);
+            controls[0] = Some((chrome.hide.id, None));
             if chrome.hide.clicked() || close {
                 action = Some(ResourceAction::CloseReadiness);
             }
@@ -227,7 +227,7 @@ impl Studio {
                                 vec2(width, 25.),
                             );
                             let b = ui.place(button, super::modal_action::dialog_button(name));
-                            controls[index + 1] = Some(b.id);
+                            controls[index + 1] = Some((b.id, Some(row)));
                             if b.clicked() {
                                 action =
                                     Some(ResourceAction::ManageReadiness(model.revision, part));
@@ -260,6 +260,9 @@ impl Studio {
                         );
                     }
                     ui.add_space(8.);
+                    if let Some(tab) = tab {
+                        tab.apply(ui, controls.into_iter().flatten());
+                    }
                 });
             g.handles(ui, id(), outer, chrome.draggable_header, None);
             outer
@@ -277,11 +280,8 @@ impl Studio {
             g.popup_area(id()).show(ctx, &mut draw).inner
         };
         self.resource_readiness.bounds = Some(outer);
-        if first && keyboard {
+        if first && keyboard && tab.is_none() {
             ctx.memory_mut(|m| m.request_focus(id()));
-        }
-        if let Some(tab) = tab {
-            tab.apply(ctx, controls.into_iter().flatten());
         }
         if let Some(state) = g.window_commit() {
             let edit = self

@@ -166,7 +166,6 @@ impl Studio {
         let mut close = false;
         let mut ordered_controls = [None; 5];
         let just_opened = self.download_status.focus_on_open.replace(false);
-        let mut hide_id = None;
         let keyboard = self.processes_own_keyboard(ctx);
         let esc = keyboard
             && !g.dragging
@@ -187,7 +186,6 @@ impl Studio {
                 self.palette,
             );
             let body = chrome.body;
-            hide_id = Some(chrome.hide.id);
             close |= chrome.hide.clicked();
             if body.is_positive() {
                 let mut child = ui.new_child(
@@ -246,13 +244,7 @@ impl Studio {
                             let control = self.process_control(ui, stop, task, &mut actions);
                             let hovered = control.as_ref().is_some_and(|b| b.hovered());
                             if let Some(b) = control {
-                                if b.gained_focus() {
-                                    b.scroll_to_me_animation(
-                                        None,
-                                        egui::style::ScrollAnimation::none(),
-                                    );
-                                }
-                                ordered_controls[n] = Some(b.id);
+                                ordered_controls[n] = Some((b.id, Some(r)));
                             }
                             let rail = Rect::from_min_max(
                                 pos2(left, r.top() + 23.),
@@ -301,19 +293,21 @@ impl Studio {
                             }
                         }
                         ui.add_space(18.);
+                        if let Some(tab) = tab {
+                            if ordered_controls.iter().all(Option::is_none) {
+                                ordered_controls[0] = Some((chrome.hide.id, None));
+                            }
+                            tab.apply(ui, ordered_controls.into_iter().flatten());
+                        }
                     });
+            } else if let Some(tab) = tab {
+                tab.apply(ui, std::iter::once((chrome.hide.id, None)));
             }
             g.handles(ui, id(), outer, chrome.draggable_header, None);
         });
         self.download_status.bounds.set(Some(result.response.rect));
-        if just_opened {
+        if just_opened && tab.is_none() {
             ctx.memory_mut(|m| m.request_focus(id()));
-        }
-        if let Some(tab) = tab {
-            if ordered_controls.iter().all(Option::is_none) {
-                ordered_controls[0] = hide_id;
-            }
-            tab.apply(ctx, ordered_controls.into_iter().flatten());
         }
         if let Some(state) = g.window_commit() {
             let effect = self.presentation.set_dialog_window_geometry(kind, state);

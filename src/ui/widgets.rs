@@ -403,6 +403,7 @@ pub(super) fn is_keyboard_event(e: &egui::Event) -> bool {
 /// Tab в немодальном окне не должен отдавать ввод соседнему редактору.
 /// Забираем направление до регистрации кнопок: egui иначе заранее
 /// передаст фокус следующему виджету, даже после явного request_focus.
+#[derive(Clone, Copy)]
 pub(super) struct PopupTab {
     forward: bool,
     old: Option<egui::Id>,
@@ -432,19 +433,24 @@ impl PopupTab {
 
     /// Обход строится из реально нарисованных кнопок в логическом порядке.
     /// Малые массивы вызывающей стороны не требуют выделения памяти.
-    pub fn apply(self, ctx: &egui::Context, mut ids: impl Iterator<Item = egui::Id> + Clone) {
+    pub fn apply(self, ui: &Ui, mut ids: impl Iterator<Item = (egui::Id, Option<Rect>)> + Clone) {
         let count = ids.clone().count();
         if count == 0 {
             return;
         }
-        let at = ids.clone().position(|v| Some(v) == self.old);
+        let at = ids.clone().position(|(id, _)| Some(id) == self.old);
         let next = if self.forward {
             at.map_or(0, |i| (i + 1) % count)
         } else {
             at.map_or(count - 1, |i| (i + count - 1) % count)
         };
-        if let Some(id) = ids.nth(next) {
-            ctx.memory_mut(|m| m.request_focus(id));
+        if let Some((id, row)) = ids.nth(next) {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+            // Регистрация фокуса после отрисовки пропускает gained_focus.
+            // Отдаём запрос именно владельцу ScrollArea этого кадра.
+            if let Some(row) = row {
+                ui.scroll_to_rect_animation(row, None, egui::style::ScrollAnimation::none());
+            }
         }
     }
 }
