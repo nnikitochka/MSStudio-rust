@@ -57,24 +57,35 @@ def copy_atomic(source, destination):
         Path(temporary).unlink(missing_ok=True)
 
 
-def copy_notices(catalog_dir, manifest):
+def read_notices(manifest, entries):
     if manifest is None:
-        return
-    notice_dir = manifest.parent / "notices"
-    if notice_dir.is_dir() and not notice_dir.is_symlink():
-        notices = sorted(notice_dir.glob("*.txt"))
-        if len(notices) > 512:
-            raise ValueError("слишком много текстов об источниках справочников")
+        return [], None
+    directory = manifest.parent / "notices"
+    if directory.is_symlink():
+        raise ValueError("каталог сведений об источниках недоверенный")
+    notices = []
+    for item in entries:
+        path = directory / (Path(item["file"]).stem + ".txt")
+        if not path.exists() and not item.get("reference"):
+            continue
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 512 * 1024:
+            raise ValueError(f"нет допустимых сведений об источнике {item['file']}")
+        notices.append(path)
+    coverage = manifest.parent / "coverage.json"
+    if not coverage.is_file() or coverage.is_symlink() or coverage.stat().st_size > 2 * 1024 * 1024:
+        coverage = None
+    return notices, coverage
+
+
+def copy_notices(catalog_dir, notices, coverage):
+    if notices:
         output = catalog_dir / "notices"
         output.mkdir(exist_ok=True)
         if output.is_symlink() or not output.is_dir():
             raise OSError("каталог установки сведений об источниках недоверенный")
         for path in notices:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 512 * 1024:
-                raise ValueError("недопустимый файл сведений об источнике")
             copy_atomic(path, output / path.name)
-    coverage = manifest.parent / "coverage.json"
-    if coverage.is_file() and not coverage.is_symlink() and coverage.stat().st_size <= 2 * 1024 * 1024:
+    if coverage is not None:
         copy_atomic(coverage, catalog_dir / coverage.name)
 
 
@@ -89,6 +100,7 @@ def main():
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     suffix = ".exe" if os.name == "nt" else ""
     catalogs, files = read_catalogs(args.catalog_manifest)
+    notices, coverage = read_notices(args.catalog_manifest, catalogs)
     env["MSSTUDIO_SKRIPT_RELEASE_CATALOGS"] = json.dumps(catalogs, separators=(",", ":"))
     common = ["cargo", "build", "--release", "--locked", "--offline", "-j1"]
     subprocess.run(common, cwd=addon, env=env, check=True)
@@ -129,7 +141,7 @@ def main():
             copy_atomic(path, asset)
             if sha256(asset) != catalog["sha256"]:
                 raise ValueError(f"изменился справочник {path.name} при копировании")
-        copy_notices(catalog_dir, args.catalog_manifest)
+        copy_notices(catalog_dir, notices, coverage)
     copy_atomic(program, destination)
     print(release / f"msstudio{suffix}")
     print(destination)
