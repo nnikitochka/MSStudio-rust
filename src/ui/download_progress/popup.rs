@@ -96,14 +96,7 @@ impl Studio {
                     && ctx.layer_id_at(p).is_some_and(|layer| layer.id == id()),
             );
         }
-        let owns = self.download_status.docked()
-            && self.download_status.keyboard.get()
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && self.presentation.visible_dialog_window_kind().is_none()
-            && self.pending_edit_exit.is_none()
-            && self.terminal.confirm.is_none()
-            && !self.terminal.closing_window
-            && !self.color_preview.progress.opened();
+        let owns = self.processes_own_keyboard(&ctx);
         if owns && ctx.input(|i| i.events.iter().any(crate::ui::widgets::is_keyboard_event)) {
             // Отдаём тот же пакет событий окну один раз, до глобальных
             // горячих клавиш и прямого ввода редактора; указатель не изымаем.
@@ -120,6 +113,17 @@ impl Studio {
             self.workbench(ui);
             self.download_progress_docked(ui);
         }
+    }
+
+    fn processes_own_keyboard(&self, ctx: &egui::Context) -> bool {
+        self.download_status.docked()
+            && self.download_status.keyboard.get()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && self.presentation.visible_dialog_window_kind().is_none()
+            && self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+            && !self.color_preview.progress.opened()
     }
 
     pub(super) fn download_progress_docked(&mut self, ui: &mut Ui) {
@@ -163,7 +167,7 @@ impl Studio {
         let mut ordered_controls = [None; 5];
         let just_opened = self.download_status.focus_on_open.replace(false);
         let mut hide_id = None;
-        let keyboard = self.download_status.keyboard.get();
+        let keyboard = self.processes_own_keyboard(ctx);
         let esc = keyboard
             && !g.dragging
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, EKey::Escape));
@@ -171,6 +175,29 @@ impl Studio {
             self.hide_download_progress(ui.ctx());
             return;
         }
+        // egui планирует перенос фокуса ещё при begin_pass. Снимаем его
+        // до регистрации кнопок, иначе соседний элемент рабочего окна
+        // перехватит Tab даже после явного request_focus в конце кадра.
+        let tab = if keyboard {
+            ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::SHIFT, EKey::Tab) {
+                    Some(false)
+                } else if i.consume_key(egui::Modifiers::NONE, EKey::Tab) {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .map(|forward| {
+                ctx.memory_mut(|m| {
+                    let old = m.focused();
+                    m.move_focus(egui::FocusDirection::None);
+                    (forward, old)
+                })
+            })
+        } else {
+            None
+        };
         let result = g.popup_area(id()).show(ctx, |ui| {
             ui.set_min_size(rect.size());
             let outer = Rect::from_min_size(ui.min_rect().min, rect.size());
@@ -304,37 +331,21 @@ impl Studio {
         if just_opened {
             ctx.memory_mut(|m| m.request_focus(id()));
         }
-        if keyboard {
-            let tab = ctx.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::SHIFT, EKey::Tab) {
-                    Some(false)
-                } else if i.consume_key(egui::Modifiers::NONE, EKey::Tab) {
-                    Some(true)
+        if let Some((forward, old)) = tab {
+            let mut available = ordered_controls.into_iter().flatten().collect::<Vec<_>>();
+            if available.is_empty() {
+                available.extend(hide_id);
+            }
+            if !available.is_empty() {
+                let at = available.iter().position(|v| Some(*v) == old);
+                let next = if forward {
+                    at.map_or(0, |i| (i + 1) % available.len())
                 } else {
-                    None
-                }
-            });
-            if let Some(forward) = tab {
-                // Both directions cycle only the actual process controls.
-                let mut available = ordered_controls.into_iter().flatten().collect::<Vec<_>>();
-                if available.is_empty() {
-                    available.extend(hide_id);
-                }
-                if !available.is_empty() {
-                    let old = ctx.memory(|m| m.focused());
-                    let at = available.iter().position(|v| Some(*v) == old);
-                    let next = if forward {
-                        at.map_or(0, |i| (i + 1) % available.len())
-                    } else {
-                        at.map_or(available.len() - 1, |i| {
-                            (i + available.len() - 1) % available.len()
-                        })
-                    };
-                    ctx.memory_mut(|m| {
-                        m.move_focus(egui::FocusDirection::None);
-                        m.request_focus(available[next]);
-                    });
-                }
+                    at.map_or(available.len() - 1, |i| {
+                        (i + available.len() - 1) % available.len()
+                    })
+                };
+                ctx.memory_mut(|m| m.request_focus(available[next]));
             }
         }
         if let Some(state) = g.window_commit() {
@@ -396,6 +407,62 @@ mod tests {
         frame(&mut studio);
         assert!(!studio.download_status.docked());
     }
+    #[test]
+    fn tab_and_shift_tab_stay_on_the_only_process_action_and_enter_triggers_it() {
+        let ctx = Context::default();
+        let mut studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
+        studio.color_preview.progress.start("test".into());
+        studio.color_preview.progress.hide();
+        studio.download_status.open();
+        let frame = |studio: &mut Studio, event: Option<(EKey, egui::Modifiers, bool)>| {
+            let mut events = Vec::new();
+            if let Some((key, modifiers, pressed)) = event {
+                events.push(Event::ModifiersChanged(modifiers));
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            ctx.run_headless_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1180., 760.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| studio.workbench_with_progress(ui),
+            )
+            .drop_without_applying_deltas();
+        };
+        frame(&mut studio, None);
+        frame(&mut studio, None);
+        let mut target = None;
+        for mods in [
+            egui::Modifiers::NONE,
+            egui::Modifiers::NONE,
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::SHIFT,
+        ] {
+            for pressed in [true, false] {
+                frame(&mut studio, Some((EKey::Tab, mods, pressed)));
+                let focused = ctx
+                    .memory(|m| m.focused())
+                    .expect("process action should have focus");
+                assert_ne!(focused, id());
+                assert_eq!(*target.get_or_insert(focused), focused);
+            }
+        }
+        for pressed in [true, false] {
+            frame(
+                &mut studio,
+                Some((EKey::Enter, egui::Modifiers::NONE, pressed)),
+            );
+        }
+        assert!(studio.color_preview.progress.take_cancel());
+    }
+
     #[test]
     fn status_opens_on_press_and_close_gestures_cancel_only_the_pointed_operation() {
         use egui::{Modifiers, PointerButton};
