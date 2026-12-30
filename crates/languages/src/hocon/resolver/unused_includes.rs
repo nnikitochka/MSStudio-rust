@@ -1,6 +1,6 @@
 //! include добавляет данные в конфигурацию независимо от наличия ссылок.
 //! Диагностика требует доказательства, что именно эта директива не внесла данных.
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
 use super::{
     DocumentFacts, Event, Graph, Source,
@@ -93,7 +93,9 @@ impl Graph<'_> {
 
     fn static_source(&self, resource: &Local) -> Option<&DocumentFacts> {
         let path = local_path(self.root, resource)?;
-        if !matches!(Path::new(&path).extension()?.to_str()?, "conf" | "hocon") {
+        // В Lightbend .hocon может быть базовым именем для .hocon.conf,
+        // .hocon.json и .hocon.properties, а не точным путём.
+        if path.extension()?.to_str()? != "conf" {
             return None;
         }
         let index = self.dependencies.iter().position(|dep| dep == &path)?;

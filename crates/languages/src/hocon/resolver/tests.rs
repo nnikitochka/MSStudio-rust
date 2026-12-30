@@ -755,3 +755,19 @@ fn includes_that_contribute_or_have_uncertain_semantics_never_turn_gray() {
         );
     }
 }
+
+#[test]
+fn hocon_extension_of_the_including_document_does_not_make_name_hocon_an_exact_include() {
+    let source = "include \"name.hocon\"";
+    let analysis = check(
+        "main.hocon",
+        source,
+        &[("name.hocon", "{}"), ("name.hocon.conf", "port=25565")],
+    );
+    assert!(
+        !analysis
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == HoconDiagnosticKind::UnusedInclude)
+    );
+}
