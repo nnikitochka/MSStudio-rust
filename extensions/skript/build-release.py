@@ -101,7 +101,9 @@ def main():
     suffix = ".exe" if os.name == "nt" else ""
     catalogs, files = read_catalogs(args.catalog_manifest)
     notices, coverage = read_notices(args.catalog_manifest, catalogs)
-    env["MSSTUDIO_SKRIPT_RELEASE_CATALOGS"] = json.dumps(catalogs, separators=(",", ":"))
+    env.pop("MSSTUDIO_SKRIPT_RELEASE_CATALOG_FILE", None)
+    if args.catalog_manifest is not None:
+        env["MSSTUDIO_SKRIPT_RELEASE_CATALOG_FILE"] = str(args.catalog_manifest.resolve())
     common = ["cargo", "build", "--release", "--locked", "--offline", "-j1"]
     subprocess.run(common, cwd=addon, env=env, check=True)
     release = target / "release"

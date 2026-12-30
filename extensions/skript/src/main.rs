@@ -9,10 +9,8 @@ use msstudio_skript_extension::{
     complete, load_documentation_catalog,
 };
 
-const RELEASE_CATALOGS: &str = match option_env!("MSSTUDIO_SKRIPT_RELEASE_CATALOGS") {
-    Some(embedded) => embedded,
-    None => "[]",
-};
+const RELEASE_CATALOGS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/skript-release-catalogs.json"));
 
 struct CatalogPacks<'a> {
     directory: PathBuf,
