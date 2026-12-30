@@ -235,6 +235,7 @@ struct Registration {
 }
 #[derive(Default)]
 struct Registry {
+    hocon_inputs: bool,
     records: Vec<Registration>,
     by_path: HashMap<PathBuf, usize>,
     known_directories: HashSet<Arc<PathBuf>>,
@@ -320,6 +321,16 @@ impl Registry {
                     hint.rearm = true;
                 }
             }
+        } else if self.hocon_inputs
+            && !definitely_folder(kind)
+            && matches!(
+                crate::project_files::FileKind::from_path(relative),
+                crate::project_files::FileKind::Json | crate::project_files::FileKind::Properties
+            )
+        {
+            // Отмечаем только событие на уже установленной подписке. Не
+            // добавляем JSON-каталоги к Linux-инвентарю и не переустанавливаем watch.
+            changes.add(base.join(relative));
         } else if definitely_folder(kind)
             || hint.rearm
             || relative.as_os_str().is_empty() && hint.dirty
@@ -426,9 +437,11 @@ impl Source {
         let config = config.with_windows_extended_information(true);
         let watcher = match RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
-                let (hint, renames, changes) = event
-                    .map_or((Hint::FAILED, Vec::new(), HoconChanges::Rescan), |event| {
-                        callbacks.lock().unwrap().classify_event(event)
+                let (hint, renames, changes) =
+                    event.map_or((Hint::FAILED, Vec::new(), HoconChanges::Rescan), |event| {
+                        let mut registry = callbacks.lock().unwrap();
+                        registry.hocon_inputs = callback_signal.hocon_inputs();
+                        registry.classify_event(event)
                     });
                 callback_signal.queue(hint, renames, changes);
             },

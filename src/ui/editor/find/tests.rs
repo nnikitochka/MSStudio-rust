@@ -987,7 +987,10 @@ fn diagnostic_stripe_uses_folded_rows_and_does_not_navigate_projected_error() {
         .doc
         .document
         .projected_for_test(source.replace("\"broken\": ,", "\"broken\": 0,").into());
-    assert!(diagnostic_stripes(&mut h).is_empty());
+    // Байты запятой не изменились: visual может сохранить её отметку.
+    // Это не подтверждённая цель, даже если на неё уже нажата кнопка.
+    assert!(!h.doc.document.diagnostics_current());
+    assert_eq!(diagnostic_stripes(&mut h).len(), 1);
     h.frame(
         vec![Event::PointerButton {
             pos: at,

@@ -13,8 +13,8 @@ pub use crate::workspace::{FileKind, FolderKind};
 use crate::{
     localization::Key,
     workspace::{
-        FileId, Node, PreviewText, SyntaxAnalysis, SyntaxDiagnosticKind, SyntaxErrorPosition,
-        SyntaxFormat, TabGroup, TreeId, TreeScrollRestore, Workspace,
+        FileId, Node, PreviewText, SyntaxErrorPosition, SyntaxFormat, TabGroup, TreeId,
+        TreeScrollRestore, Workspace,
     },
 };
 
@@ -576,6 +576,7 @@ pub struct TerminalModel {
 }
 
 pub struct SyntaxStatus {
+    pub checked: bool,
     pub format: SyntaxFormat,
     pub errors: usize,
     pub warnings: usize,
@@ -587,61 +588,21 @@ pub struct SyntaxStatus {
 }
 
 impl SyntaxStatus {
-    fn from_analysis(analysis: &SyntaxAnalysis, first_error: Option<SyntaxErrorPosition>) -> Self {
-        let mut status = Self {
-            format: analysis.format(),
-            errors: 0,
-            warnings: 0,
-            pending: false,
-            limited: false,
-            unavailable: false,
-            uncertain: false,
-            first_error,
-        };
-        for diagnostic in analysis.diagnostics() {
-            match diagnostic.kind {
-                SyntaxDiagnosticKind::Syntax
-                | SyntaxDiagnosticKind::DuplicateKey
-                | SyntaxDiagnosticKind::UnknownAlias
-                | SyntaxDiagnosticKind::UnresolvedReference
-                | SyntaxDiagnosticKind::InvalidUnicodeEscape
-                | SyntaxDiagnosticKind::InvalidEscape
-                | SyntaxDiagnosticKind::Extension => status.errors += 1,
-                SyntaxDiagnosticKind::UnusedInclude | SyntaxDiagnosticKind::ExtensionWarning => {
-                    status.warnings += 1
-                }
-                SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
-                SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
-                SyntaxDiagnosticKind::Uncertain | SyntaxDiagnosticKind::ExtensionPartial => {
-                    status.uncertain = true
-                }
-            }
-        }
-        status
-    }
-
     pub fn from_document(document: &PreviewText) -> Option<Self> {
-        if let Some(analysis) = document.analysis() {
-            let mut status = Self::from_analysis(analysis, document.first_error());
-            status.pending = document.needs_hocon_forward_graph();
-            return Some(status);
-        }
         let format = document.syntax_format()?;
-        let errors = document.highlight_analysis().map_or(0, |analysis| {
-            analysis
-                .display_diagnostics()
-                .filter(|error| error.kind.is_error())
-                .count()
-        });
+        let published = document.published_counts();
+        let counts = published.unwrap_or_default();
+        let pending = !document.diagnostics_current();
         Some(Self {
             format,
-            errors,
-            warnings: 0,
-            pending: true,
-            limited: false,
-            unavailable: false,
-            uncertain: false,
-            first_error: None,
+            errors: counts.errors,
+            warnings: counts.warnings,
+            pending,
+            checked: published.is_some(),
+            limited: counts.limited,
+            unavailable: counts.unavailable,
+            uncertain: counts.uncertain,
+            first_error: (!pending).then(|| document.first_error()).flatten(),
         })
     }
 }
@@ -1470,6 +1431,9 @@ mod syntax_status_projection_tests {
             next.projected_for_test(Arc::from(source.replace("bad = 2", "other = 2")));
         let pending = SyntaxStatus::from_document(&unsafe_revision).unwrap();
         assert!(pending.pending && pending.first_error.is_none());
-        assert_eq!(pending.errors, 0);
+        assert_eq!(
+            pending.errors, 1,
+            "последний проверенный итог неизменен до публикации"
+        );
     }
 }

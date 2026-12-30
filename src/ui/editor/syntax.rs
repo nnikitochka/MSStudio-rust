@@ -519,6 +519,9 @@ impl Studio {
         if found {
             response.clone().on_hover_ui(|ui| {
                 ui.set_max_width(360.);
+                if !document.diagnostics_current() {
+                    ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
+                }
                 for diagnostic in diagnostics() {
                     let (line, column) = document.line_column(diagnostic.range.start);
                     ui.label(self.syntax_error_location(
@@ -574,7 +577,7 @@ impl Studio {
         }
         response.clone().on_hover_ui(|ui| {
             ui.set_max_width(360.);
-            if document.analysis().is_none() {
+            if !document.diagnostics_current() {
                 ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
             }
             for diagnostic in errors_on_line(document, index) {
