@@ -164,6 +164,36 @@ impl SyntaxDiagnosticKind {
     }
 }
 
+/// Итог последней завершённой проверки. Геометрия отметок переносится
+/// отдельно; количество не пересчитывается каждый кадр и не обнуляется при вводе.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DiagnosticCounts {
+    pub errors: usize,
+    pub warnings: usize,
+    pub limited: bool,
+    pub unavailable: bool,
+    pub uncertain: bool,
+}
+
+impl DiagnosticCounts {
+    pub(super) fn from_analysis(analysis: &SyntaxAnalysis) -> Self {
+        let mut result = Self::default();
+        for entry in analysis.display_diagnostics() {
+            match entry.kind {
+                error if error.is_error() => result.errors += 1,
+                SyntaxDiagnosticKind::UnusedInclude => result.warnings += 1,
+                SyntaxDiagnosticKind::ResourceLimit => result.limited = true,
+                SyntaxDiagnosticKind::Unavailable => result.unavailable = true,
+                SyntaxDiagnosticKind::Uncertain | SyntaxDiagnosticKind::ExtensionPartial => {
+                    result.uncertain = true;
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
 pub struct SyntaxDiagnostic<'a> {
     pub range: &'a Range<usize>,
     pub kind: SyntaxDiagnosticKind,
@@ -433,7 +463,7 @@ impl SyntaxAnalysis {
                     |kind| kind != Y::Punctuation,
                     |kind| kind,
                     Y::Number,
-                    |_| false,
+                    None,
                 )
                 .map(Self::Yaml),
             Self::Toml(a) => a
@@ -449,7 +479,7 @@ impl SyntaxAnalysis {
                         }
                     },
                     T::Number,
-                    |kind| kind == TomlDiagnosticKind::DuplicateKey,
+                    None,
                 )
                 .map(Self::Toml),
             Self::Properties(a) => a
@@ -465,7 +495,7 @@ impl SyntaxAnalysis {
                         }
                     },
                     P::Number,
-                    |_| false,
+                    None,
                 )
                 .map(Self::Properties),
             Self::Json(a) => a
@@ -481,7 +511,7 @@ impl SyntaxAnalysis {
                         }
                     },
                     J::Number,
-                    |_| false,
+                    None,
                 )
                 .map(Self::Json),
             Self::Hocon(a) => a.project_visuals(before, after).map(Self::Hocon),
@@ -492,7 +522,7 @@ impl SyntaxAnalysis {
                     |kind| kind != SnbtTokenKind::Punctuation,
                     |kind| kind,
                     SnbtTokenKind::Number,
-                    |_| false,
+                    None,
                 )
                 .map(Self::Snbt),
             Self::Script(kind, a) => a
@@ -513,6 +543,37 @@ impl SyntaxAnalysis {
                     |role| role,
                 )
                 .map(|analysis| Self::Script(*kind, analysis)),
+        }
+    }
+
+    pub(super) fn retain_intervening_colors(&mut self, live: &Self, gap: Range<usize>) {
+        use crate::domain::{
+            hocon::HoconHighlightKind as H, json::JsonHighlightKind as J,
+            properties::PropertiesHighlightKind as P, toml::TomlHighlightKind as T,
+        };
+        match (self, live) {
+            (Self::Yaml(a), Self::Yaml(b)) => a.retain_intervening_colors(b, gap, |k| k),
+            (Self::Json(a), Self::Json(b)) => a.retain_intervening_colors(b, gap, |k| {
+                if k == J::InvalidEscape { J::Escape } else { k }
+            }),
+            (Self::Toml(a), Self::Toml(b)) => a.retain_intervening_colors(b, gap, |k| {
+                if k == T::InvalidEscape { T::Escape } else { k }
+            }),
+            (Self::Properties(a), Self::Properties(b)) => {
+                a.retain_intervening_colors(b, gap, |k| {
+                    if k == P::InvalidEscape { P::Escape } else { k }
+                })
+            }
+            (Self::Hocon(a), Self::Hocon(b)) => a.retain_intervening_colors(b, gap, |k| match k {
+                H::UnresolvedSubstitution => H::Substitution,
+                H::InvalidEscape => H::Escape,
+                _ => k,
+            }),
+            (Self::Snbt(a), Self::Snbt(b)) => a.retain_intervening_colors(b, gap, |k| k),
+            (Self::Script(ka, a), Self::Script(kb, b)) if ka == kb => {
+                a.retain_intervening_colors(b, gap, |k| k)
+            }
+            _ => {}
         }
     }
 
@@ -569,9 +630,18 @@ impl SyntaxAnalysis {
     }
 
     fn diagnostic_ranges(&self, visual: bool) -> impl Iterator<Item = SyntaxDiagnostic<'_>> {
+        macro_rules! findings {
+            ($a:expr) => {
+                if visual {
+                    $a.display_diagnostics()
+                } else {
+                    $a.diagnostics.as_slice()
+                }
+            };
+        }
         let (yaml, toml, properties, json, hocon, script, snbt) = match self {
             Self::Yaml(analysis) => (
-                analysis.diagnostics.as_slice(),
+                findings!(analysis),
                 &[][..],
                 &[][..],
                 &[][..],
@@ -581,11 +651,7 @@ impl SyntaxAnalysis {
             ),
             Self::Toml(analysis) => (
                 &[][..],
-                if visual {
-                    analysis.display_diagnostics()
-                } else {
-                    analysis.diagnostics.as_slice()
-                },
+                findings!(analysis),
                 &[][..],
                 &[][..],
                 &[][..],
@@ -595,7 +661,7 @@ impl SyntaxAnalysis {
             Self::Properties(analysis) => (
                 &[][..],
                 &[][..],
-                analysis.diagnostics.as_slice(),
+                findings!(analysis),
                 &[][..],
                 &[][..],
                 &[][..],
@@ -605,7 +671,7 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 &[][..],
-                analysis.diagnostics.as_slice(),
+                findings!(analysis),
                 &[][..],
                 &[][..],
                 &[][..],
@@ -615,7 +681,7 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 &[][..],
-                analysis.diagnostics.as_slice(),
+                findings!(analysis),
                 &[][..],
                 &[][..],
             ),
@@ -625,7 +691,7 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 &[][..],
-                analysis.diagnostics.as_slice(),
+                findings!(analysis),
                 &[][..],
             ),
             Self::Snbt(analysis) => (
@@ -635,11 +701,7 @@ impl SyntaxAnalysis {
                 &[][..],
                 &[][..],
                 &[][..],
-                if visual {
-                    analysis.display_diagnostics()
-                } else {
-                    analysis.diagnostics.as_slice()
-                },
+                findings!(analysis),
             ),
         };
         yaml.iter()
@@ -756,7 +818,7 @@ mod visual_projection_tests {
     }
 
     #[test]
-    fn toml_duplicate_key_stays_visible_through_independent_value_edits_only() {
+    fn toml_duplicate_key_keeps_unchanged_paint_not_a_stale_semantic_result() {
         let source = "name = \"hello\"\nbad = 1\nbad = 2\n";
         let initial = document(source, "test.toml");
         let expected = visual_errors(&initial);
@@ -796,22 +858,16 @@ mod visual_projection_tests {
             );
         }
 
-        // Reaching a key, quote, second source range or unknown escape
-        // invalidates the certificate. Later guessed colors cannot revive it.
-        for changed in [
-            source.replacen("bad", "good", 1),
-            source.replace("hello", r#"hell"o"#),
-            source.replace("hello", "hi\n"),
-            source.replace("\"hello\"", "\"\"\"hello"),
-            source.replace("name", "other").replace("hello", "helloz"),
-        ] {
-            let projected = initial.projected_for_test(Arc::from(changed));
-            let errors = visual_errors(&projected);
-            assert!(errors.is_empty(), "{}", projected.text);
-            let next =
-                projected.projected_for_test(Arc::from(projected.text.replace("hello", "helloz")));
-            assert!(visual_errors(&next).is_empty());
-        }
+        // A token that was directly replaced is no longer a safe paint
+        // location. On the other hand, changing the *other* key does not
+        // erase this unchanged visual marker before the worker publishes.
+        let changed = initial.projected_for_test(Arc::from(source.replace("bad = 2", "other = 2")));
+        assert!(visual_errors(&changed).is_empty());
+        let other_key = source.replacen("bad", "good", 1);
+        let pending = initial.projected_for_test(Arc::from(other_key.as_str()));
+        assert_eq!(visual_errors(&pending).len(), 1);
+        assert!(pending.analysis().is_none());
+        assert!(visual_errors(&document(&other_key, "test.toml")).is_empty());
         let number = initial.projected_for_test(Arc::from(source.replace("bad = 1", "bad = 13")));
         assert_eq!(
             visual_errors(&number),
@@ -820,20 +876,98 @@ mod visual_projection_tests {
                 .map(|(range, kind)| { (range.start + 1..range.end + 1, *kind) })
                 .collect::<Vec<_>>()
         );
-        let quoted = document("\"bad\" = 1\n\"bad\" = 2\n", "test.toml");
-        assert!(!visual_errors(&quoted).is_empty());
-        let fixed = quoted.projected_for_test(Arc::from("\"other\" = 1\n\"bad\" = 2\n"));
-        assert!(
-            visual_errors(&fixed).is_empty(),
-            "quoted keys must not be certified as values"
+    }
+
+    #[test]
+    fn unchanged_diagnostic_is_visible_but_never_clickable_in_every_text_config() {
+        for (path, text) in [
+            ("s.yml", "name: user\nbad: *missing\n"),
+            ("s.toml", "name = 'user'\nbad = 1\nbad = 2\n"),
+            ("s.json", "{\"name\":\"user\", \"bad\":\"\\q\"}"),
+            ("s.properties", "name=user\nbad=\\uXYZQ\n"),
+            ("s.conf", "name=user\nbad=${missing}\n"),
+            ("s.sh", "# user\nif true; then\n echo test\n"),
+            ("s.bat", "rem user\necho test |\n"),
+        ] {
+            let checked = document(text, path);
+            let ranges = visual_errors(&checked);
+            assert!(!ranges.is_empty(), "{path}");
+            let mut display = checked;
+            for step in 1..=4 {
+                let text = text.replace("user", &format!("user{}", "Ж".repeat(step)));
+                display = display.projected_for_test(Arc::from(text));
+                assert_eq!(
+                    visual_errors(&display),
+                    ranges
+                        .iter()
+                        .map(|(r, k)| (r.start + 2 * step..r.end + 2 * step, *k))
+                        .collect::<Vec<_>>(),
+                    "{path}"
+                );
+                assert!(!display.diagnostics_current());
+                assert!(display.first_error().is_none());
+                assert!(
+                    crate::presentation::diagnostic::target_byte(
+                        &display,
+                        0,
+                        crate::presentation::DiagnosticDirection::Next
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snbt_editor_keeps_visual_error_without_reusing_old_codec_validation() {
+        let source = "{name:'ok', count:[B;999b]}";
+        let buffer =
+            crate::domain::editor_engine::EditorBuffer::new_read_only(source.to_owned()).unwrap();
+        let (doc, checked) = PreviewText::for_snbt_snapshot(buffer.view().clone(), None);
+        assert!(checked.is_err());
+        let marks = visual_errors(&doc);
+        assert!(!marks.is_empty());
+        let next = doc.projected_for_test(Arc::from(source.replace("ok", "йok")));
+        assert!(next.analysis().is_none() && !next.diagnostics_current());
+        assert_eq!(
+            visual_errors(&next),
+            marks
+                .into_iter()
+                .map(|(r, k)| (r.start + 2..r.end + 2, k))
+                .collect::<Vec<_>>()
         );
-        let numeric = document("1 = 1\n1 = 2\n", "test.toml");
-        assert!(!visual_errors(&numeric).is_empty());
-        let fixed_numeric = numeric.projected_for_test(Arc::from("3 = 1\n1 = 2\n"));
-        assert!(
-            visual_errors(&fixed_numeric).is_empty(),
-            "numeric keys must not be certified"
-        );
+    }
+
+    #[test]
+    fn editing_inside_an_unresolved_hocon_reference_keeps_its_visual_anchor_only() {
+        let source = "title = ${filtrRedPaneDark}\n";
+        let checked = document(source, "items.conf");
+        let mut current = checked;
+        for value in [
+            "filtrRed PaneDark",
+            "filtrRed ПPaneDark",
+            "filtrRedPaneDark",
+        ] {
+            current =
+                current.projected_for_test(Arc::from(source.replace("filtrRedPaneDark", value)));
+            let errors = visual_errors(&current);
+            assert_eq!(errors.len(), 1);
+            let range = errors[0].0.clone();
+            assert_eq!(&current.text[range.clone()], value);
+            let Some(SyntaxAnalysis::Hocon(a)) = current.highlight_analysis() else {
+                panic!()
+            };
+            assert!(
+                a.highlights.iter().any(|h| h.range == range
+                    && h.kind == hocon::HoconHighlightKind::UnresolvedSubstitution)
+            );
+            assert!(!current.diagnostics_current() && a.reference_targets().is_empty());
+        }
+        for changed in ["filtrRed}PaneDark", "filtrRed\nPaneDark", "replacement", ""] {
+            let next =
+                current.projected_for_test(Arc::from(source.replace("filtrRedPaneDark", changed)));
+            assert!(visual_errors(&next).is_empty(), "{changed:?}");
+        }
     }
 
     #[test]

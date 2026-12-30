@@ -246,9 +246,9 @@ impl Layout {
         }
         // Неполная проверка/лимит — не ошибка в строке. Проекция старой
         // диагностики не является адресом новой ошибки после редактирования.
-        if let Some(analysis) = active.document.analysis() {
+        if let Some(analysis) = active.document.highlight_analysis() {
             for (index, diagnostic) in analysis
-                .diagnostics()
+                .display_diagnostics()
                 .enumerate()
                 .filter(|(_, d)| d.kind.is_error())
             {
@@ -352,6 +352,9 @@ impl Layout {
             (clip.contains(pos) && !obscured(pos))
                 .then(|| self.at(pos))
                 .flatten()
+                .filter(|mark| {
+                    !mark.target.is_diagnostic() || active.document.diagnostics_current()
+                })
         };
         let hover = ui
             .input(|input| input.pointer.hover_pos())
@@ -532,6 +535,9 @@ pub(super) fn jump(
     target: Target,
     actions: &mut Vec<Action>,
 ) -> Option<EditorBatch> {
+    if target.is_diagnostic() && !active.document.diagnostics_current() {
+        return None;
+    }
     let stamp = Owner::new(owner, active);
     let byte = target.start();
     let caret = active.document.line_column(byte);

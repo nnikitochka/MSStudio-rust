@@ -586,6 +586,9 @@ impl BufferState {
         &mut self,
         direction: DiagnosticDirection,
     ) -> Result<Option<EditOutcome>, EditError> {
+        if !self.preview().diagnostics_current() {
+            return Ok(None);
+        }
         let caret = self.displayed_caret();
         let Some(target) =
             diagnostic::target_byte(self.buffer.text(), self.analysis(), caret, direction)
@@ -1264,6 +1267,10 @@ impl Workspace {
                                 AnalysisSnapshot::Authoritative(snapshot)
                                 | AnalysisSnapshot::Projected(snapshot) => {
                                     snapshot.analysis.has_highlight_spans()
+                                        || snapshot
+                                            .analysis
+                                            .display_diagnostics()
+                                            .any(|d| d.kind.is_problem())
                                         || !snapshot.analysis.sticky_scopes().scopes().is_empty()
                                 }
                             },
@@ -1365,6 +1372,9 @@ impl Workspace {
                         outcome
                     }
                     EditorInput::NavigateReference { range } => {
+                        if !editor.preview().diagnostics_current() {
+                            continue;
+                        }
                         let Some(AnalysisSnapshot::Authoritative(snapshot)) =
                             &editor.metadata.analysis
                         else {
@@ -1590,16 +1600,7 @@ impl Workspace {
                         // Worker вернёт анализ только для актуальной ревизии.
                         editor.metadata.max_line_columns =
                             editor.metadata.max_line_columns.max(max_columns);
-                        editor.metadata.first_error = None;
-                        editor.metadata.analysis = None;
-                        editor
-                            .metadata
-                            .project_hocon_usage_labels(&editor.buffer, revision);
-                        editor.metadata.indent_guides = None;
-                        editor.metadata.markdown = None;
-                        if let Some(configuration) = &mut editor.metadata.configuration {
-                            configuration.confirmed = false;
-                        }
+                        editor.metadata.begin_edit(&editor.buffer, revision);
                         if let Some(value) = clipboard_on_change {
                             feedback.clipboard = Some(value);
                         }
@@ -1613,16 +1614,13 @@ impl Workspace {
                 }
             }
             if text_changed && let Some(before) = before {
-                let current = editor.preview();
-                let mut metadata = editor.metadata.clone();
-                metadata.analysis = before.projected_analysis(&current.text);
-                metadata.indent_guides = before.projected_guides(&current);
-                metadata.configuration = before.projected_configuration(&current.text);
+                let mut current = editor.preview();
+                current.project_edit_visuals(&before);
                 if self.reserve_preview(
                     input.id,
-                    editor.retained_with_metadata(&metadata) + disk_bytes,
+                    editor.retained_with_metadata(&current.metadata) + disk_bytes,
                 ) {
-                    editor.metadata = metadata;
+                    editor.metadata = current.metadata;
                 }
             }
             if text_changed

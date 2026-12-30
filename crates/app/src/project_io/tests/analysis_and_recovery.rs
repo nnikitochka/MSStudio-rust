@@ -221,7 +221,8 @@ fn toml_analysis_follows_the_latest_edit_and_keeps_autosave_independent() {
     assert!(f.state.update_text(f.file, invalid.into(), now));
     let stale = f.state.next_save(now, false).0.unwrap();
     assert_eq!(stale.phase, SavePhase::Record);
-    // Более новая версия не должна получить красную диагностику старой.
+    // До новой проверки показываем статус последнего завершённого прохода,
+    // но никогда не отдаём его диагностику за точную в новом тексте.
     let valid = "name = \"Игрок🚀\"\ncount = 2\n";
     assert!(f.state.update_text(f.file, valid.into(), now));
     f.save(stale).unwrap();
@@ -230,10 +231,9 @@ fn toml_analysis_follows_the_latest_edit_and_keeps_autosave_independent() {
     assert_eq!(&*preview.text, valid);
     assert!(preview.analysis().is_none());
     assert!(
-        current
-            .editor
-            .syntax()
-            .is_some_and(|syntax| syntax.pending && syntax.errors == 0)
+        current.editor.syntax().is_some_and(|syntax| syntax.pending
+            && syntax.errors > 0
+            && syntax.first_error.is_none())
     );
 
     let record = f.state.next_save(now, true).0.unwrap();
@@ -446,6 +446,12 @@ fn sticky_headers_survive_incomplete_worker_roundtrip_without_reinstating_folds(
             headers(&fixture.state).is_empty(),
             "{name}: exact empty index replaces old markers"
         );
+        if name == "sticky.conf" {
+            // До завершения обратного поиска декларации панель сохраняет
+            // последнюю опубликованную диагностику, а не промежуточный parse.
+            assert_eq!(fixture.state.model().editor.syntax().unwrap().errors, 1);
+            fixture.finish_hocon_analysis();
+        }
         assert_eq!(
             fixture.state.model().editor.syntax().unwrap().errors,
             0,
@@ -573,10 +579,18 @@ fn colors_survive_rapid_unicode_edits_while_save_worker_is_withheld() {
     assert_eq!(fs::read_to_string(&target).unwrap(), initial);
     f.save(stale).unwrap();
     let after_stale = f.state.model().editor.document.unwrap().document;
-    assert!(std::ptr::eq(
-        pending.highlight_analysis().unwrap(),
-        after_stale.highlight_analysis().unwrap()
-    ));
+    assert_eq!(&*pending.text, &*after_stale.text);
+    let Some(SyntaxAnalysis::Yaml(visual)) = after_stale.highlight_analysis() else {
+        panic!("no visual");
+    };
+    let key = latest.find("keep:").unwrap();
+    assert!(
+        visual
+            .highlights
+            .iter()
+            .any(|token| token.kind == YamlHighlightKind::Key && token.range == (key..key + 4))
+    );
+    assert!(visual.diagnostics.is_empty());
     assert!(after_stale.analysis().is_none());
 
     let record = f.state.next_save(now, true).0.unwrap();
@@ -713,12 +727,9 @@ fn scripts_share_revision_bound_analysis_links_and_autosave_without_execution() 
         let preview = &model.editor.document.as_ref().unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
-        assert!(
-            model
-                .editor
-                .syntax()
-                .is_some_and(|s| s.pending && s.errors == 0)
-        );
+        assert!(model.editor.syntax().is_some_and(|s| s.pending
+            && (s.errors > 0 || s.uncertain)
+            && s.first_error.is_none()));
         let Some(SyntaxAnalysis::Script(_, projected)) = preview.highlight_analysis() else {
             panic!("script highlights expected");
         };

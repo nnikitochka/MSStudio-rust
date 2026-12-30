@@ -32,6 +32,7 @@ pub(crate) use nbt::{NbtJob, NbtJobId, NbtOutcome, NbtState, nbt_snbt_notice};
 pub mod navigation;
 pub mod numeric_preview_value;
 mod project;
+mod publication;
 mod selection;
 pub use selection::word_char;
 mod session;
@@ -180,6 +181,20 @@ struct SyntaxSnapshot {
 }
 
 impl SyntaxSnapshot {
+    fn bytes(&self) -> usize {
+        self.analysis.bytes()
+            + self
+                .hocon_graph
+                .as_deref()
+                .map_or(0, hocon_graph::Projection::bytes)
+            + std::mem::size_of_val(self.links.as_ref())
+            + std::mem::size_of_val(self.todos.as_ref())
+            + self
+                .interactive_links
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+    }
+
     fn new(analysis: SyntaxAnalysis, text: &str) -> Arc<Self> {
         let analysis::CommentDecorations { links, todos } = analysis.comment_decorations(text);
         let interactive_links = match &analysis {
@@ -276,6 +291,11 @@ struct PreviewMetadata {
     full_edit_limit: Option<usize>,
     max_line_columns: usize,
     analysis: Option<AnalysisSnapshot>,
+    // Только между локальной проверкой HOCON и готовым межфайловым результатом.
+    // Это прежние визуальные диапазоны в координатах текущего текста, не дерево.
+    paint_override: Option<Arc<SyntaxSnapshot>>,
+    awaiting_graph: bool,
+    published_counts: Option<analysis::DiagnosticCounts>,
     hocon_usage_lenses: Option<Arc<HoconUsageLenses>>,
     pending_hocon_usage_labels: Option<Arc<Vec<HoconUsageLabel>>>,
     // Геометрия проецируется на текущую ревизию отдельно от семантики.
@@ -299,24 +319,17 @@ impl PreviewMetadata {
     }
 
     fn bytes(&self) -> usize {
-        let syntax = match &self.analysis {
-            Some(
-                AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
-            ) => {
-                snapshot.analysis.bytes()
-                    + snapshot
-                        .hocon_graph
-                        .as_deref()
-                        .map_or(0, hocon_graph::Projection::bytes)
-                    + std::mem::size_of_val(snapshot.links.as_ref())
-                    + std::mem::size_of_val(snapshot.todos.as_ref())
-                    + snapshot
-                        .interactive_links
-                        .as_deref()
-                        .map_or(0, std::mem::size_of_val)
-            }
-            None => 0,
-        };
+        let syntax = self
+            .paint_override
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.bytes())
+            + match &self.analysis {
+                Some(
+                    AnalysisSnapshot::Authoritative(snapshot)
+                    | AnalysisSnapshot::Projected(snapshot),
+                ) => snapshot.bytes(),
+                None => 0,
+            };
         syntax
             + self
                 .hocon_usage_lenses
@@ -460,6 +473,9 @@ impl PreviewText {
 
     pub(crate) fn set_syntax_analysis(&mut self, analysis: SyntaxAnalysis) {
         self.metadata.hocon_usage_lenses = None;
+        self.metadata.paint_override = None;
+        self.metadata.awaiting_graph = false;
+        self.metadata.published_counts = Some(analysis::DiagnosticCounts::from_analysis(&analysis));
         // Координаты вычисляются на worker, а не при рисовании редактора.
         self.metadata.first_error = analysis
             .diagnostics()
@@ -571,6 +587,9 @@ impl PreviewText {
 
     /// Подсветка остаётся при вводе, даже пока проверяется новая версия.
     pub fn highlight_analysis(&self) -> Option<&SyntaxAnalysis> {
+        if let Some(published) = &self.metadata.paint_override {
+            return Some(&published.analysis);
+        }
         match &self.metadata.analysis {
             Some(
                 AnalysisSnapshot::Authoritative(snapshot) | AnalysisSnapshot::Projected(snapshot),
@@ -603,10 +622,7 @@ impl PreviewText {
     pub fn projected_for_test(&self, text: Arc<str>) -> Self {
         let mut document = Self::new_arc(text);
         document.metadata.syntax_format = self.metadata.syntax_format;
-        document.metadata.analysis = self.projected_analysis(&document.text);
-        document.metadata.hocon_usage_lenses = None;
-        document.metadata.indent_guides = self.projected_guides(&document);
-        document.metadata.configuration = self.projected_configuration(&document.text);
+        document.project_edit_visuals(self);
         document
     }
 
@@ -651,24 +667,30 @@ impl PreviewText {
     /// При проекции прежнего анализа доступна только визуальная подсветка URL.
     pub fn interactive_links(&self) -> &[std::ops::Range<usize>] {
         match &self.metadata.analysis {
-            Some(AnalysisSnapshot::Authoritative(snapshot)) => snapshot
-                .interactive_links
-                .as_deref()
-                .unwrap_or(&snapshot.links),
+            Some(AnalysisSnapshot::Authoritative(snapshot)) if self.diagnostics_current() => {
+                snapshot
+                    .interactive_links
+                    .as_deref()
+                    .unwrap_or(&snapshot.links)
+            }
             _ => self.links(),
         }
     }
 
     pub fn has_reference_link(&self, source: &std::ops::Range<usize>) -> bool {
-        self.analysis().is_some_and(|analysis| {
-            analysis.reference_declaration(source).is_some()
-                || analysis.include_reference(source).is_some()
-        })
+        self.diagnostics_current()
+            && self.analysis().is_some_and(|analysis| {
+                analysis.reference_declaration(source).is_some()
+                    || analysis.include_reference(source).is_some()
+            })
     }
 
     /// Если при зажатой кнопке переопределился include, старый жест отменяется.
     pub fn include_link_stamp(&self, source: &std::ops::Range<usize>) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
+        if !self.diagnostics_current() {
+            return None;
+        }
         let path = self.analysis()?.include_reference(source)?;
         let mut stamp = DefaultHasher::new();
         (path, self.hocon_dependency_version(path)?).hash(&mut stamp);
@@ -676,7 +698,9 @@ impl PreviewText {
     }
 
     pub fn first_error(&self) -> Option<SyntaxErrorPosition> {
-        self.metadata.first_error.clone()
+        self.diagnostics_current()
+            .then(|| self.metadata.first_error.clone())
+            .flatten()
     }
 
     pub fn line_count(&self) -> usize {

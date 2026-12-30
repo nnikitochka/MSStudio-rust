@@ -1,5 +1,5 @@
 //! Временная подсветка после изменения текста. Это перенос диапазонов,
-//! а не лексический анализ: окончательный результат приходит с worker.
+//! а не повторный анализ: окончательный результат приходит с worker.
 
 use std::ops::Range;
 
@@ -35,14 +35,15 @@ impl<D> VisualEvidence<D> {
     }
 }
 
-pub(super) struct Change {
+/// Общая проекция неизменённых UTF-8 диапазонов между двумя снимками одного документа.
+pub struct Change {
     start: usize,
     old_end: usize,
     new_end: usize,
 }
 
 impl Change {
-    fn between(before: &str, after: &str) -> Self {
+    pub fn between(before: &str, after: &str) -> Self {
         // Общие префикс/суффикс не пересекаются; их границы всегда
         // целые UTF-8 символы, даже когда совпала часть байтов emoji.
         let prefix = before
@@ -71,7 +72,13 @@ impl Change {
         self.new_end + (byte - self.old_end)
     }
 
-    pub(super) fn unchanged(&self, range: Range<usize>) -> Option<Range<usize>> {
+    /// Внутри этого интервала поздний снимок не доказывает тождество
+    /// отдельных строк: между версиями могло быть несколько правок.
+    pub fn new_region(&self) -> Range<usize> {
+        self.start..self.new_end
+    }
+
+    pub fn unchanged(&self, range: Range<usize>) -> Option<Range<usize>> {
         if range.end <= self.start {
             Some(range)
         } else if range.start >= self.old_end {
@@ -125,9 +132,48 @@ fn append<K: Copy + Eq>(spans: &mut Vec<Highlight<K>>, range: Range<usize>, kind
     Some(())
 }
 
-impl<H: Copy + Eq, D> Analysis<H, D> {
-    /// Переносит только подсветку на новую версию. Ошибки и статус старой
-    /// версии никогда не переносятся; виды ошибочных токенов можно
+impl<H: Copy + Eq, D: Copy + Eq> Analysis<H, D> {
+    /// Между несколькими правками live-проекция уже знает цвета отдельных
+    /// незатронутых токенов. Не сбрасываем их из-за единого diff с worker.
+    /// Вызывается только для двух рисунков в координатах одного live buffer.
+    pub fn retain_intervening_colors(
+        &mut self,
+        live: &Self,
+        gap: Range<usize>,
+        neutral: impl Fn(H) -> H,
+    ) {
+        if gap.is_empty() || live.highlights.is_empty() {
+            return;
+        }
+        let start = self
+            .highlights
+            .partition_point(|h| h.range.end <= gap.start);
+        if self
+            .highlights
+            .get(start)
+            .is_some_and(|h| h.range.start < gap.end)
+        {
+            // Внутренность уже унаследована целиком (однородный token).
+            return;
+        }
+        let l = live
+            .highlights
+            .partition_point(|h| h.range.end <= gap.start);
+        let r = live.highlights.partition_point(|h| h.range.start < gap.end);
+        if l >= r || self.highlights.len().saturating_add(r - l) > MAX_HIGHLIGHTS {
+            return;
+        }
+        self.highlights.splice(
+            start..start,
+            live.highlights[l..r].iter().map(|h| Highlight {
+                range: h.range.start.max(gap.start)..h.range.end.min(gap.end),
+                kind: neutral(h.kind),
+            }),
+        );
+    }
+
+    /// Переносит только подсветку на новую версию. Семантические ошибки и адреса старой
+    /// версии не становятся результатом новой проверки; виды ошибочных токенов можно
     /// нейтрализовать до повторной проверки.
     pub fn project_highlights(
         &self,
@@ -145,6 +191,7 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
             &Change::between(before, after),
             inheritable,
             provisional_kind,
+            None,
         )
     }
 
@@ -155,7 +202,43 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
         change: &Change,
         inheritable: impl Fn(H) -> bool,
         provisional_kind: impl Fn(H) -> H,
+        elastic: Option<(H, D)>,
     ) -> Option<Self> {
+        let inserted = &after[change.start..change.new_end];
+        let removed = &before[change.start..change.old_end];
+        // Разрешено только внутри подтверждённого токена и его диагностики.
+        // Кавычки, оператор, новая строка и правки на границе рвут якорь.
+        let simple = |part: &str| {
+            part.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
+        };
+        let elastic = elastic.and_then(|(role, kind)| {
+            if !simple(inserted) || !simple(removed) {
+                return None;
+            }
+            let errors = self.display_diagnostics();
+            let index = errors.partition_point(|entry| entry.range.start < change.start);
+            let d = errors.get(index.checked_sub(1)?)?;
+            let token = self.highlights.get(
+                self.highlights
+                    .partition_point(|h| h.range.end <= change.start),
+            )?;
+            (d.kind == kind
+                && d.range.start < change.start
+                && change.old_end < d.range.end
+                && token.kind == role
+                && token.range == d.range)
+                .then_some((role, &d.range))
+        });
+        let display_role = |token: &Highlight<H>| {
+            if change.unchanged(token.range.clone()).is_some()
+                || elastic.is_some_and(|(_, range)| range == &token.range)
+            {
+                token.kind
+            } else {
+                provisional_kind(token.kind)
+            }
+        };
         let mut spans =
             Vec::with_capacity(self.highlights.len().saturating_add(2).min(MAX_HIGHLIGHTS));
         for token in &self.highlights {
@@ -165,13 +248,13 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
             append(
                 &mut spans,
                 token.range.start..token.range.end.min(change.start),
-                provisional_kind(token.kind),
+                display_role(token),
             )?;
         }
 
-        let inserted = &after[change.start..change.new_end];
-        let removed = &before[change.start..change.old_end];
-        if !inserted.is_empty() && word_fragment(inserted) && word_fragment(removed) {
+        if let Some((role, _)) = elastic {
+            append(&mut spans, change.start..change.new_end, role)?;
+        } else if !inserted.is_empty() && word_fragment(inserted) && word_fragment(removed) {
             // На границе токена наследование разрешено только рядом с
             // обычным символом этого токена, но не закрывающей кавычкой.
             let around = self
@@ -214,13 +297,38 @@ impl<H: Copy + Eq, D> Analysis<H, D> {
             append(
                 &mut spans,
                 change.shift(token.range.start.max(change.old_end))..change.shift(token.range.end),
-                provisional_kind(token.kind),
+                display_role(token),
             )?;
         }
 
         Some(Self {
             highlights: spans,
             visual_evidence: VisualEvidence {
+                // Это только геометрия последней проверки. Никаких AST, целей
+                // перехода или заявлений, что результат актуален для нового текста.
+                errors: self
+                    .display_diagnostics()
+                    .iter()
+                    .filter_map(|diagnostic| {
+                        let range = if elastic.is_some_and(|(_, range)| range == &diagnostic.range)
+                        {
+                            change.mapped_region(diagnostic.range.clone())?
+                        } else {
+                            change.unchanged(diagnostic.range.clone())?
+                        };
+                        if diagnostic.range.is_empty()
+                            && diagnostic.range.start == change.start
+                            && (change.old_end != change.start || change.new_end != change.start)
+                        {
+                            return None;
+                        }
+                        Some(Diagnostic {
+                            range,
+                            kind: diagnostic.kind,
+                            reason: diagnostic.reason.clone(),
+                        })
+                    })
+                    .collect(),
                 sticky: self.sticky_scopes().project(
                     before,
                     after,
@@ -245,9 +353,9 @@ fn decimal_integer(text: &str) -> bool {
         && text.parse::<i64>().is_ok()
 }
 
-impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
-    /// Цвет переносится как обычно. Скобки и только независимые
-    /// диагностические метки — при сертификате грамматически нейтральной
+impl<H: Copy + Eq, D: Copy + Eq> Analysis<H, D> {
+    /// Диагностические отметки переносятся только как визуальные диапазоны.
+    /// Скобки и роли чисел отдельно требуют сертификата грамматически нейтральной
     /// правки. После опасного изменения доказательство теряется, даже
     /// если следующая вставка выглядит как цифра по старому цвету.
     pub fn project_highlights_with_visuals(
@@ -257,14 +365,20 @@ impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
         inheritable: impl Fn(H) -> bool,
         provisional_kind: impl Fn(H) -> H,
         number: H,
-        independent_error: impl Fn(D) -> bool,
+        elastic: Option<(H, D)>,
     ) -> Option<Self> {
         if before.len() > MAX_SOURCE_BYTES || after.len() > MAX_SOURCE_BYTES {
             return None;
         }
         let change = Change::between(before, after);
-        let mut projected =
-            self.project_colors(before, after, &change, inheritable, provisional_kind)?;
+        let mut projected = self.project_colors(
+            before,
+            after,
+            &change,
+            inheritable,
+            provisional_kind,
+            elastic,
+        )?;
         let neutral = self.neutral_edit(before, after, &change, number);
         let general = self.structure.has_nodes() || self.visual_evidence.certified;
         // Индекс ролей числа независим от полного дерева: например, большой
@@ -319,22 +433,6 @@ impl<H: Copy + Eq, D: Copy> Analysis<H, D> {
             })
             .collect();
 
-        // Только заранее выбранный тип независимой ошибки. Не переиспользуем
-        // массив diagnostics новой ревизии для навигации и общего статуса.
-        projected.visual_evidence.errors = self
-            .display_diagnostics()
-            .iter()
-            .filter_map(|error| {
-                if !independent_error(error.kind) || error.range.is_empty() {
-                    return None;
-                }
-                Some(Diagnostic {
-                    range: change.unchanged(error.range.clone())?,
-                    kind: error.kind,
-                    reason: error.reason.clone(),
-                })
-            })
-            .collect();
         Some(projected)
     }
 
@@ -549,6 +647,9 @@ mod tests {
         let projected = analysis
             .project_highlights(&before, &before, |_| true, |_| 1)
             .unwrap();
-        assert_eq!(projected.highlights.len(), 1);
+        assert_eq!(
+            projected.highlights, analysis.highlights,
+            "unchanged styles must not flicker"
+        );
     }
 }
