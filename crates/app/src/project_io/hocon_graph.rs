@@ -16,7 +16,7 @@ use crate::{
         projects::{ProjectError, ProjectFileId, ProjectRepository},
     },
     presentation::{Presentation, hocon_graph::Request},
-    workspace::{HoconDependencyVersion, HoconVersions, PreviewText, SyntaxAnalysis, TextEncoding},
+    workspace::{HoconDependencyVersion, HoconVersions, PreviewText, TextEncoding},
 };
 use sha2::{Digest, Sha256};
 
@@ -116,48 +116,44 @@ fn execute_with_forward(
             Ok(project.clone())
         })
         .ok()?;
-    let analysis =
-        matches!(document.analysis(), Some(SyntaxAnalysis::Hocon(hocon)) if hocon.needs_graph())
-            .then(|| {
-                resolver::analyze(source.relative_path(), &document.text, |path, remaining| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Load::Unknown;
-                    }
-                    if let Some((version, text)) = overlays.get(path) {
-                        if text.len() > remaining {
-                            return Load::Unknown;
-                        }
-                        versions.insert(path.to_owned(), *version);
-                        return Load::Text(Arc::from(text.as_ref()));
-                    }
-                    if let Some((hash, facts)) =
-                        super::hocon_index::load(scope.binding.path(), path)
-                    {
-                        if facts.source_bytes() > remaining {
-                            return Load::Unknown;
-                        }
-                        versions.insert(path.to_owned(), HoconDependencyVersion::Disk(hash));
-                        return Load::Facts(Arc::new(facts));
-                    }
-                    let dep = ProjectFileId::new(source.root_id(), path.to_owned());
-                    if disk_left == 0 {
-                        return Load::Unknown;
-                    }
-                    let (result, consumed) =
-                        project.read_text_limited_metered(&dep, remaining.min(disk_left));
-                    disk_left = disk_left.saturating_sub(consumed);
-                    match result {
-                        Ok(raw) => {
-                            let text = TextEncoding::detect(&raw).decode(raw.into());
-                            let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-                            versions.insert(path.to_owned(), HoconDependencyVersion::Disk(digest));
-                            Load::Text(text)
-                        }
-                        Err(ProjectError::Io(ErrorKind::NotFound)) => Load::Missing,
-                        Err(_) => Load::Unknown,
-                    }
-                })
-            });
+    let analysis = document.needs_hocon_forward_graph().then(|| {
+        resolver::analyze(source.relative_path(), &document.text, |path, remaining| {
+            if cancel.load(Ordering::Relaxed) {
+                return Load::Unknown;
+            }
+            if let Some((version, text)) = overlays.get(path) {
+                if text.len() > remaining {
+                    return Load::Unknown;
+                }
+                versions.insert(path.to_owned(), *version);
+                return Load::Text(Arc::from(text.as_ref()));
+            }
+            if let Some((hash, facts)) = super::hocon_index::load(scope.binding.path(), path) {
+                if facts.source_bytes() > remaining {
+                    return Load::Unknown;
+                }
+                versions.insert(path.to_owned(), HoconDependencyVersion::Disk(hash));
+                return Load::Facts(Arc::new(facts));
+            }
+            let dep = ProjectFileId::new(source.root_id(), path.to_owned());
+            if disk_left == 0 {
+                return Load::Unknown;
+            }
+            let (result, consumed) =
+                project.read_text_limited_metered(&dep, remaining.min(disk_left));
+            disk_left = disk_left.saturating_sub(consumed);
+            match result {
+                Ok(raw) => {
+                    let text = TextEncoding::detect(&raw).decode(raw.into());
+                    let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                    versions.insert(path.to_owned(), HoconDependencyVersion::Disk(digest));
+                    Load::Text(text)
+                }
+                Err(ProjectError::Io(ErrorKind::NotFound)) => Load::Missing,
+                Err(_) => Load::Unknown,
+            }
+        })
+    });
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -356,6 +352,83 @@ mod tests {
 
     const USAGE_SOURCE: &str =
         "label = \"Ready\"\none = ${label}\nliteral = \"${label}\"\nplain = \"x\"\n";
+
+    #[test]
+    fn unresolved_substitution_survives_own_save_and_usage_index_but_not_changed_import() {
+        use crate::domain::projects::{HoconChanges, WatchEvent};
+        use crate::workspace::SyntaxDiagnosticKind;
+        use std::path::Path;
+
+        let source = "include \"colors.conf\"\none = ${warmShade}\nother = ${warmShade}\n";
+        let mut f = EditingFixture::for_file("screen.conf", source);
+        let import = f.root.join("colors.conf");
+        fs::write(&import, "warmShade = 1\n").unwrap();
+        resolve(&mut f);
+        let start = source.find("warmShade").unwrap();
+        replace(&mut f, start + 4..start + 4, " ");
+        analyze(&mut f);
+        resolve(&mut f);
+
+        let expected = start..start + "warm Shade".len();
+        let other = source.rfind("warmShade").unwrap() + 1;
+        let other = other..other + "warmShade".len();
+        let verify = |f: &EditingFixture| {
+            let doc = graphed_document(f);
+            let analysis = doc.analysis().unwrap();
+            let errors: Vec<_> = analysis
+                .diagnostics()
+                .filter(|d| d.kind.is_error())
+                .map(|d| (d.kind, d.range.clone()))
+                .collect();
+            assert_eq!(
+                errors,
+                [(SyntaxDiagnosticKind::UnresolvedReference, expected.clone())]
+            );
+            assert_eq!(
+                analysis.reference_declaration(&other).unwrap().0,
+                Some(Path::new("colors.conf"))
+            );
+        };
+        let (_, scope) = f.state.sync_build_watch().unwrap();
+        let watch = |f: &mut EditingFixture, path: &str| {
+            f.state.build_watch_event(WatchEvent {
+                scope: scope.clone(),
+                available: true,
+                artifacts: false,
+                hocon_only: true,
+                hocon: HoconChanges::Paths(vec![path.into()]),
+            });
+            f.state.sync_hocon_graph();
+        };
+        verify(&f);
+        watch(&mut f, "screen.conf");
+        verify(&f);
+        f.state.hocon_index_completed(&scope);
+        verify(&f);
+        let request = f.state.take_hocon_request().unwrap();
+        let token = request.cancel.clone();
+        let stale = execute_with_forward(f.repo.clone(), request, |_| {
+            panic!("повторный прямой разбор")
+        })
+        .unwrap();
+
+        // Ещё один файл-потребитель отменяет результаты обратного поиска;
+        // изменение настоящего импорта в этом промежутке должно снять и прямые ссылки.
+        watch(&mut f, "another.conf");
+        assert!(!f.state.finish_hocon_graph(&token, stale));
+        verify(&f);
+        fs::write(&import, "warmShade = 1\n\"warm Shade\" = 2\n").unwrap();
+        watch(&mut f, "colors.conf");
+        assert!(graphed_document(&f).reference_declaration(&other).is_none());
+        resolve(&mut f);
+        let doc = graphed_document(&f);
+        let analysis = doc.analysis().unwrap();
+        assert!(!analysis.diagnostics().any(|d| d.kind.is_error()));
+        assert_eq!(
+            analysis.reference_declaration(&expected).unwrap().0,
+            Some(Path::new("colors.conf"))
+        );
+    }
 
     #[test]
     fn code_vision_keeps_geometry_through_record_and_forward_without_stale_navigation() {
