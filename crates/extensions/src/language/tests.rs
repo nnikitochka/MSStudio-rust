@@ -131,13 +131,14 @@ fn rejects_crossing_folds_and_overlapping_hover() {
 
     let mut analysis = empty_analysis();
     analysis.hovers = [(0, 3), (2, 7)]
+        .into_iter()
         .map(|(start, end)| Hover {
             range: span(start, end),
             title: "Name".into(),
             detail: String::new(),
             documentation: String::new(),
         })
-        .to_vec();
+        .collect();
     assert_eq!(
         response(&ask, Output::Analysis(analysis)).validate(&ask),
         Err(ProtocolError::InvalidSpan)

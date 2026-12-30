@@ -2,7 +2,9 @@
 //! пригодным для редактора только после проверки относительно исходного снимка.
 
 mod framing;
+mod manifest;
 pub use framing::read_frame;
+pub use manifest::ProviderDescriptor;
 mod validation;
 pub use validation::ProtocolError;
 
@@ -45,11 +47,28 @@ pub struct Request {
     pub operation: Operation,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Operation {
     Analyze,
     Complete { caret: u32 },
+}
+
+impl<'de> Deserialize<'de> for Operation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // У unit-варианта внутренне тегированный serde enum игнорирует
+        // посторонние поля. Пустая структура сохраняет строгую проверку.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum Wire {
+            Analyze {},
+            Complete { caret: u32 },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Analyze {} => Self::Analyze,
+            Wire::Complete { caret } => Self::Complete { caret },
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
