@@ -4,7 +4,9 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Availability, Catalog, CatalogDocumentation, DefinitionKind};
+use crate::{
+    Availability, Catalog, CatalogDocumentation, DefinitionKind, DocumentationPatternSource,
+};
 
 const MAX_PATTERN_DEPTH: usize = 16;
 const MAX_PROGRAM_OPS: usize = 256;
@@ -257,6 +259,18 @@ impl PatternIndex {
 }
 
 impl Signature {
+    pub fn source_description(&self) -> &'static str {
+        match self.metadata.as_ref().map(|value| value.pattern_source) {
+            Some(DocumentationPatternSource::CleanedExport) => "Документация версии",
+            Some(DocumentationPatternSource::ReleaseSnapshot) => "Исходники релиза",
+            Some(DocumentationPatternSource::LocalClassSnapshot) => "Снимок регистраций",
+            None if self.availability == Availability::LiteralRegistration => {
+                "Локальная регистрация"
+            }
+            None => "Возможная форма синтаксиса",
+        }
+    }
+
     fn new(
         kind: DefinitionKind,
         pattern: Arc<str>,

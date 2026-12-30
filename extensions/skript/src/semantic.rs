@@ -1,8 +1,8 @@
 use std::{cmp::Reverse, collections::HashMap, ops::Range};
 
 use crate::{
-    Availability, DefinitionKind, Diagnostic, DiagnosticKind, DiagnosticReason as R, HighlightKind,
-    HoverInfo, MAX_DIAGNOSTICS, MAX_HIGHLIGHTS, Profile, SkriptAnalysis, Symbol, SymbolKind,
+    DefinitionKind, Diagnostic, DiagnosticKind, DiagnosticReason as R, HighlightKind, HoverInfo,
+    MAX_DIAGNOSTICS, MAX_HIGHLIGHTS, Profile, SkriptAnalysis, Symbol, SymbolKind,
     document::{Block, Document, Row, first_range},
     lexer::{Token, TokenKind, lex_line, push_highlight},
     pattern::{MatchBudget, Signature},
@@ -420,13 +420,7 @@ fn highlight_kind(kind: DefinitionKind) -> HighlightKind {
 }
 
 fn signature_hover(analysis: &mut SkriptAnalysis, range: Range<usize>, signature: &Signature) {
-    let availability = if signature.metadata.is_some() {
-        "Документация версии"
-    } else if signature.availability == Availability::LiteralRegistration {
-        "Синтаксис из локального каталога"
-    } else {
-        "Возможная форма синтаксиса"
-    };
+    let availability = signature.source_description();
     let mut documentation = String::new();
     if !signature.documentation.is_empty() {
         documentation.push_str(&signature.documentation);
@@ -441,6 +435,15 @@ fn signature_hover(analysis: &mut SkriptAnalysis, range: Range<usize>, signature
         if !metadata.since.is_empty() {
             documentation.push_str("\nВерсия появления: ");
             documentation.push_str(&metadata.since);
+        }
+        if !metadata.requirements.is_empty() {
+            documentation.push_str("\nТребования: ");
+            for (index, item) in metadata.requirements.iter().enumerate() {
+                if index != 0 {
+                    documentation.push_str(", ");
+                }
+                documentation.push_str(item);
+            }
         }
         for example in &metadata.examples {
             documentation.push_str("\n\n");
@@ -463,9 +466,7 @@ fn signature_hover(analysis: &mut SkriptAnalysis, range: Range<usize>, signature
 fn statement_kind(kind: DefinitionKind, row: &Row, doc: &Document) -> bool {
     if row.parent.is_none() {
         matches!(kind, DefinitionKind::Event | DefinitionKind::Structure)
-    } else if doc.parent_kind(row) == Some(Block::Command) {
-        kind == DefinitionKind::Section
-    } else if row.line.section() {
+    } else if doc.parent_kind(row) == Some(Block::Command) || row.line.section() {
         kind == DefinitionKind::Section
     } else {
         matches!(kind, DefinitionKind::Effect | DefinitionKind::Condition)
