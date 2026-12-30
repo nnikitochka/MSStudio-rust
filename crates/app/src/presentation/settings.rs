@@ -873,7 +873,11 @@ mod tests {
             state.settings_model().unwrap().page,
             Some(SettingsPage::Appearance)
         );
-        state.dispatch_settings(SettingsAction::Search("подложки строк списка".into()));
+        state.dispatch_settings(SettingsAction::Search("ПАРСЕР цветов".into()));
+        let model = state.settings_model().unwrap();
+        assert_eq!(model.page, Some(SettingsPage::ColorPreview));
+        assert!(model.matches_color_preview && !model.matches_appearance);
+        state.dispatch_settings(SettingsAction::Search("ПОДЛОЖКИ строк списка".into()));
         let model = state.settings_model().unwrap();
         assert_eq!(model.page, Some(SettingsPage::ColorPreview));
         assert!(model.matches_color_preview && !model.matches_appearance);

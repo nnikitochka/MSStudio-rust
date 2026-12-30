@@ -433,10 +433,10 @@ fn compose_row(
         mode == ComposeMode::Displayed && value.revealed(active, line_start, focused)
     };
     let list_member = cached.as_ref().and_then(|(row, focused)| {
+        let key = row.list?;
         if !super::super::color_preview::group_list_rows(painter.ctx()) {
             return None;
         }
-        let key = row.list?;
         let [value] = row.values() else {
             return None;
         };
