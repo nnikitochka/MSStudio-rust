@@ -727,9 +727,14 @@ fn scripts_share_revision_bound_analysis_links_and_autosave_without_execution() 
         let preview = &model.editor.document.as_ref().unwrap().document;
         assert_eq!(&*preview.text, valid);
         assert!(preview.analysis().is_none());
-        assert!(model.editor.syntax().is_some_and(|s| s.pending
-            && (s.errors > 0 || s.uncertain)
-            && s.first_error.is_none()));
+        // Worker проверял удалённую конструкцию if. При полном замещении
+        // строки её новая ошибка не должна появиться даже на один кадр.
+        assert!(
+            model
+                .editor
+                .syntax()
+                .is_some_and(|s| s.pending && s.errors == 0 && s.first_error.is_none())
+        );
         let Some(SyntaxAnalysis::Script(_, projected)) = preview.highlight_analysis() else {
             panic!("script highlights expected");
         };
