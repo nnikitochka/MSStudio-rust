@@ -1,0 +1,618 @@
+use std::{cmp::Reverse, collections::HashMap, ops::Range};
+
+use crate::{
+    Availability, DefinitionKind, Diagnostic, DiagnosticKind, DiagnosticReason as R, HighlightKind,
+    HoverInfo, MAX_DIAGNOSTICS, MAX_HIGHLIGHTS, Profile, SkriptAnalysis, Symbol, SymbolKind,
+    document::{Block, Document, Row, first_range},
+    lexer::{Token, TokenKind, lex_line, push_highlight},
+    pattern::{MatchBudget, Signature},
+};
+
+const MAX_FOLDS: usize = 4096;
+const MAX_HOVERS: usize = 512;
+// Запас для JSON-экранирования, записей подсветки и остальных результатов.
+const MAX_HOVER_BYTES: usize = 96 * 1024;
+const MAX_HOVER_DOCUMENT_BYTES: usize = 4096;
+
+pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
+    let doc = Document::read(source);
+    let mut budget = MatchBudget::default();
+    let symbols = SymbolIndex::new(&doc.symbols);
+    let mut analysis = SkriptAnalysis {
+        diagnostics: doc.diagnostics.clone(),
+        catalog_is_partial: true,
+        resource_limited: doc.limited,
+        ..SkriptAnalysis::default()
+    };
+    let unreliable: Vec<_> = doc
+        .rows
+        .iter()
+        .filter(|row| !row.structural)
+        .map(|row| row.line.code.start)
+        .collect();
+    for row in &doc.rows {
+        let line = &row.line;
+        if analysis.highlights.len() == MAX_HIGHLIGHTS {
+            analysis.resource_limited = true;
+            break;
+        }
+        let recognized = if row.structural
+            && !line.code.is_empty()
+            && !doc.parent_kind(row).is_some_and(Block::data)
+        {
+            let code_end = if line.section() {
+                line.tokens
+                    .last()
+                    .map_or(line.code.end, |token| token.range.start)
+            } else {
+                line.code.end
+            };
+            let code = source[line.code.start..code_end].trim_end();
+            let endpoints: Vec<_> = line
+                .tokens
+                .iter()
+                .filter(|t| t.range.end <= code_end)
+                .map(|token| token.range.end - line.code.start)
+                .collect();
+            profile.patterns().recognize(
+                code,
+                &endpoints,
+                |kind| statement_kind(kind, row, &doc),
+                &mut budget,
+            )
+        } else {
+            None
+        };
+        let head_range = recognized
+            .as_ref()
+            .map(|matched| line.code.start..line.code.start + matched.head_end);
+        let lexical_kind = recognized
+            .as_ref()
+            .map_or(HighlightKind::Keyword, |matched| {
+                highlight_kind(matched.signature.kind)
+            });
+        let mut arguments = Vec::new();
+        if let Some(matched) = &recognized {
+            for argument in matched.arguments.ranges() {
+                let offset = line.code.start;
+                let range = offset + argument.start..offset + argument.end;
+                let condition = matches!(row.block, Some(Block::If | Block::ElseIf | Block::Loop));
+                if let Some(found) = recognize_expression(
+                    source,
+                    range,
+                    &line.tokens,
+                    profile,
+                    condition,
+                    &mut budget,
+                ) {
+                    arguments.push(found);
+                }
+            }
+        }
+        let mut nested = Vec::new();
+        for token in &line.tokens {
+            for range in &token.interpolations {
+                if let Some(inner) = lex_line(source, range.clone())
+                    && !inner.has_issue()
+                    && let Some(found) = recognize_expression(
+                        source,
+                        inner.code,
+                        &inner.tokens,
+                        profile,
+                        false,
+                        &mut budget,
+                    )
+                {
+                    nested.push(found);
+                }
+            }
+        }
+        lint_line(&mut analysis.diagnostics, source, row, &doc);
+        let scope_start = doc.scope_start(row);
+        let mut tokens = line.tokens.iter().peekable();
+        while let Some(token) = tokens.next() {
+            let value = &source[token.range.clone()];
+            let suffix = tokens.peek().map(|next| &source[next.range.clone()]);
+            let local = symbols.get(token, value, suffix, scope_start);
+            if let Some(symbol) = local {
+                push_hover(
+                    &mut analysis,
+                    HoverInfo {
+                        range: token.range.clone(),
+                        title: symbol.name.clone(),
+                        detail: symbol_detail(symbol.kind).into(),
+                        documentation: String::new(),
+                    },
+                );
+            }
+            if token.kind == TokenKind::Word {
+                let keyword = head_range.as_ref().is_some_and(|head| {
+                    head.start <= token.range.start && head.end >= token.range.end
+                });
+                let structural_keyword = token.range.start == line.code.start
+                    && row
+                        .block
+                        .is_some_and(|block| !matches!(block, Block::Other));
+                let argument_kind = arguments
+                    .iter()
+                    .find(|(range, _)| {
+                        range.start <= token.range.start && token.range.end <= range.end
+                    })
+                    .map(|(_, signature)| highlight_kind(signature.kind));
+                let kind = if local.is_some_and(|s| s.kind == SymbolKind::Function) {
+                    Some(HighlightKind::Function)
+                } else if keyword || structural_keyword {
+                    Some(lexical_kind)
+                } else {
+                    argument_kind
+                };
+                if let Some(kind) = kind {
+                    push_highlight(&mut analysis.highlights, token.range.clone(), kind);
+                }
+            } else {
+                token.highlight(&mut analysis.highlights);
+            }
+            if analysis.selections.len() < MAX_HIGHLIGHTS {
+                analysis.selections.push(token.range.clone());
+            }
+        }
+        if let Some(comment) = line.comment.clone() {
+            push_highlight(&mut analysis.highlights, comment, HighlightKind::Comment);
+        }
+        if let Some((matched, range)) = recognized.zip(head_range) {
+            signature_hover(&mut analysis, range, matched.signature);
+        }
+        for (range, signature) in arguments.into_iter().chain(nested) {
+            signature_hover(&mut analysis, range, signature);
+        }
+        if row.block.is_some() && row.structural && row.end > line.range.end {
+            let next_error = unreliable.partition_point(|&at| at < line.code.start);
+            if unreliable.get(next_error).is_none_or(|&at| at >= row.end) {
+                if analysis.folds.len() == MAX_FOLDS {
+                    analysis.resource_limited = true;
+                } else {
+                    analysis.folds.push(line.code.start..row.end);
+                }
+            }
+        }
+    }
+
+    analysis
+        .diagnostics
+        .sort_unstable_by_key(|d| (d.range.start, d.range.end));
+    analysis.diagnostics.dedup();
+    analysis
+        .folds
+        .sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
+    analysis
+        .hovers
+        .sort_by_key(|h| (h.range.start, h.range.end));
+    let mut prev_end = 0;
+    analysis.hovers.retain(|entry| {
+        if entry.range.start < prev_end {
+            false
+        } else {
+            prev_end = entry.range.end;
+            true
+        }
+    });
+    analysis.resource_limited |= budget.exhausted() || profile.patterns().limited();
+    analysis.symbols = doc.symbols;
+    analysis
+}
+
+fn lint_line(diagnostics: &mut Vec<Diagnostic>, source: &str, row: &Row, doc: &Document) {
+    let line = &row.line;
+    let head = line.head(source);
+    if head.is_empty() || row.continuation {
+        return;
+    }
+    let parent = doc.parent_kind(row);
+    let plain_code = doc.is_confirmed_code(row.parent) && !parent.is_some_and(Block::data);
+    let is_core_effect = [
+        "set",
+        "send",
+        "broadcast",
+        "return",
+        "add",
+        "remove",
+        "give",
+    ]
+    .iter()
+    .any(|keyword| head.eq_ignore_ascii_case(keyword));
+    let is_core_section = ["if", "else", "loop", "while"]
+        .iter()
+        .any(|keyword| head.eq_ignore_ascii_case(keyword));
+    let is_core_structure = row.parent.is_none()
+        && ["on", "command", "function"]
+            .iter()
+            .any(|keyword| head.eq_ignore_ascii_case(keyword));
+
+    // В options, пользовательских секциях и неизвестных расширениях
+    // текст может быть данными. Не переносим туда правила выражений.
+    if plain_code && (is_core_effect || is_core_section) {
+        for token in &line.tokens {
+            if let Some((reason, range)) = token.issue.clone() {
+                // У старых сборок # начинает комментарий даже внутри
+                // кавычек, но при неизвестном диалекте не подтверждаем
+                // ошибку этого случая только лексером.
+                if line.comment.is_some() && token.kind == TokenKind::Quoted {
+                    continue;
+                }
+                report(diagnostics, range, reason);
+                return;
+            }
+        }
+    }
+
+    if line.has_issue() || line.code.is_empty() {
+        return;
+    }
+    let code = &source[line.code.clone()];
+    if code.ends_with('\\') || code.contains("{@") {
+        // Продолжение строки и подстановка могут изменить грамматику.
+        return;
+    }
+    let last = line.tokens.last();
+    if !line.section()
+        && line.tokens.len() > 1
+        && is_core_structure
+        && (head.eq_ignore_ascii_case("on")
+            || head.eq_ignore_ascii_case("command")
+            || last.is_some_and(|t| &source[t.range.clone()] == ")"))
+    {
+        report(
+            diagnostics,
+            line.code.end..line.code.end,
+            R::MissingSectionColon,
+        );
+    }
+    if plain_code {
+        if line.section()
+            && (head.eq_ignore_ascii_case("if")
+                || head.eq_ignore_ascii_case("while")
+                || head.eq_ignore_ascii_case("loop"))
+            && line.tokens.len() == 2
+        {
+            report(diagnostics, first_range(line), R::MissingExpression);
+        } else if head.eq_ignore_ascii_case("set")
+            && line.tokens.len() == 3
+            && line.tokens[1].kind == TokenKind::Variable
+            && last.is_some_and(|t| source[t.range.clone()].eq_ignore_ascii_case("to"))
+        {
+            report(
+                diagnostics,
+                line.code.end..line.code.end,
+                R::MissingExpression,
+            );
+        }
+    }
+}
+
+fn report(diagnostics: &mut Vec<Diagnostic>, range: Range<usize>, reason: R) {
+    if diagnostics.len() < MAX_DIAGNOSTICS {
+        diagnostics.push(Diagnostic {
+            range,
+            kind: DiagnosticKind::Syntax,
+            reason: Some(reason),
+        });
+    }
+}
+
+fn push_hover(analysis: &mut SkriptAnalysis, mut hover: HoverInfo) {
+    if hover.range.is_empty() {
+        return;
+    }
+    if hover.documentation.len() > MAX_HOVER_DOCUMENT_BYTES {
+        let end = hover
+            .documentation
+            .floor_char_boundary(MAX_HOVER_DOCUMENT_BYTES);
+        hover.documentation.truncate(end);
+        analysis.resource_limited = true;
+    }
+    let bytes = hover.title.len() + hover.detail.len() + hover.documentation.len();
+    if analysis.hovers.len() == MAX_HOVERS || analysis.hover_bytes + bytes > MAX_HOVER_BYTES {
+        analysis.resource_limited = true;
+        return;
+    }
+    analysis.hover_bytes += bytes;
+    analysis.hovers.push(hover);
+}
+
+pub(crate) fn symbol_detail(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Function => "Функция текущего скрипта",
+        SymbolKind::Command => "Команда текущего скрипта",
+        SymbolKind::Option => "Параметр текущего скрипта",
+        SymbolKind::LocalVariable => "Локальная переменная",
+    }
+}
+
+struct SymbolIndex<'a>(HashMap<(SymbolKind, &'a str, usize), Vec<&'a Symbol>>);
+
+impl<'a> SymbolIndex<'a> {
+    fn new(symbols: &'a [Symbol]) -> Self {
+        let mut lookup = HashMap::<_, Vec<_>>::new();
+        for symbol in symbols {
+            lookup
+                .entry((symbol.kind, symbol.name.as_str(), symbol.scope.start))
+                .or_default()
+                .push(symbol);
+        }
+        Self(lookup)
+    }
+
+    fn get(
+        &self,
+        token: &Token,
+        value: &str,
+        suffix: Option<&str>,
+        scope_start: Option<usize>,
+    ) -> Option<&'a Symbol> {
+        let (kind, name) = match token.kind {
+            TokenKind::Option => (
+                SymbolKind::Option,
+                value.strip_prefix("{@")?.strip_suffix('}')?,
+            ),
+            TokenKind::Variable if value.starts_with("{_") && !value.contains('%') => {
+                (SymbolKind::LocalVariable, value)
+            }
+            TokenKind::Word if suffix == Some("(") => (SymbolKind::Function, value),
+            _ => return None,
+        };
+        let start = if kind == SymbolKind::LocalVariable {
+            scope_start?
+        } else {
+            0
+        };
+        let matches = self.0.get(&(kind, name, start))?;
+        if kind == SymbolKind::LocalVariable {
+            let end = matches.partition_point(|entry| entry.declaration.start <= token.range.start);
+            matches.get(end.checked_sub(1)?).copied()
+        } else {
+            let [symbol] = matches.as_slice() else {
+                return None;
+            };
+            Some(*symbol)
+        }
+    }
+}
+
+fn recognize_expression<'a>(
+    source: &str,
+    range: Range<usize>,
+    tokens: &[Token],
+    profile: &'a Profile,
+    condition: bool,
+    budget: &mut MatchBudget,
+) -> Option<(Range<usize>, &'a Signature)> {
+    let snippet = source.get(range.clone())?;
+    let text = snippet.trim();
+    if text.is_empty() || text.starts_with(['"', '{']) {
+        return None;
+    }
+    let start = range.start + snippet.len() - snippet.trim_start().len();
+    let end = start + text.len();
+    let endpoints: Vec<_> = tokens
+        .iter()
+        .filter(|t| t.range.start >= start && t.range.end <= end)
+        .map(|t| t.range.end - start)
+        .collect();
+    let matched = profile.patterns().recognize(
+        text,
+        &endpoints,
+        |kind| {
+            matches!(kind, DefinitionKind::Expression | DefinitionKind::Function)
+                || condition && kind == DefinitionKind::Condition
+        },
+        budget,
+    )?;
+    Some((start..start + matched.head_end, matched.signature))
+}
+
+fn highlight_kind(kind: DefinitionKind) -> HighlightKind {
+    match kind {
+        DefinitionKind::Event => HighlightKind::Event,
+        DefinitionKind::Function => HighlightKind::Function,
+        DefinitionKind::Type => HighlightKind::Type,
+        _ => HighlightKind::Keyword,
+    }
+}
+
+fn signature_hover(analysis: &mut SkriptAnalysis, range: Range<usize>, signature: &Signature) {
+    let availability = if signature.metadata.is_some() {
+        "Документация версии"
+    } else if signature.availability == Availability::LiteralRegistration {
+        "Синтаксис из локального каталога"
+    } else {
+        "Возможная форма синтаксиса"
+    };
+    let mut documentation = String::new();
+    if !signature.documentation.is_empty() {
+        documentation.push_str(&signature.documentation);
+        documentation.push_str("\n\n");
+    }
+    documentation.push_str(&signature.pattern);
+    if let Some(metadata) = &signature.metadata {
+        if let Some(value) = &metadata.returns {
+            documentation.push_str("\n\nТип результата: ");
+            documentation.push_str(value);
+        }
+        if !metadata.since.is_empty() {
+            documentation.push_str("\nВерсия появления: ");
+            documentation.push_str(&metadata.since);
+        }
+        for example in &metadata.examples {
+            documentation.push_str("\n\n");
+            documentation.push_str(example);
+        }
+        documentation.push_str("\n\nИсточник: ");
+        documentation.push_str(&metadata.reference);
+    }
+    push_hover(
+        analysis,
+        HoverInfo {
+            range,
+            title: signature.title.to_string(),
+            detail: format!("{} · {availability}", signature.origin),
+            documentation,
+        },
+    );
+}
+
+fn statement_kind(kind: DefinitionKind, row: &Row, doc: &Document) -> bool {
+    if row.parent.is_none() {
+        matches!(kind, DefinitionKind::Event | DefinitionKind::Structure)
+    } else if doc.parent_kind(row) == Some(Block::Command) {
+        kind == DefinitionKind::Section
+    } else if row.line.section() {
+        kind == DefinitionKind::Section
+    } else {
+        matches!(kind, DefinitionKind::Effect | DefinitionKind::Condition)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DiagnosticReason, HighlightKind, Profile};
+
+    use super::analyze;
+
+    #[test]
+    fn unknown_addon_is_not_an_error_and_known_folding_survives() {
+        let text =
+            "on join:\n  fancy third-party syntax arg\n  send \"✅\"\non quit:\n  set {_x} to\n";
+        let result = analyze(text, &Profile::default());
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].reason,
+            Some(DiagnosticReason::MissingExpression)
+        );
+        assert_eq!(result.folds.len(), 2);
+        assert_eq!(result.hover_at(3).unwrap().title, "Вход игрока");
+        assert!(result.highlights.iter().any(|span| {
+            span.kind == HighlightKind::String && &text[span.range.clone()] == "\"✅\""
+        }));
+        assert!(result.catalog_is_partial);
+    }
+
+    #[test]
+    fn exact_addon_expression_has_hover_inside_effect_and_string() {
+        use crate::{CatalogBuilder, CatalogSource, DefinitionKind};
+        let mut builder = CatalogBuilder::default();
+        let origin = CatalogSource::new("Example", "3.2").unwrap();
+        assert!(builder.add_declaration(
+            &origin,
+            DefinitionKind::Expression,
+            "placeholder %string% from %player%",
+            "Placeholder",
+            "Synthetic"
+        ));
+        let profile = Profile::default().with_catalog(builder.finish());
+        let source = "on join:\n  set {_x} to placeholder \"name\" from player\n  send \"next %placeholder \"\"name\"\" from player%\"";
+        let report = analyze(source, &profile);
+        let first = source.find("placeholder").unwrap();
+        let last = source.rfind("placeholder").unwrap();
+        assert!(
+            report
+                .hover_at(first)
+                .unwrap()
+                .detail
+                .contains("Example 3.2")
+        );
+        assert!(
+            report
+                .hover_at(last)
+                .unwrap()
+                .detail
+                .contains("Example 3.2")
+        );
+        assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn exact_documentation_wins_over_portable_label_without_hiding_ambiguity() {
+        use crate::{CatalogBuilder, CatalogSource, DefinitionKind};
+        let primary = CatalogSource::new("Skript", "2.13.2").unwrap();
+        let other_a = CatalogSource::new("ExampleA", "1.0").unwrap();
+        let other_b = CatalogSource::new("ExampleB", "1.0").unwrap();
+        let raw = br#"{
+            "version":{"major":2,"minor":0},
+            "source":{"name":"Skript","version":"2.13.2"},
+            "events":[{"name":"Exact Join","patterns":["join"],"description":"Tagged fixture"}]
+        }"#;
+        let mut builder = CatalogBuilder::default();
+        builder
+            .add_documentation_json(&primary, "fixture", raw)
+            .unwrap();
+        for addon in [&other_a, &other_b] {
+            builder.add_declaration(
+                addon,
+                DefinitionKind::Effect,
+                "paint garden",
+                "Paint",
+                "Synthetic",
+            );
+        }
+        let profile = Profile::default().with_catalog(builder.finish());
+        let source = "on join:\n  paint garden";
+        let result = analyze(source, &profile);
+        assert_eq!(result.hover_at(3).unwrap().title, "Exact Join");
+        assert!(result.hover_at(source.find("paint").unwrap()).is_none());
+        assert!(result.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn large_event_catalog_does_not_halt_simple_event_lookup() {
+        use crate::{CatalogBuilder, CatalogSource, DefinitionKind};
+        let mut builder = CatalogBuilder::default();
+        let addon = CatalogSource::new("Example", "3").unwrap();
+        for index in 0..250 {
+            builder.add_declaration(
+                &addon,
+                DefinitionKind::Event,
+                &format!("example-{index}"),
+                "Example event",
+                "Synthetic",
+            );
+        }
+        let profile = Profile::default().with_catalog(builder.finish());
+        let result = analyze("on join:\n  stop", &profile);
+        assert_eq!(result.hover_at(3).unwrap().title, "Вход игрока");
+        assert!(!result.resource_limited);
+    }
+
+    #[test]
+    fn repeated_docs_cannot_expand_unbounded_response() {
+        use crate::{CatalogBuilder, CatalogSource, DefinitionKind};
+        let mut builder = CatalogBuilder::default();
+        let addon = CatalogSource::new("Example", "3").unwrap();
+        builder.add_declaration(
+            &addon,
+            DefinitionKind::Effect,
+            "paint cobble",
+            "Paint",
+            &"quoted \" ".repeat(55),
+        );
+        let profile = Profile::default().with_catalog(builder.finish());
+        let source = format!("on join:\n{}", "  paint cobble\n".repeat(500));
+        let result = analyze(&source, &profile);
+        assert!(result.resource_limited);
+        assert!(result.hover_bytes <= super::MAX_HOVER_BYTES);
+        assert!(result.hover_at(source.find("paint").unwrap()).is_some());
+        assert_eq!(result.folds.len(), 1);
+    }
+
+    #[test]
+    fn string_borders_do_not_leak_across_lines() {
+        let text = "on join:\n  send \"незавершённое\non quit:\n  stop\n";
+        let result = analyze(text, &Profile::default());
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].reason,
+            Some(DiagnosticReason::UnclosedString)
+        );
+        assert_eq!(result.folds.len(), 1);
+        assert_eq!(&text[result.folds[0].clone()], "on quit:\n  stop");
+    }
+}

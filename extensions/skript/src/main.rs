@@ -1,0 +1,398 @@
+use std::{
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::PathBuf,
+};
+
+use msstudio_extensions::language as wire;
+use msstudio_skript_extension::{
+    CatalogSource, DiagnosticKind, DiagnosticReason as R, HighlightKind as H, Profile, analyze,
+    complete, load_documentation_catalog,
+};
+
+const RELEASE_CATALOGS: &str = match option_env!("MSSTUDIO_SKRIPT_RELEASE_CATALOGS") {
+    Some(embedded) => embedded,
+    None => "[]",
+};
+
+struct CatalogPacks<'a> {
+    directory: PathBuf,
+    index: &'a str,
+}
+
+impl CatalogPacks<'_> {
+    fn profile(
+        &self,
+        primary: &wire::InstalledPlugin,
+        addons: &[wire::InstalledPlugin],
+    ) -> Profile {
+        let sources: Vec<_> = std::iter::once(primary)
+            .chain(addons)
+            .filter_map(|plugin| CatalogSource::new(&plugin.name, &plugin.version))
+            .collect();
+        let (catalog, _selection) =
+            load_documentation_catalog(&self.directory, &sources, self.index);
+        Profile::from_installed(
+            &primary.version,
+            addons
+                .iter()
+                .map(|plugin| (plugin.name.clone(), plugin.version.clone())),
+        )
+        .with_catalog(catalog)
+    }
+}
+
+fn main() -> io::Result<()> {
+    let (input, output) = (io::stdin().lock(), io::stdout().lock());
+    let packages = if RELEASE_CATALOGS == "[]" {
+        None
+    } else {
+        std::env::current_exe().ok().and_then(|path| {
+            path.parent().map(|directory| CatalogPacks {
+                directory: directory.join("skript-catalogs"),
+                index: RELEASE_CATALOGS,
+            })
+        })
+    };
+    serve(
+        BufReader::new(input),
+        BufWriter::new(output),
+        packages.as_ref(),
+    )
+}
+
+fn serve(
+    mut input: impl Read,
+    mut output: impl Write,
+    packages: Option<&CatalogPacks<'_>>,
+) -> io::Result<()> {
+    let mut profile = Profile::default();
+    let mut context = None;
+    while let Some(request) = wire::Request::read_frame(&mut input)? {
+        let identity = request.profile.as_ref().map(|facts| {
+            (
+                facts.primary.name.clone(),
+                facts.primary.version.clone(),
+                facts
+                    .addons
+                    .iter()
+                    .map(|plugin| (plugin.name.clone(), plugin.version.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let key = (request.snapshot.context, identity);
+        if context.as_ref() != Some(&key) {
+            profile = match (packages, request.profile.as_ref(), &key.1) {
+                (Some(packs), Some(facts), _) => packs.profile(&facts.primary, &facts.addons),
+                (_, _, Some((_, version, addons))) => {
+                    Profile::from_installed(version, addons.iter().cloned())
+                }
+                _ => Profile::default(),
+            };
+            context = Some(key);
+        }
+        let reply = wire::Response {
+            api_version: wire::API_VERSION,
+            snapshot: request.snapshot,
+            output: answer(&request, &profile),
+        };
+        reply.write_frame(&mut output, &request)?;
+    }
+    Ok(())
+}
+
+fn answer(request: &wire::Request, profile: &Profile) -> wire::Output {
+    match request.operation {
+        wire::Operation::Analyze => {
+            let result = analyze(&request.source, profile);
+            let coverage = if result.resource_limited {
+                wire::Coverage::ResourceLimit
+            } else if result.catalog_is_partial {
+                wire::Coverage::Partial
+            } else {
+                wire::Coverage::Complete
+            };
+            let hovers = result
+                .hovers()
+                .iter()
+                .filter_map(|hover| {
+                    Some(wire::Hover {
+                        range: wire::Span::from_bytes(hover.range.clone())?,
+                        title: hover.title.clone(),
+                        detail: hover.detail.clone(),
+                        documentation: hover.documentation.clone(),
+                    })
+                })
+                .collect();
+            wire::Output::Analysis(wire::Analysis {
+                coverage,
+                highlights: result
+                    .highlights
+                    .into_iter()
+                    .filter_map(|item| {
+                        Some(wire::Highlight {
+                            range: wire::Span::from_bytes(item.range)?,
+                            role: role(item.kind),
+                        })
+                    })
+                    .collect(),
+                diagnostics: result
+                    .diagnostics
+                    .into_iter()
+                    .filter_map(|item| {
+                        let severity = match item.kind {
+                            DiagnosticKind::Syntax => wire::Severity::Error,
+                            DiagnosticKind::Uncertain => wire::Severity::Warning,
+                            DiagnosticKind::ResourceLimit | DiagnosticKind::Unavailable => {
+                                return None;
+                            }
+                        };
+                        let (code, message) = diagnostic(item.reason?);
+                        Some(wire::Diagnostic {
+                            range: wire::Span::from_bytes(item.range)?,
+                            severity,
+                            code: code.into(),
+                            message: message.into(),
+                        })
+                    })
+                    .collect(),
+                folds: result
+                    .folds
+                    .into_iter()
+                    .filter_map(wire::Span::from_bytes)
+                    .collect(),
+                hovers,
+            })
+        }
+        wire::Operation::Complete { caret } => {
+            let data = complete(&request.source, caret as usize, profile).and_then(|result| {
+                Some(wire::Completion {
+                    range: wire::Span::from_bytes(result.range)?,
+                    prefix: result.prefix,
+                    candidates: result
+                        .candidates
+                        .into_iter()
+                        .map(|candidate| wire::Candidate {
+                            label: candidate.label,
+                            insert: candidate.insert,
+                            detail: candidate.detail,
+                        })
+                        .collect(),
+                })
+            });
+            wire::Output::Completion(data)
+        }
+    }
+}
+
+fn role(value: H) -> wire::HighlightRole {
+    use wire::HighlightRole as W;
+    match value {
+        H::Keyword => W::Keyword,
+        H::String => W::String,
+        H::Number => W::Number,
+        H::Variable => W::Variable,
+        H::Option => W::Option,
+        H::Comment => W::Comment,
+        H::Escape => W::Escape,
+        H::Operator => W::Operator,
+        H::Punctuation => W::Punctuation,
+        H::Function => W::Function,
+        H::Event => W::Event,
+        H::Type => W::Type,
+        H::Text => W::Text,
+    }
+}
+
+fn diagnostic(reason: R) -> (&'static str, &'static str) {
+    match reason {
+        R::MixedIndentation => (
+            "mixed_indent",
+            "Нельзя смешивать пробелы и табуляцию в отступе.",
+        ),
+        R::WrongIndentation => ("indent", "Отступ не соответствует уровню блока."),
+        R::UnexpectedIndentation => ("unexpected_indent", "Для отступа нет открытого блока."),
+        R::MissingSectionColon => (
+            "section_colon",
+            "В конце заголовка блока ожидается двоеточие.",
+        ),
+        R::UnclosedString => ("unclosed_string", "Строка не закрыта кавычкой."),
+        R::UnclosedVariable => (
+            "unclosed_variable",
+            "Ожидается закрывающая фигурная скобка переменной или параметра.",
+        ),
+        R::UnclosedInterpolation => (
+            "unclosed_interpolation",
+            "Подстановка в строке не закрыта знаком процента.",
+        ),
+        R::MissingExpression => ("missing_expression", "Ожидается выражение."),
+        R::UnexpectedElse => (
+            "unexpected_else",
+            "Блок else должен продолжать if или else if на том же уровне.",
+        ),
+        R::UnsupportedSyntax => (
+            "unsupported_syntax",
+            "Не удалось статически подтвердить этот синтаксис.",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use msstudio_extensions::language as wire;
+
+    use super::serve;
+
+    #[test]
+    fn exact_pin_controls_suggestions_even_if_context_number_is_reused() {
+        use sha2::{Digest, Sha256};
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        let sequence = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "msstudio-skript-packs-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _scratch = Scratch(directory.clone());
+        let documented = br#"{
+            "schema":"msstudio.skript.catalog.v1",
+            "source":{"name":"Skript","version":"2.8.3","tag":"fixture-2.8.3","license":"CC0-1.0"},
+            "effects":[{"name":"Paint","patterns":["paint cobblestone"],"description":"Synthetic"}]
+        }"#;
+        let file = "Skript@2.8.3.json";
+        fs::write(directory.join(file), documented).unwrap();
+        use std::fmt::Write as _;
+        let mut sha = String::new();
+        for byte in Sha256::digest(documented) {
+            write!(&mut sha, "{byte:02x}").unwrap();
+        }
+        let manifest = format!(
+            r#"[{{"name":"Skript","version":"2.8.3","file":"{file}","sha256":"{sha}","reference":"Fixture"}}]"#
+        );
+        let packages = super::CatalogPacks {
+            directory,
+            index: &manifest,
+        };
+        let build = |version: &str, request, context| wire::Request {
+            api_version: wire::API_VERSION,
+            snapshot: wire::Snapshot {
+                request,
+                document: 1,
+                context,
+            },
+            source: "on join:\n  paint c".into(),
+            operation: wire::Operation::Complete { caret: 18 },
+            profile: Some(wire::InstalledProfile {
+                primary: wire::InstalledPlugin {
+                    name: "Skript".into(),
+                    version: version.into(),
+                },
+                addons: Vec::new(),
+                complete: true,
+            }),
+        };
+        let first = build("2.8.3", 1, 21);
+        let next = build("2.8.4", 2, 21);
+        let mut bytes = Vec::new();
+        first.write_frame(&mut bytes).unwrap();
+        next.write_frame(&mut bytes).unwrap();
+        let mut output = Vec::new();
+        serve(Cursor::new(bytes), &mut output, Some(&packages)).unwrap();
+        let mut source = Cursor::new(output);
+        let count = |response: wire::Response| {
+            let wire::Output::Completion(Some(list)) = response.output else {
+                panic!("нет результата дополнения");
+            };
+            list.candidates.len()
+        };
+        assert_eq!(
+            count(
+                wire::Response::read_frame(&mut source, &first)
+                    .unwrap()
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                wire::Response::read_frame(&mut source, &next)
+                    .unwrap()
+                    .unwrap()
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn wire_replies_to_two_requests_and_keeps_correlation() {
+        let mut input = Vec::new();
+        let requests = [
+            wire::Request {
+                api_version: wire::API_VERSION,
+                snapshot: wire::Snapshot {
+                    request: 1,
+                    document: 17,
+                    context: 91,
+                },
+                source: "on join:\n  set {_x} to\n".into(),
+                profile: None,
+                operation: wire::Operation::Analyze,
+            },
+            wire::Request {
+                api_version: wire::API_VERSION,
+                snapshot: wire::Snapshot {
+                    request: 2,
+                    document: 18,
+                    context: 91,
+                },
+                source: "on jo".into(),
+                profile: None,
+                operation: wire::Operation::Complete { caret: 5 },
+            },
+        ];
+        for request in &requests {
+            request.write_frame(&mut input).unwrap();
+        }
+        let mut output = Vec::new();
+        serve(Cursor::new(input), &mut output, None).unwrap();
+        let mut frames = Cursor::new(output);
+        let first = wire::Response::read_frame(&mut frames, &requests[0])
+            .unwrap()
+            .unwrap();
+        let wire::Output::Analysis(analysis) = first.output else {
+            panic!("ожидался анализ");
+        };
+        assert_eq!(analysis.diagnostics[0].code, "missing_expression");
+        let second = wire::Response::read_frame(&mut frames, &requests[1])
+            .unwrap()
+            .unwrap();
+        let wire::Output::Completion(Some(completion)) = second.output else {
+            panic!("ожидалось дополнение");
+        };
+        assert!(
+            completion
+                .candidates
+                .iter()
+                .any(|entry| entry.insert == "on join:")
+        );
+        assert!(
+            wire::Response::read_frame(&mut frames, &requests[1])
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "msstudio-skript-extension"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "msstudio-language-skript"
+path = "src/main.rs"
+
+[dependencies]
+msstudio-extensions = { path = "../../crates/extensions" }
+flate2 = "=1.1.11"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = { version = "=0.11.3", default-features = false }
+zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"
+
+[profile.release]
+strip = "symbols"
