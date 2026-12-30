@@ -19,7 +19,7 @@ use std::{
 pub(super) mod native;
 
 pub(super) fn set_animation(ctx: &Context, enabled: bool) {
-    let id = Id::new("minecraft-obfuscated-animation");
+    let id = Id::unique("minecraft-obfuscated-animation");
     ctx.data_mut(|d| {
         if enabled != d.get_temp::<bool>(id).unwrap_or(true) {
             d.insert_temp(id, enabled);
@@ -33,7 +33,7 @@ pub(super) fn frame(painter: &Painter, rect: Rect) -> Option<u64> {
     }
     let ctx = painter.ctx();
     if !ctx
-        .data(|d| d.get_temp::<bool>(Id::new("minecraft-obfuscated-animation")))
+        .data(|d| d.get_temp::<bool>(Id::unique("minecraft-obfuscated-animation")))
         .unwrap_or(true)
         || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
     {
