@@ -925,10 +925,7 @@ mod tests {
         let problems = f.state.model().problems.unwrap().file.unwrap();
         assert_eq!(problems.rows.len(), 1);
         assert!(problems.rows[0].warning);
-        assert_eq!(
-            problems.rows[0].message,
-            crate::localization::Key::HoconEmptyInclude
-        );
+        assert!(problems.rows[0].message == crate::localization::Key::HoconEmptyInclude);
         assert_eq!(problems.rows[0].line, 1);
         assert_ne!(f.state.dispatch(problems.rows[0].action), Effect::None);
         let origin = "include \"defaults.conf\"\n";
