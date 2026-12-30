@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use crate::{
     DiagnosticReason, Highlight, HighlightKind, MAX_HIGHLIGHTS, MAX_LEVEL, MAX_LINE_BYTES,
+    profile::LineDialect,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,7 +109,7 @@ impl Line {
     }
 }
 
-pub(crate) fn lex_line(source: &str, range: Range<usize>) -> Option<Line> {
+pub(crate) fn lex_line(source: &str, range: Range<usize>, dialect: LineDialect) -> Option<Line> {
     if range.len() > MAX_LINE_BYTES {
         return None;
     }
@@ -124,8 +125,8 @@ pub(crate) fn lex_line(source: &str, range: Range<usize>) -> Option<Line> {
         start += 1;
     }
     let indent = range.start + bom..start;
-    let comment =
-        comment_start(&bytes[start..range.end]).map(|relative| start + relative..range.end);
+    let comment = comment_start(&bytes[start..range.end], dialect)
+        .map(|relative| start + relative..range.end);
     let code_end = comment.as_ref().map_or(range.end, |comment| comment.start);
     let code_end = start + source[start..code_end].trim_end_matches([' ', '\t']).len();
     let code = start..code_end;
@@ -154,7 +155,7 @@ pub(crate) fn lex_line(source: &str, range: Range<usize>) -> Option<Line> {
                 } else {
                     Mode::Variable
                 };
-                let parsed = compound(bounded, cursor, mode)?;
+                let parsed = compound(bounded, cursor, mode, dialect)?;
                 cursor = parsed.end;
                 issue = parsed.issue;
                 escapes = parsed.escapes;
@@ -228,9 +229,12 @@ pub(crate) fn lex_line(source: &str, range: Range<usize>) -> Option<Line> {
 
 /// Skript Config/Node разделяет комментарии до разбора строковых выражений.
 /// В коде два `#` означают буквальный символ; в начале строки это комментарий.
-fn comment_start(bytes: &[u8]) -> Option<usize> {
+fn comment_start(bytes: &[u8], dialect: LineDialect) -> Option<usize> {
     if bytes.first() == Some(&b'#') {
         return Some(0);
+    }
+    if dialect == LineDialect::QuotedHash {
+        return modern_comment_start(bytes);
     }
     let mut at = 0;
     while at < bytes.len() {
@@ -242,6 +246,42 @@ fn comment_start(bytes: &[u8]) -> Option<usize> {
         } else {
             at += 1;
         }
+    }
+    None
+}
+
+fn modern_comment_start(bytes: &[u8]) -> Option<usize> {
+    // Node.splitLine в 2.9.1+ последовательно обрабатывает %, " и #;
+    // внутри строки # остаётся настоящим символом, а ## не сворачивается.
+    let mut quoted = false;
+    let mut previous = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if matches!(c, b'%' | b'"' | b'#')
+            && !(c == b'#' && quoted)
+            && bytes.get(at + 1) == Some(&c)
+        {
+            at += 2;
+            continue;
+        }
+        match c {
+            b'"' => quoted = !quoted,
+            b'%' => {
+                if quoted {
+                    previous = true;
+                    quoted = false;
+                } else {
+                    quoted = previous;
+                    if !quoted {
+                        previous = false;
+                    }
+                }
+            }
+            b'#' if !quoted => return Some(at),
+            _ => {}
+        }
+        at += 1;
     }
     None
 }
@@ -276,7 +316,7 @@ struct Compound {
     interpolations: Box<[Range<usize>]>,
 }
 
-fn compound(source: &str, start: usize, first: Mode) -> Option<Compound> {
+fn compound(source: &str, start: usize, first: Mode, dialect: LineDialect) -> Option<Compound> {
     let bytes = source.as_bytes();
     let mut stack = Vec::new();
     stack.push((first, start));
@@ -303,7 +343,10 @@ fn compound(source: &str, start: usize, first: Mode) -> Option<Compound> {
             continue;
         }
         let escape = match mode {
-            Mode::String => matches!(c, b'"' | b'%' | b'#') && Some(c) == next,
+            Mode::String => {
+                (matches!(c, b'"' | b'%') || c == b'#' && dialect == LineDialect::Legacy)
+                    && Some(c) == next
+            }
             Mode::Variable => matches!(c, b'%' | b'#') && Some(c) == next,
             Mode::Option | Mode::Interpolation => c == b'#' && Some(c) == next,
         };
@@ -351,11 +394,12 @@ fn compound(source: &str, start: usize, first: Mode) -> Option<Compound> {
 #[cfg(test)]
 mod tests {
     use super::{TokenKind, lex_line, physical_lines};
+    use crate::profile::LineDialect;
 
     #[test]
     fn skript_escapes_are_not_json_escapes() {
         let s = "send \"%% {сырой текст} ## % {home::%player%} % \"\"цитата\"\"\" # хвост";
-        let line = lex_line(s, 0..s.len()).unwrap();
+        let line = lex_line(s, 0..s.len(), LineDialect::Legacy).unwrap();
         assert_eq!(&s[line.comment.unwrap()], "# хвост");
         let body = &line.tokens[1];
         assert_eq!(body.kind, TokenKind::Quoted);
@@ -372,16 +416,25 @@ mod tests {
     #[test]
     fn escaped_hash_is_code_and_single_hash_starts_comment_even_in_quote() {
         let s = "send \"## # это комментарий";
-        let line = lex_line(s, 0..s.len()).unwrap();
+        let line = lex_line(s, 0..s.len(), LineDialect::Legacy).unwrap();
         assert_eq!(&s[line.comment.unwrap()], "# это комментарий");
         assert_eq!(line.tokens[1].issue.as_ref().unwrap().1, 5..6);
+    }
+
+    #[test]
+    fn modern_hash_inside_quoted_text_is_not_escaped_or_comment() {
+        let s = "send \"example#method ## hex\" # trailing";
+        let line = lex_line(s, 0..s.len(), LineDialect::QuotedHash).unwrap();
+        assert_eq!(&s[line.comment.unwrap()], "# trailing");
+        assert!(line.tokens[1].issue.is_none());
+        assert!(line.tokens[1].escapes.is_empty());
     }
 
     #[test]
     fn byte_offsets_cover_bom_crlf_and_emoji() {
         let s = "\u{feff}on join:\r\n\tset {_🌲} to 42\r";
         let lines: Vec<_> = physical_lines(s)
-            .map(|range| lex_line(s, range).unwrap())
+            .map(|range| lex_line(s, range, LineDialect::Legacy).unwrap())
             .collect();
         assert_eq!(&s[lines[0].code.clone()], "on join:");
         assert_eq!(&s[lines[1].tokens[1].range.clone()], "{_🌲}");

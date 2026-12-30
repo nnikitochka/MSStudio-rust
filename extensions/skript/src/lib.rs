@@ -11,9 +11,10 @@ mod semantic;
 use std::ops::Range;
 
 pub use catalog::{
-    ArchiveReport, Availability, Catalog, CatalogBuilder, CatalogDocumentation, CatalogSource,
-    ClassOutcome, Definition, DefinitionKind, DocumentationError, DocumentationPatternSource,
-    DocumentationReport, DocumentationSelection, load_documentation_catalog,
+    ArchiveReport, Availability, Catalog, CatalogBuilder, CatalogDocumentation, CatalogLineDialect,
+    CatalogSource, ClassOutcome, Definition, DefinitionKind, DocumentationError,
+    DocumentationPatternSource, DocumentationReport, DocumentationSelection,
+    load_documentation_catalog,
 };
 pub use completion::{Candidate, Completion, complete};
 pub use profile::Profile;

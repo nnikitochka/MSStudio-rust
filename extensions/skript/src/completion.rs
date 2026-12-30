@@ -40,7 +40,7 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
     if !source.is_char_boundary(caret) {
         return None;
     }
-    let doc = Document::read(source);
+    let doc = Document::read(source, profile.line_dialect());
     if doc.limited {
         return None;
     }
@@ -81,7 +81,7 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
             .filter(|arg| arg.start <= caret && caret <= arg.end)
             .min_by_key(|arg| arg.len());
         if let Some(interpolation) = interpolation {
-            let inner = lex_line(source, interpolation.clone())?;
+            let inner = lex_line(source, interpolation.clone(), profile.line_dialect())?;
             if let Some(part) = inner
                 .tokens
                 .iter()
@@ -214,7 +214,7 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
                 && other.parent == row.parent
                 && !other.line.code.is_empty()
         })
-        .is_some_and(|other| matches!(other.block, Some(Block::If | Block::ElseIf)));
+        .is_some_and(|other| matches!(other.block, Some(Block::If | Block::ElseIf | Block::Then)));
     for signature in profile.patterns().signatures() {
         let kind = signature.kind;
         if !accepts(context, kind)

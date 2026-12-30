@@ -1,10 +1,17 @@
 use std::sync::{Arc, OnceLock};
 
-use crate::{Catalog, pattern::PatternIndex};
+use crate::{Catalog, CatalogLineDialect, pattern::PatternIndex};
 
 const MAX_ADDONS: usize = 512;
 const MAX_IDENTITY_BYTES: usize = 256;
 
+/// Граница двух подтверждённых семейств Node.splitLine.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LineDialect {
+    Legacy,
+    #[default]
+    QuotedHash,
+}
 /// Снимок версий и статически подтверждённых регистраций одной сборки.
 /// Даже известная версия не гарантирует полный набор runtime-регистраций.
 #[derive(Clone, Debug, Default)]
@@ -52,6 +59,13 @@ impl Profile {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    pub(crate) fn line_dialect(&self) -> LineDialect {
+        match self.catalog.line_dialect() {
+            Some(CatalogLineDialect::LegacyHash) => LineDialect::Legacy,
+            Some(CatalogLineDialect::QuotedHash) | None => LineDialect::QuotedHash,
+        }
     }
 
     pub(crate) fn patterns(&self) -> &PatternIndex {

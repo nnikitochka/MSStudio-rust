@@ -4,6 +4,7 @@ use crate::{
     Diagnostic, DiagnosticKind, DiagnosticReason as R, MAX_DIAGNOSTICS, MAX_LEVEL, MAX_LINES,
     MAX_SOURCE_BYTES, Symbol, SymbolKind,
     lexer::{Line, Token, TokenKind, lex_line, physical_lines},
+    profile::LineDialect,
 };
 
 const MAX_TOKENS: usize = 32_768;
@@ -21,6 +22,7 @@ pub(crate) enum Block {
     Aliases,
     If,
     ElseIf,
+    Then,
     Else,
     Loop,
     Other,
@@ -39,6 +41,7 @@ impl Block {
                 | Self::Trigger
                 | Self::If
                 | Self::ElseIf
+                | Self::Then
                 | Self::Else
                 | Self::Loop
         )
@@ -64,7 +67,7 @@ pub(crate) struct Document {
 }
 
 impl Document {
-    pub fn read(source: &str) -> Self {
+    pub fn read(source: &str, dialect: LineDialect) -> Self {
         let mut doc = Self::default();
         if source.len() > MAX_SOURCE_BYTES {
             doc.limited = true;
@@ -75,12 +78,37 @@ impl Document {
         let mut indentation = None;
         let mut last_child = [None; MAX_LEVEL + 1];
         let mut continued = false;
+        let mut block_comment = false;
         for range in physical_lines(source) {
             if doc.rows.len() == MAX_LINES || tokens >= MAX_TOKENS {
                 doc.limited = true;
                 break;
             }
-            let Some(line) = lex_line(source, range) else {
+            let marker =
+                dialect == LineDialect::QuotedHash && source[range.clone()].trim() == "###";
+            if marker || block_comment {
+                if marker {
+                    block_comment = !block_comment;
+                }
+                let parent = active.last().copied();
+                let end = range.end;
+                doc.rows.push(Row {
+                    line: Line {
+                        indent: range.start..range.start,
+                        code: range.start..range.start,
+                        comment: Some(range.clone()),
+                        tokens: Vec::new(),
+                        range,
+                    },
+                    parent,
+                    block: None,
+                    end,
+                    structural: true,
+                    continuation: false,
+                });
+                continue;
+            }
+            let Some(line) = lex_line(source, range, dialect) else {
                 doc.limited = true;
                 break;
             };
@@ -175,7 +203,8 @@ impl Document {
             } else {
                 let predecessor = last_child[depth].and_then(|i: usize| doc.rows.get(i));
                 let follows_if = predecessor.is_some_and(|r| {
-                    r.parent == parent && matches!(r.block, Some(Block::If | Block::ElseIf))
+                    r.parent == parent
+                        && matches!(r.block, Some(Block::If | Block::ElseIf | Block::Then))
                 });
                 if matches!(block, Some(Block::Else | Block::ElseIf))
                     && !follows_if
@@ -248,7 +277,7 @@ impl Document {
             .iter()
             .rev()
             .find(|row| !row.line.code.is_empty())
-            .map_or(self.rows[ancestor].line.code.end, |row| row.line.code.end)
+            .map_or(self.rows[ancestor].line.range.end, |row| row.line.range.end)
     }
 
     fn report(&mut self, range: Range<usize>, reason: R) {
@@ -459,6 +488,8 @@ fn block_kind(source: &str, line: &Line, parent: Option<usize>, rows: &[Row]) ->
         Block::Trigger
     } else if head.eq_ignore_ascii_case("if") {
         Block::If
+    } else if head.eq_ignore_ascii_case("then") && line.tokens.len() == 2 {
+        Block::Then
     } else if head.eq_ignore_ascii_case("else") {
         if line
             .tokens
@@ -481,12 +512,13 @@ mod tests {
     use crate::{DiagnosticReason, SymbolKind};
 
     use super::Document;
+    use crate::profile::LineDialect;
 
     #[test]
     fn sibling_roots_have_independent_indent_and_recover_after_error() {
         let source =
             "on join:\n\tif true:\n\t \tsend \"broken indent\"\n\t\tstop\non quit:\n  stop\n";
-        let doc = Document::read(source);
+        let doc = Document::read(source, LineDialect::QuotedHash);
         assert_eq!(doc.diagnostics.len(), 1);
         assert_eq!(
             doc.diagnostics[0].reason,
@@ -501,7 +533,7 @@ mod tests {
     #[test]
     fn ambiguous_logical_line_is_not_an_indentation_error() {
         let source = "on join:\n  send \"first\" \\\n     and \"second\"\n  stop\non quit:\n  stop";
-        let doc = Document::read(source);
+        let doc = Document::read(source, LineDialect::QuotedHash);
         assert!(doc.diagnostics.is_empty());
         assert!(doc.rows[2].continuation);
         assert!(doc.rows[5].structural);
@@ -510,7 +542,7 @@ mod tests {
     #[test]
     fn local_declarations_are_scoped_and_dynamic_names_are_not_invented() {
         let source = "options:\n  title: hello\nfunction greet(who: player):\n  set {_message} to \"hello\"\n  set {_dynamic::%{_who}%} to 42\non join:\n  stop\n";
-        let doc = Document::read(source);
+        let doc = Document::read(source, LineDialect::QuotedHash);
         assert!(doc.diagnostics.is_empty());
         assert_eq!(
             doc.symbols

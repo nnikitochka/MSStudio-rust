@@ -59,6 +59,7 @@ pub(crate) struct Signature {
     pub availability: Availability,
     pub metadata: Option<Arc<CatalogDocumentation>>,
     pub templates: Vec<Template>,
+    receiver_words: Vec<String>,
     program: Vec<Op>,
     start: usize,
 }
@@ -67,12 +68,13 @@ pub(crate) struct Signature {
 pub(crate) struct PatternIndex {
     patterns: Vec<Signature>,
     first_words: BTreeMap<String, Vec<usize>>,
+    receiver_words: BTreeMap<String, Vec<usize>>,
     limited: bool,
 }
 
 pub(crate) struct Match<'a> {
     pub signature: &'a Signature,
-    pub head_end: usize,
+    pub head: Range<usize>,
     pub arguments: Arguments,
 }
 
@@ -179,6 +181,12 @@ impl PatternIndex {
                 entries.push(ordinal);
             }
         }
+        for key in &signature.receiver_words {
+            self.receiver_words
+                .entry(key.clone())
+                .or_default()
+                .push(ordinal);
+        }
         self.patterns.push(signature);
     }
 
@@ -197,19 +205,43 @@ impl PatternIndex {
         permitted: impl Fn(DefinitionKind) -> bool,
         budget: &mut MatchBudget,
     ) -> Option<Match<'a>> {
-        let (first, pair) = first_keys(text)?;
-        let entries = [pair, Some(first)];
+        let keys = first_keys(text);
+        let mut initial = Vec::new();
+        if let Some((first, pair)) = &keys {
+            initial.extend(
+                [Some(first), pair.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|key| self.first_words.get(key))
+                    .flatten()
+                    .copied(),
+            );
+        }
+        // В Skript конструкции вида "%объект% has permission" и
+        // "%объект%'s name" начинаются не с ключевого слова.
+        // Индексируем первый буквальный фрагмент после получателя.
+        let mut receiver_keys = HashSet::new();
+        for word in text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .filter(|word| !word.is_empty())
+            .take(32)
+        {
+            if receiver_keys.insert(word.to_ascii_lowercase()) {
+                initial.extend(
+                    self.receiver_words
+                        .get(&word.to_ascii_lowercase())
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+        }
         let mut considered = 0;
         let mut seen = HashSet::new();
         let interruption = budget.interruptions;
-        let mut best: Option<(usize, usize, Arguments, &Signature)> = None;
+        let mut best: Option<(usize, (usize, usize), Arguments, &Signature)> = None;
         let mut ambiguous = false;
-        for &ordinal in entries
-            .iter()
-            .flatten()
-            .filter_map(|key| self.first_words.get(key))
-            .flatten()
-        {
+        for ordinal in initial {
             if budget.remaining == 0 {
                 return None;
             }
@@ -222,8 +254,7 @@ impl PatternIndex {
                 budget.interrupt();
                 return None;
             }
-            let Some((score, head_end, arguments)) = signature.matches(text, endpoints, budget)
-            else {
+            let Some((score, head, arguments)) = signature.matches(text, endpoints, budget) else {
                 continue;
             };
             let confidence = if signature.availability == Availability::LiteralRegistration {
@@ -241,7 +272,7 @@ impl PatternIndex {
                 }
                 Some((previous, _, _, _)) if previous > score => {}
                 _ => {
-                    best = Some((score, head_end, arguments, signature));
+                    best = Some((score, head, arguments, signature));
                     ambiguous = false;
                 }
             }
@@ -249,10 +280,10 @@ impl PatternIndex {
         if ambiguous || budget.interruptions != interruption {
             return None;
         }
-        let (_, head_end, arguments, signature) = best?;
-        (head_end != 0).then_some(Match {
+        let (_, (start, end), arguments, signature) = best?;
+        (start < end).then_some(Match {
             signature,
-            head_end,
+            head: start..end,
             arguments,
         })
     }
@@ -260,6 +291,13 @@ impl PatternIndex {
 
 impl Signature {
     pub fn source_description(&self) -> &'static str {
+        if self
+            .metadata
+            .as_ref()
+            .is_some_and(|value| value.source_revision_only)
+        {
+            return "Исходная ревизия";
+        }
         match self.metadata.as_ref().map(|value| value.pattern_source) {
             Some(DocumentationPatternSource::CleanedExport) => "Документация версии",
             Some(DocumentationPatternSource::ReleaseSnapshot) => "Исходники релиза",
@@ -293,7 +331,8 @@ impl Signature {
         let mut program = vec![Op::Finish];
         let start = emit(&expr, 0, &mut program)?;
         let templates = templates(&program, start);
-        (!templates.is_empty()).then_some(Self {
+        let receiver_words = receiver_words(&program, start);
+        (!templates.is_empty() || !receiver_words.is_empty()).then_some(Self {
             kind,
             title,
             pattern,
@@ -302,6 +341,7 @@ impl Signature {
             availability,
             metadata,
             templates,
+            receiver_words,
             program,
             start,
         })
@@ -312,13 +352,14 @@ impl Signature {
         source: &str,
         endpoints: &[usize],
         budget: &mut MatchBudget,
-    ) -> Option<(usize, usize, Arguments)> {
+    ) -> Option<(usize, (usize, usize), Arguments)> {
         #[derive(Clone, Copy)]
         struct State {
             ip: usize,
             at: usize,
             score: usize,
-            head_end: Option<usize>,
+            head: Option<(usize, usize)>,
+            sealed: bool,
             arguments: Arguments,
         }
 
@@ -326,7 +367,8 @@ impl Signature {
             ip: self.start,
             at: 0,
             score: 0,
-            head_end: None,
+            head: None,
+            sealed: false,
             arguments: Arguments::default(),
         }];
         let mut seen: BTreeMap<(usize, usize), usize> = BTreeMap::new();
@@ -351,9 +393,9 @@ impl Signature {
             match &self.program[state.ip] {
                 Op::Finish => {
                     if remain.trim_ascii().is_empty() {
-                        let head = state.head_end.unwrap_or(state.at);
-                        let head = source[..head].trim_end().len();
-                        best = best.max(Some((state.score, head, state.arguments)));
+                        if let Some(head) = state.head {
+                            best = best.max(Some((state.score, head, state.arguments)));
+                        }
                     }
                 }
                 Op::Split { first, second } => {
@@ -375,6 +417,14 @@ impl Signature {
                             ip: *next,
                             at: state.at + text.len(),
                             score: state.score + text.len(),
+                            head: if state.sealed {
+                                state.head
+                            } else {
+                                Some((
+                                    state.head.map_or(state.at, |value| value.0),
+                                    state.at + text.len(),
+                                ))
+                            },
                             ..state
                         });
                     }
@@ -403,7 +453,7 @@ impl Signature {
                             pending.push(State {
                                 ip: *next,
                                 at: end,
-                                head_end: Some(state.head_end.unwrap_or(state.at)),
+                                sealed: state.sealed || state.head.is_some(),
                                 arguments: state.arguments.append(state.at..end),
                                 ..state
                             });
@@ -437,6 +487,39 @@ fn first_keys(text: &str) -> Option<(String, Option<String>)> {
         .flatten()
         .map(|word| format!("{first} {}", word.to_ascii_lowercase()));
     Some((first, second))
+}
+
+fn receiver_words(program: &[Op], start: usize) -> Vec<String> {
+    let mut pending = vec![(start, false)];
+    let mut seen = HashSet::new();
+    let mut anchors = Vec::new();
+    while let Some((at, after_hole)) = pending.pop() {
+        if !seen.insert((at, after_hole)) {
+            continue;
+        }
+        match &program[at] {
+            Op::Split { first, second } => {
+                pending.push((*first, after_hole));
+                pending.push((*second, after_hole));
+            }
+            Op::Space { next } => pending.push((*next, after_hole)),
+            Op::Hole { next, .. } => pending.push((*next, true)),
+            Op::Exact { text, next } if after_hole => {
+                // "'" может быть отдельным литералом перед опциональным
+                // s и словом свойства; не использовать знак как индекс.
+                let word = text.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+                if let Some(word) = first_word(word).filter(|word| word.len() > 1) {
+                    anchors.push(word.to_ascii_lowercase());
+                } else {
+                    pending.push((*next, true));
+                }
+            }
+            Op::Exact { .. } | Op::Finish | Op::Opaque => {}
+        }
+    }
+    anchors.sort_unstable();
+    anchors.dedup();
+    anchors
 }
 
 fn accepts(slot: Slot, text: &str) -> bool {
@@ -825,7 +908,7 @@ mod tests {
                 head,
                 args.ranges().collect::<Vec<_>>()
             )),
-            Some((6, 4, vec![5..13, 17..21])),
+            Some((6, (0, 4), vec![5..13, 17..21])),
         );
         assert!(
             p.matches("tellno \"a\"", &[6, 10], &mut MatchBudget::default())

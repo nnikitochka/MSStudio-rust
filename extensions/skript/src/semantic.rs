@@ -15,7 +15,7 @@ const MAX_HOVER_BYTES: usize = 96 * 1024;
 const MAX_HOVER_DOCUMENT_BYTES: usize = 4096;
 
 pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
-    let doc = Document::read(source);
+    let doc = Document::read(source, profile.line_dialect());
     let mut budget = MatchBudget::default();
     let symbols = SymbolIndex::new(&doc.symbols);
     let mut analysis = SkriptAnalysis {
@@ -48,12 +48,7 @@ pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
                 line.code.end
             };
             let code = source[line.code.start..code_end].trim_end();
-            let endpoints: Vec<_> = line
-                .tokens
-                .iter()
-                .filter(|t| t.range.end <= code_end)
-                .map(|token| token.range.end - line.code.start)
-                .collect();
+            let endpoints = expression_endpoints(source, &line.tokens, line.code.start..code_end);
             profile.patterns().recognize(
                 code,
                 &endpoints,
@@ -63,9 +58,9 @@ pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
         } else {
             None
         };
-        let head_range = recognized
-            .as_ref()
-            .map(|matched| line.code.start..line.code.start + matched.head_end);
+        let head_range = recognized.as_ref().map(|matched| {
+            line.code.start + matched.head.start..line.code.start + matched.head.end
+        });
         let lexical_kind = recognized
             .as_ref()
             .map_or(HighlightKind::Keyword, |matched| {
@@ -92,7 +87,7 @@ pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
         let mut nested = Vec::new();
         for token in &line.tokens {
             for range in &token.interpolations {
-                if let Some(inner) = lex_line(source, range.clone())
+                if let Some(inner) = lex_line(source, range.clone(), profile.line_dialect())
                     && !inner.has_issue()
                     && let Some(found) = recognize_expression(
                         source,
@@ -171,7 +166,9 @@ pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
                 if analysis.folds.len() == MAX_FOLDS {
                     analysis.resource_limited = true;
                 } else {
-                    analysis.folds.push(line.code.start..row.end);
+                    // Сворачивается тело, а не заголовок; начало у LF/CRLF
+                    // сохраняет номер строки и весь текст заголовка.
+                    analysis.folds.push(line.range.end..row.end);
                 }
             }
         }
@@ -269,9 +266,7 @@ fn lint_line(diagnostics: &mut Vec<Diagnostic>, source: &str, row: &Row, doc: &D
     }
     if plain_code {
         if line.section()
-            && (head.eq_ignore_ascii_case("if")
-                || head.eq_ignore_ascii_case("while")
-                || head.eq_ignore_ascii_case("loop"))
+            && (head.eq_ignore_ascii_case("while") || head.eq_ignore_ascii_case("loop"))
             && line.tokens.len() == 2
         {
             report(diagnostics, first_range(line), R::MissingExpression);
@@ -388,16 +383,12 @@ fn recognize_expression<'a>(
 ) -> Option<(Range<usize>, &'a Signature)> {
     let snippet = source.get(range.clone())?;
     let text = snippet.trim();
-    if text.is_empty() || text.starts_with(['"', '{']) {
+    if text.is_empty() {
         return None;
     }
     let start = range.start + snippet.len() - snippet.trim_start().len();
     let end = start + text.len();
-    let endpoints: Vec<_> = tokens
-        .iter()
-        .filter(|t| t.range.start >= start && t.range.end <= end)
-        .map(|t| t.range.end - start)
-        .collect();
+    let endpoints = expression_endpoints(source, tokens, start..end);
     let matched = profile.patterns().recognize(
         text,
         &endpoints,
@@ -407,7 +398,31 @@ fn recognize_expression<'a>(
         },
         budget,
     )?;
-    Some((start..start + matched.head_end, matched.signature))
+    Some((
+        start + matched.head.start..start + matched.head.end,
+        matched.signature,
+    ))
+}
+
+fn expression_endpoints(source: &str, tokens: &[Token], window: Range<usize>) -> Vec<usize> {
+    let mut endpoints = Vec::new();
+    for token in tokens
+        .iter()
+        .filter(|t| t.range.start >= window.start && t.range.end <= window.end)
+    {
+        if token.kind == TokenKind::Word {
+            let text = &source[token.range.clone()];
+            // Граница получателя в "player's name": апостроф не
+            // выделяется лексером в отдельный токен обычного текста.
+            for (relative, _) in text.match_indices('\'') {
+                if relative > 0 {
+                    endpoints.push(token.range.start + relative - window.start);
+                }
+            }
+        }
+        endpoints.push(token.range.end - window.start);
+    }
+    endpoints
 }
 
 fn highlight_kind(kind: DefinitionKind) -> HighlightKind {
@@ -605,6 +620,66 @@ mod tests {
     }
 
     #[test]
+    fn known_conditions_and_properties_after_receiver_have_precise_hovers() {
+        use crate::{CatalogBuilder, CatalogSource, DefinitionKind};
+        let mut builder = CatalogBuilder::default();
+        let source = CatalogSource::new("Example", "3").unwrap();
+        builder.add_declaration(
+            &source,
+            DefinitionKind::Condition,
+            "%players% (has|have) permission %strings%",
+            "Permission",
+            "Synthetic",
+        );
+        builder.add_declaration(
+            &source,
+            DefinitionKind::Expression,
+            "%players%'[s] display name",
+            "Display name",
+            "Synthetic",
+        );
+        let text = "on join:\n  if player has permission \"sample\":\n    set {_name} to player's display name";
+        let result = analyze(text, &Profile::default().with_catalog(builder.finish()));
+        let condition = result
+            .hover_at(text.find("has permission").unwrap())
+            .unwrap();
+        assert_eq!(&text[condition.range.clone()], "has permission");
+        assert_eq!(condition.title, "Permission");
+        let property = result.hover_at(text.find("display name").unwrap()).unwrap();
+        assert_eq!(property.title, "Display name");
+        assert!(result.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn multiline_conditions_and_blocks_do_not_cascade_errors() {
+        let text = "on join:\n  if:\n    player has permission \"sample\"\n  then:\n    send \"ok\"\n  else:\n    stop\n  ###\n  if method \"a#b\" exists:\n  mixed block comment\n  ###\n  if method \"a#b\" exists:\n    stop";
+        let result = analyze(text, &Profile::default());
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(result.highlights.iter().any(|entry| {
+            entry.kind == HighlightKind::Comment
+                && text[entry.range.clone()].contains("mixed block comment")
+        }));
+    }
+
+    #[test]
+    fn folds_preserve_parent_and_child_headers_and_hide_body_comments() {
+        let source = "command /sample: # команда\r\n  trigger: # объяснение\r\n    if true:\r\n      stop # тело\r\non quit:\r\n  stop\r\n";
+        let result = analyze(source, &Profile::default());
+        let folded = &result.folds;
+        assert_eq!(folded.len(), 4);
+        assert_eq!(
+            &source[folded[0].clone()],
+            "\r\n  trigger: # объяснение\r\n    if true:\r\n      stop # тело"
+        );
+        assert_eq!(
+            &source[folded[1].clone()],
+            "\r\n    if true:\r\n      stop # тело"
+        );
+        assert_eq!(&source[folded[2].clone()], "\r\n      stop # тело");
+        assert_eq!(&source[folded[3].clone()], "\r\n  stop");
+    }
+
+    #[test]
     fn string_borders_do_not_leak_across_lines() {
         let text = "on join:\n  send \"незавершённое\non quit:\n  stop\n";
         let result = analyze(text, &Profile::default());
@@ -614,6 +689,6 @@ mod tests {
             Some(DiagnosticReason::UnclosedString)
         );
         assert_eq!(result.folds.len(), 1);
-        assert_eq!(&text[result.folds[0].clone()], "on quit:\n  stop");
+        assert_eq!(&text[result.folds[0].clone()], "\n  stop");
     }
 }
