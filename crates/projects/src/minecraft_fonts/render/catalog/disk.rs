@@ -306,7 +306,7 @@ fn encode(entry: Entry) -> [u8; 12] {
     record
 }
 
-fn decode(record: &[u8], bucket: i32, ink_size: usize) -> Option<Entry> {
+fn decode(record: &[u8], bucket: i32, extent: [usize; 2], ink_size: usize) -> Option<Entry> {
     let entry = Entry {
         start: u32::from_le_bytes(record[..4].try_into().ok()?),
         width: record[4],
@@ -322,6 +322,8 @@ fn decode(record: &[u8], bucket: i32, ink_size: usize) -> Option<Entry> {
     };
     (entry.width <= 64
         && entry.height <= 64
+        && usize::from(entry.width) <= extent[0]
+        && usize::from(entry.height) <= extent[1]
         && (entry.width == 0) == (entry.height == 0)
         && (-64..=64).contains(&entry.ascent)
         && (0..=2).contains(&entry.bold_offset)
@@ -352,11 +354,16 @@ pub(super) struct DiskCatalog {
 
 type RecordSelection = (Key, usize, Entry, [u8; 16]);
 impl DiskCatalog {
-    pub(super) fn sample(&self, indices: Vec<(Key, usize)>, budget: usize) -> Option<Selection> {
+    pub(super) fn sample(
+        &self,
+        indices: Vec<(Key, usize)>,
+        budget: usize,
+        groups: &BTreeMap<i32, Bucket>,
+    ) -> Option<Selection> {
         if self.invalid.load(Ordering::Acquire) {
             return None;
         }
-        let result = self.read_samples(indices, budget);
+        let result = self.read_samples(indices, budget, groups);
         // Budget rejection is not corruption of the file. Only I/O and
         // validation errors invalidate the persistent generation.
         match result {
@@ -372,6 +379,7 @@ impl DiskCatalog {
         &self,
         mut indices: Vec<(Key, usize)>,
         mut budget: usize,
+        groups: &BTreeMap<i32, Bucket>,
     ) -> Result<Option<Selection>, ()> {
         let mut file = self.file.lock().map_err(|_| ())?;
         indices.sort_unstable_by_key(|&(_, index)| index);
@@ -389,7 +397,8 @@ impl DiskCatalog {
             for &(key, index) in rows {
                 let offset = (self.record_start + index as u64 * RECORD as u64 - start) as usize;
                 let raw = &scratch[offset..offset + RECORD];
-                let entry = decode(raw, key.0, self.ink_size).ok_or(())?;
+                let extent = groups.get(&key.0).ok_or(())?.extent;
+                let entry = decode(raw, key.0, extent, self.ink_size).ok_or(())?;
                 let Some(remaining) = budget.checked_sub(entry.ink_len()) else {
                     return Ok(None);
                 };
@@ -471,6 +480,16 @@ fn segments<'a, T>(
 mod tests {
     use super::*;
     use crate::minecraft_fonts::FontProvider;
+    #[test]
+    fn decoded_glyph_must_fit_the_declared_width_group() {
+        let entry = Entry::new(8, 16, 14, 1, 10.);
+        let record = encode(entry);
+        assert!(decode(&record, 5, [8, 16], 16).is_some());
+        assert!(decode(&record, 5, [7, 16], 16).is_none());
+        assert!(decode(&record, 5, [8, 15], 16).is_none());
+        assert!(decode(&record, 6, [8, 16], 16).is_none());
+    }
+
     #[test]
     fn disk_samples_are_exact_bounded_lazy_and_rebuild_corrupt_record() {
         let root = tempfile::tempdir().unwrap();

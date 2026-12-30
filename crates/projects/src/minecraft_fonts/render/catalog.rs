@@ -229,7 +229,7 @@ impl ObfuscationCatalog {
                 out
             }
             Storage::Disk(disk) => disk
-                .sample(indices, budget)
+                .sample(indices, budget, &self.backing.groups)
                 .ok_or(PreviewError::ResourceLimit)?,
         };
         let result = GlyphSamples { sprites };
