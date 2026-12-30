@@ -344,6 +344,27 @@ impl Primary {
         self.render(ui, label, enabled, true, button).1
     }
 
+    /// Подтверждение пакета доступно мышью или с явным фокусом клавиатуры.
+    /// Enter без фокуса не разрешает нативный код и не удаляет пакет.
+    pub(super) fn explicit_sized_button(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        enabled: bool,
+        size: eframe::egui::Vec2,
+        destructive: bool,
+    ) -> (Response, bool) {
+        let fill = if destructive {
+            ISLAND_DARK.danger
+        } else {
+            ISLAND_DARK.dialog_primary
+        };
+        let button = semantic_button(label, enabled && ui.is_enabled(), fill)
+            .min_size(size)
+            .truncate();
+        self.render(ui, label, enabled, false, button)
+    }
+
     pub(super) fn secondary_button(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
         self.secondary(ui, label, enabled, dialog_button(label)).1
     }

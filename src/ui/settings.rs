@@ -130,14 +130,15 @@ struct SettingsLayout {
     buttons: [Rect; 3],
 }
 
-fn settings_layout(rect: Rect, sidebar: geometry::Sidebar) -> SettingsLayout {
+fn settings_layout(rect: Rect, sidebar: geometry::Sidebar, package_review: bool) -> SettingsLayout {
+    let button_count: usize = if package_review { 2 } else { 3 };
     let h = metrics::DIALOG_CONTROL_HEIGHT;
     let available = (rect.width() - 2. * FOOTER_MARGIN).max(1.);
     let button_width = FOOTER_BUTTON_WIDTH.min(available);
     let columns = ((available + FOOTER_GAP) / (button_width + FOOTER_GAP))
         .floor()
-        .clamp(1., 3.) as usize;
-    let rows = 3usize.div_ceil(columns);
+        .clamp(1., button_count as f32) as usize;
+    let rows = button_count.div_ceil(columns);
     let footer_height = 20. + rows as f32 * h + (rows - 1) as f32 * FOOTER_GAP;
     let header = rect.with_max_y(rect.top() + HEADER_HEIGHT);
     let footer = rect.with_min_y(rect.bottom() - footer_height);
@@ -150,9 +151,12 @@ fn settings_layout(rect: Rect, sidebar: geometry::Sidebar) -> SettingsLayout {
         .with_max_x(side.right() + sidebar.gap);
     let main = body.with_min_x(divider.right());
     let buttons = std::array::from_fn(|index| {
+        if index >= button_count {
+            return Rect::NOTHING;
+        }
         let row = index / columns;
         let column = index % columns;
-        let count = (3 - row * columns).min(columns);
+        let count = (button_count - row * columns).min(columns);
         let x = footer.right()
             - FOOTER_MARGIN
             - (count - column) as f32 * button_width
@@ -227,18 +231,20 @@ fn extensions_page(
     use crate::presentation::PackageChange;
     let packages = &model.extension_packages;
     let reviewing = packages.review.is_some() || packages.remove.is_some();
-    let choose = ui.add_enabled(
-        !packages.busy && !reviewing,
-        egui::Button::new(t.text(Key::SettingsExtensionsInstallFile)),
-    );
-    #[cfg(test)]
-    super::test_support::ui_lab::observe::scroll_response(
-        ui,
-        "settings.extensions.install-file",
-        &choose,
-    );
-    if choose.clicked() {
-        actions.push(SettingsAction::ChooseExtensionPackage);
+    if !reviewing {
+        let choose = ui.add_enabled(
+            !packages.busy,
+            egui::Button::new(t.text(Key::SettingsExtensionsInstallFile)),
+        );
+        #[cfg(test)]
+        super::test_support::ui_lab::observe::scroll_response(
+            ui,
+            "settings.extensions.install-file",
+            &choose,
+        );
+        if choose.clicked() {
+            actions.push(SettingsAction::ChooseExtensionPackage);
+        }
     }
     if packages.busy {
         ui.weak(t.text(Key::SettingsExtensionsPackageBusy));
@@ -249,6 +255,7 @@ fn extensions_page(
     if let Some(review) = &packages.review {
         ui.separator();
         ui.label(format!("{} {}", review.name, review.version));
+        ui.label(t.text(Key::SettingsExtensionsPackageNative));
         ui.weak(review.id);
         if let Some(version) = review.previous_version {
             ui.label(format!(
@@ -273,32 +280,9 @@ fn extensions_page(
             t.text(Key::SettingsExtensionsPackagePublisher),
             review.publisher
         ));
-        ui.label(t.text(Key::SettingsExtensionsPackageNative));
         if review.already_installed {
             ui.weak(t.text(Key::SettingsExtensionsPackageAlreadyInstalled));
         }
-        ui.horizontal_wrapped(|ui| {
-            let response = ui.add_enabled(
-                !review.already_installed,
-                egui::Button::new(t.text(if review.previous_version.is_some() {
-                    Key::SettingsExtensionsUpdate
-                } else {
-                    Key::SettingsExtensionsInstall
-                })),
-            );
-            #[cfg(test)]
-            super::test_support::ui_lab::observe::scroll_response(
-                ui,
-                "settings.extensions.confirm-install",
-                &response,
-            );
-            if response.clicked() {
-                actions.push(SettingsAction::ConfirmExtensionPackage);
-            }
-            if ui.button(t.text(Key::SettingsCancel)).clicked() {
-                actions.push(SettingsAction::CancelExtensionPackage);
-            }
-        });
         return;
     }
     if let Some(row) = packages.remove {
@@ -307,21 +291,6 @@ fn extensions_page(
             ui.label(format!("{} {}", managed.name, managed.version));
         }
         ui.label(t.text(Key::SettingsExtensionsPackageRemoveConfirm));
-        ui.horizontal_wrapped(|ui| {
-            let response = ui.button(t.text(Key::SettingsExtensionsRemove));
-            #[cfg(test)]
-            super::test_support::ui_lab::observe::scroll_response(
-                ui,
-                "settings.extensions.confirm-remove",
-                &response,
-            );
-            if response.clicked() {
-                actions.push(SettingsAction::ConfirmRemoveExtensionPackage);
-            }
-            if ui.button(t.text(Key::SettingsCancel)).clicked() {
-                actions.push(SettingsAction::CancelExtensionPackage);
-            }
-        });
         return;
     }
     let restart = t.text(Key::SettingsExtensionsRestart);
@@ -597,6 +566,9 @@ impl Studio {
         let t = self.localization;
         let palette = self.palette;
         let confirmation = model.storage.confirmation;
+        let package_review = model.page == Some(SettingsPage::Extensions)
+            && (model.extension_packages.review.is_some()
+                || model.extension_packages.remove.is_some());
         let frozen = confirmation.is_some();
         let id = dialog_id();
         let ctx = ui.ctx();
@@ -638,7 +610,11 @@ impl Studio {
                 divider,
                 main,
                 buttons,
-            } = settings_layout(rect, geometry.sidebar.expect("В настройках есть категории"));
+            } = settings_layout(
+                rect,
+                geometry.sidebar.expect("В настройках есть категории"),
+                package_review,
+            );
             let caption = settings_caption(t, model.page);
             let (caption_area, caption_elided) =
                 paint_settings_caption(ui, header, &caption, palette);
@@ -1042,8 +1018,8 @@ impl Studio {
             }
             let mut controls = section(ui, id.with("footer"), footer, Layout::top_down(Align::Min));
             modal_action::dialog_style(&mut controls);
-            // All three actions occupy identical, explicitly reserved
-            // rectangles. The compact layout reflows instead of clipping.
+            // Обычные настройки и подтверждение пакета имеют отдельный
+            // состав видимых кнопок в одном закреплённом футере.
             let [ok, cancel, apply] = buttons;
             let mut ok_ui = section(
                 &mut controls,
@@ -1051,7 +1027,44 @@ impl Studio {
                 ok,
                 Layout::left_to_right(Align::Center),
             );
-            if primary.sized_button(
+            if package_review {
+                let (label, action, enabled, destructive, observation) =
+                    if let Some(review) = &model.extension_packages.review {
+                        (
+                            if review.previous_version.is_some() {
+                                Key::SettingsExtensionsUpdate
+                            } else {
+                                Key::SettingsExtensionsInstall
+                            },
+                            SettingsAction::ConfirmExtensionPackage,
+                            !review.already_installed,
+                            false,
+                            "settings.extensions.confirm-install",
+                        )
+                    } else {
+                        (
+                            Key::SettingsExtensionsRemove,
+                            SettingsAction::ConfirmRemoveExtensionPackage,
+                            true,
+                            true,
+                            "settings.extensions.confirm-remove",
+                        )
+                    };
+                let (_response, clicked) = primary.explicit_sized_button(
+                    &mut ok_ui,
+                    t.text(label),
+                    enabled && !model.extension_packages.busy,
+                    ok.size(),
+                    destructive,
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(&ok_ui, observation, &_response);
+                #[cfg(not(test))]
+                let _ = observation;
+                if clicked {
+                    actions.push(action);
+                }
+            } else if primary.sized_button(
                 &mut ok_ui,
                 t.text(Key::SettingsOk),
                 !model.extension_packages.busy,
@@ -1081,31 +1094,37 @@ impl Studio {
                 &_cancel_response,
             );
             if cancel_clicked {
-                actions.push(SettingsAction::Cancel);
+                actions.push(if package_review {
+                    SettingsAction::CancelExtensionPackage
+                } else {
+                    SettingsAction::Cancel
+                });
             }
-            let mut apply_ui = section(
-                &mut controls,
-                "apply",
-                apply,
-                Layout::left_to_right(Align::Center),
-            );
-            let apply_label = t.text(Key::SettingsApply);
-            let (_apply_response, apply_clicked) = primary.secondary(
-                &mut apply_ui,
-                apply_label,
-                model.dirty && !model.extension_packages.busy,
-                egui::Button::new(apply_label)
-                    .min_size(apply.size())
-                    .truncate(),
-            );
-            #[cfg(test)]
-            super::test_support::ui_lab::observe::response(
-                &apply_ui,
-                "settings.footer.apply",
-                &_apply_response,
-            );
-            if apply_clicked {
-                actions.push(SettingsAction::Apply);
+            if !package_review {
+                let mut apply_ui = section(
+                    &mut controls,
+                    "apply",
+                    apply,
+                    Layout::left_to_right(Align::Center),
+                );
+                let apply_label = t.text(Key::SettingsApply);
+                let (_apply_response, apply_clicked) = primary.secondary(
+                    &mut apply_ui,
+                    apply_label,
+                    model.dirty && !model.extension_packages.busy,
+                    egui::Button::new(apply_label)
+                        .min_size(apply.size())
+                        .truncate(),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &apply_ui,
+                    "settings.footer.apply",
+                    &_apply_response,
+                );
+                if apply_clicked {
+                    actions.push(SettingsAction::Apply);
+                }
             }
             if !frozen && let Some(grip) = geometry.handles(ui, id, handles, header, Some(divider))
             {
@@ -1130,7 +1149,12 @@ impl Studio {
             keymap::close_capture(ui.ctx());
             return storage::confirmation(ui, t, palette, confirmation);
         }
-        let result = modal_action::show(modal, ctx, Some(id), Fields::Preserve, content);
+        let stage = if package_review {
+            id.with("package-confirmation")
+        } else {
+            id
+        };
+        let result = modal_action::show(modal, ctx, Some(stage), Fields::Preserve, content);
         if model.page == Some(SettingsPage::Keymap) && actions.is_empty() {
             keymap::capture_dialog(ui.ctx(), t, &model, &mut actions);
         } else if model.page != Some(SettingsPage::Keymap)
@@ -1155,7 +1179,11 @@ impl Studio {
                     SettingsAction::WindowGeometry { .. } | SettingsAction::ResizeSidebar(_)
                 )
             });
-            actions.push(SettingsAction::Cancel);
+            actions.push(if package_review {
+                SettingsAction::CancelExtensionPackage
+            } else {
+                SettingsAction::Cancel
+            });
         }
         if actions
             .iter()
@@ -1273,7 +1301,11 @@ mod tests {
             vec2(320., 280.),
         ] {
             let rect = Rect::from_min_size(pos2(10., 10.), default_size(viewport));
-            let layout = settings_layout(rect, geometry::Sidebar::new(rect.width(), 193., None));
+            let layout = settings_layout(
+                rect,
+                geometry::Sidebar::new(rect.width(), 193., None),
+                false,
+            );
             assert!(layout.side.right() < layout.main.left());
             assert_eq!(layout.divider.left(), layout.side.right());
             assert_eq!(layout.divider.right(), layout.main.left());
@@ -1302,6 +1334,27 @@ mod tests {
     }
 
     #[test]
+    fn package_confirmation_keeps_both_controls_in_footer_at_compact_sizes() {
+        for viewport in [
+            vec2(1180., 760.),
+            vec2(786., 506.),
+            vec2(450., 350.),
+            vec2(320., 280.),
+        ] {
+            let rect = Rect::from_min_size(pos2(10., 10.), default_size(viewport));
+            let layout =
+                settings_layout(rect, geometry::Sidebar::new(rect.width(), 193., None), true);
+            let [confirm, cancel, unused] = layout.buttons;
+            assert_eq!(unused, Rect::NOTHING);
+            assert!(layout.footer.contains_rect(confirm) && layout.footer.contains_rect(cancel));
+            assert!(!confirm.intersects(cancel));
+            assert_eq!(confirm.size(), cancel.size());
+            assert_eq!(cancel.right(), layout.footer.right() - FOOTER_MARGIN);
+            assert!(layout.main.bottom() <= layout.footer.top());
+        }
+    }
+
+    #[test]
     fn navigation_measures_russian_labels_and_elides_instead_of_clipping() {
         let t = Localization::russian();
         let ctx = egui::Context::default();
@@ -1313,6 +1366,7 @@ mod tests {
                 let layout = settings_layout(
                     rect,
                     geometry::Sidebar::new(rect.width(), preferred_side_width(ui, t), None),
+                    false,
                 );
                 let tint = color(ISLAND_DARK.primary);
                 let width = layout.side.width() - 2. * (NAV_ROW_MARGIN + NAV_LABEL_INSET);
