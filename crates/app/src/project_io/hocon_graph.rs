@@ -946,14 +946,51 @@ mod tests {
                 .sum::<u32>(),
             1
         );
-        let (_, scope) = f.state.sync_build_watch().unwrap();
+        f.state.dispatch(Action::HidePanel(PanelId::Project));
+        f.state.dispatch(Action::HidePanel(PanelId::Notifications));
+        let (_, scope) = f
+            .state
+            .sync_build_watch()
+            .expect("редактор всё ещё использует include");
         fs::write(&dependency, "port=25565\n").unwrap();
         f.state
-            .hocon_files_changed(&scope, Some(&["defaults.conf".into()]));
+            .build_watch_event(crate::domain::projects::WatchEvent {
+                scope,
+                available: true,
+                hocon_only: true,
+                hocon: crate::domain::projects::HoconChanges::Paths(vec!["defaults.conf".into()]),
+                artifacts: false,
+            });
         assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 0);
         resolve(&mut f);
         let status = f.state.model().editor.syntax().unwrap();
         assert_eq!((status.errors, status.warnings), (0, 0));
+    }
+
+    #[test]
+    fn hidden_tree_hocon_watch_is_leased_only_for_include_and_survives_pending_edits() {
+        use crate::presentation::PanelId;
+        let src = "include \"defaults.conf\"\n";
+        let mut f = EditingFixture::for_file("observed.conf", src);
+        fs::write(f.root.join("defaults.conf"), "port = 25565\n").unwrap();
+        resolve(&mut f);
+        f.state.dispatch(Action::HidePanel(PanelId::Project));
+        let scope = f.state.sync_build_watch();
+        assert!(
+            scope.is_some(),
+            "даже у полезного include может измениться цель"
+        );
+        replace(&mut f, src.len()..src.len(), "# правка");
+        assert_eq!(f.state.sync_build_watch(), scope);
+        analyze(&mut f);
+        resolve(&mut f);
+        assert_eq!(f.state.sync_build_watch(), scope);
+        replace(&mut f, 0..src.len(), "port = 25565\n");
+        analyze(&mut f);
+        assert!(f.state.sync_build_watch().is_none());
+        let mut plain = EditingFixture::for_file("simple.properties", "port=25565");
+        plain.state.dispatch(Action::HidePanel(PanelId::Project));
+        assert!(plain.state.sync_build_watch().is_none());
     }
 
     #[test]
