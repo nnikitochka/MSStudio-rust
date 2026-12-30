@@ -1,4 +1,4 @@
-//! Переход к объявлению HOCON: координаты относятся к двум конкретным
+//! Переход к объявлению или include HOCON: координаты относятся к двум конкретным
 //! снимкам текста. Несохранённая вкладка не перечитывается с диска.
 use std::{ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
@@ -16,6 +16,7 @@ use crate::{
 #[derive(Debug, PartialEq)]
 enum OriginReference {
     Declaration(Range<usize>),
+    Include(Range<usize>),
     Usage {
         stamp: u64,
         declaration: usize,
@@ -44,14 +45,18 @@ impl ReferenceRead {
             return None;
         }
         let document = workspace.document(origin)?;
-        let (Some(path), target) = document.analysis()?.reference_declaration(&source)? else {
-            return None;
+        let analysis = document.analysis()?;
+        let (source, path, target) = if let Some(path) = analysis.include_reference(&source) {
+            (OriginReference::Include(source), path, 0..0)
+        } else {
+            let (path, target) = analysis.reference_declaration(&source)?;
+            (OriginReference::Declaration(source), path?, target)
         };
         let version = document.hocon_dependency_version(path)?;
         Self::target(
             workspace,
             origin,
-            OriginReference::Declaration(source),
+            source,
             path.to_owned(),
             target,
             version,
@@ -223,6 +228,24 @@ impl Presentation {
     fn open_reference_target(&mut self, pin: ReferenceRead) -> Effect {
         let origin = pin.origin;
         let destination = pin.destination();
+        if matches!(pin.source, OriginReference::Include(_))
+            && let Some(id) = self.workspace.open_files().iter().copied().find(|&id| {
+                self.workspace.has_preview(id)
+                    && self
+                        .workspace
+                        .file(id)
+                        .and_then(|meta| meta.source.as_ref())
+                        == Some(&destination)
+            })
+        {
+            // У include нет координаты назначения. Обычная активация той же
+            // открытой вкладки сохраняет её буфер и историю даже после автосохранения.
+            let effect = self.open_file(id);
+            if matches!(effect, Effect::Changed) {
+                self.session_changed();
+            }
+            return effect;
+        }
         match pin.version {
             HoconDependencyVersion::Open {
                 id,
@@ -302,6 +325,13 @@ impl Presentation {
                     })
                     && document.hocon_dependency_version(&pin.path) == Some(pin.version)
             }
+            OriginReference::Include(source) => {
+                document
+                    .analysis()
+                    .and_then(|a| a.include_reference(source))
+                    == Some(pin.path.as_path())
+                    && document.hocon_dependency_version(&pin.path) == Some(pin.version)
+            }
             OriginReference::Usage {
                 stamp,
                 declaration,
@@ -319,6 +349,10 @@ impl Presentation {
     }
 
     pub(super) fn jump_to_verified_reference(&mut self, id: FileId, pin: &ReferenceRead) {
+        // В include цель — вкладка, не координата: сохранённую каретку не двигаем.
+        if matches!(pin.source, OriginReference::Include(_)) {
+            return;
+        }
         let target = pin.declaration();
         if self.jump_to_reference(id, target.clone())
             && let Some(count) = pin.hint_count

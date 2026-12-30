@@ -41,6 +41,23 @@ fn narrow(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// Локальный файл, а не место объявления ключа.
+#[derive(Debug)]
+pub struct IncludeTarget {
+    document: u16,
+    source: Range<u32>,
+}
+
+impl IncludeTarget {
+    pub(super) fn document(&self) -> u16 {
+        self.document
+    }
+
+    pub fn source(&self) -> Range<usize> {
+        widen(&self.source)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Shape {
     Object,
@@ -76,6 +93,7 @@ struct Pending {
     optional: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum Resource {
     Sibling(Range<usize>),
     File(Range<usize>),
@@ -288,6 +306,46 @@ impl Builder {
             });
         }
         Some(missing.is_some())
+    }
+
+    /// Перечисляем непосредственных детей доказанного пути. Само наличие
+    /// узла не означает видимость: переопределения и include проверяет
+    /// тот же resolve, что и при переходе к объявлению.
+    fn completion_keys(
+        &self,
+        parents: Vec<String>,
+        owner: Option<Field>,
+        deadline: Instant,
+    ) -> Option<Vec<String>> {
+        let mut scope = 0;
+        let mut parts = Vec::with_capacity(parents.len() + 1);
+        for name in parents {
+            let Some(&next) = self.nodes[scope].children.get(&name) else {
+                return Some(Vec::new());
+            };
+            scope = next;
+            parts.push(path::Segment { name, range: 0..0 });
+        }
+        let mut names = Vec::new();
+        for name in self.nodes[scope].children.keys() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            // Не создаём строку lookup из имени больше поддерживаемой
+            // границы интерактивного пути (отображение тоже ограничено).
+            if name.len() > super::completion::MAX_PATH_BYTES {
+                continue;
+            }
+            parts.push(path::Segment {
+                name: name.clone(),
+                range: 0..0,
+            });
+            if self.resolve(&parts, owner).0.len() == parts.len() {
+                names.push(name.clone());
+            }
+            parts.pop();
+        }
+        Some(names)
     }
 
     fn resolve<'a>(

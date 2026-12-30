@@ -14,12 +14,19 @@ use crate::{
 
 impl Graph<'_> {
     pub(super) fn inspect_unused(
-        &self,
+        &mut self,
         root: &DocumentFacts,
         diagnostics: &mut Vec<HoconDiagnostic>,
     ) -> Option<()> {
-        if root.object_proof() == ObjectProof::Unknown {
+        if !root.inspects_local_include() {
             return Some(());
+        }
+        for source in &mut self.sources {
+            if let Source::Inspect(text) = source {
+                *source = super::facts::parse_before(text, self.deadline)
+                    .map(|facts| Source::Ready(std::sync::Arc::new(facts)))
+                    .unwrap_or(Source::PresentUnparsed);
+            }
         }
         let mut includes = Vec::new();
         let mut replacements = BTreeMap::new();

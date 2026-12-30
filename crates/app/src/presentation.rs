@@ -476,6 +476,7 @@ pub struct Presentation {
     hocon_active: Option<Box<hocon_graph::Active>>,
     // Последнее подтверждённое предупреждение, не временная фаза повторной проверки.
     hocon_unused_notice: Option<(u64, FileId)>,
+    hocon_lookup_generation: u64,
     hocon_usage_hint: Option<(FileId, usize, usize)>,
     plugin_board: plugin_board::PluginBoard,
     sizes: PanelSizes,
@@ -591,6 +592,7 @@ impl Presentation {
             build_live: build_live::BuildLive::default(),
             hocon_active: None,
             hocon_unused_notice: None,
+            hocon_lookup_generation: 0,
             hocon_usage_hint: None,
             plugin_board: Default::default(),
             sizes: PanelSizes::default(),

@@ -2,7 +2,7 @@
 use std::{
     borrow::Cow,
     ops::Range,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -25,7 +25,7 @@ use crate::{
         properties, toml, yaml,
     },
     localization::Key,
-    workspace::{FileId, TextSource},
+    workspace::{FileId, HoconOverlays, TextSource},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +38,7 @@ pub struct CompletionTarget {
     project: ProjectId,
     binding: RootBinding,
     catalog_pin: Option<CatalogPin>,
+    hocon_generation: Option<u64>,
 }
 
 /// Доказательство конкретного опубликованного снимка, а не только версии
@@ -60,12 +61,13 @@ impl Eq for CatalogPin {}
 
 pub struct CompletionRequest {
     pub target: CompletionTarget,
-    provider: CompletionProvider<'static>,
+    provider: Option<CompletionProvider<'static>>,
     file_kind: FileKind,
     text: TextSource,
     catalog_pin: Option<CatalogPin>,
     sound_catalog: Option<SoundCatalog>,
     sound_pending: bool,
+    hocon: Option<HoconRequest>,
 }
 
 /// Реестр неизменен в пределах запуска, поэтому запрос хранит ссылку на
@@ -309,6 +311,9 @@ enum CandidateInsertion {
     QuotedMaterial,
     Literal(Box<str>),
     DeclaredKey,
+    HoconPath {
+        quoted: bool,
+    },
     Catalog {
         source: CatalogSource,
         value: bool,
@@ -400,6 +405,11 @@ impl CompletionTarget {
     }
 }
 
+struct HoconRequest {
+    relative_path: PathBuf,
+    overlays: HoconOverlays,
+}
+
 impl CompletionRequest {
     /// Вызывается только фоновым IO. Используем тот же проверяющий JAR
     /// сервис, что существующий справочник материалов, без запуска Java.
@@ -407,9 +417,63 @@ impl CompletionRequest {
         self,
         repository: Result<ProjectRepository, crate::domain::projects::ProjectError>,
     ) -> CompletionOutcome {
+        if let Some(hocon_request) = self.hocon {
+            let mut loader = crate::project_io::hocon_load::HoconLoader::new(
+                &self.target.binding,
+                &hocon_request.overlays,
+            );
+            // Пока разбору достаточно текущего буфера, даже каталог
+            // проектов не читается. Привязка проверяется перед первым
+            // реальным обращением к локальному include.
+            let mut project = None;
+            if let Some(context) = hocon::resolver::complete_substitution(
+                &hocon_request.relative_path,
+                &self.text,
+                self.target.caret,
+                |path, remaining| {
+                    let project = project.get_or_insert_with(|| {
+                        repository.as_ref().ok().and_then(|repository| {
+                            repository
+                                .with_project(&self.target.project, |project| {
+                                    project.check_binding(&self.target.binding)?;
+                                    Ok(project.clone())
+                                })
+                                .ok()
+                        })
+                    });
+                    project
+                        .as_ref()
+                        .map_or(hocon::resolver::Load::Unknown, |project| {
+                            loader.load(project, path, remaining)
+                        })
+                },
+            ) {
+                let quoted = self.text[context.range.clone()]
+                    .trim_start()
+                    .starts_with('"');
+                return CompletionOutcome::Ready(CompletionItems {
+                    range: context.range,
+                    prefix: context.prefix,
+                    needs_colon: false,
+                    case: CompletionCase::Preserve,
+                    candidates: context
+                        .candidates
+                        .into_iter()
+                        .map(|name| CompletionCandidate {
+                            name,
+                            insertion: CandidateInsertion::HoconPath { quoted },
+                            right_text: None,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        let Some(provider) = self.provider else {
+            return CompletionOutcome::NoContext;
+        };
         let plan = if self.file_kind == FileKind::Yaml {
-            self.provider.plan(&self.text, self.target.caret)
-        } else if matches!(self.provider, CompletionProvider::MaterialValue) {
+            provider.plan(&self.text, self.target.caret)
+        } else if matches!(provider, CompletionProvider::MaterialValue) {
             material_plan(self.file_kind, &self.text, self.target.caret)
         } else {
             None
@@ -630,7 +694,13 @@ impl CompletionItems {
     /// элемента или при вставке. Последняя ASCII-буква текущего префикса
     /// определяет регистр, а до появления букв действует default SDK.
     pub fn display_name(&self, index: usize) -> Option<Cow<'_, str>> {
-        let name = &self.candidates.get(index)?.name;
+        let candidate = self.candidates.get(index)?;
+        let name = &candidate.name;
+        if matches!(candidate.insertion, CandidateInsertion::HoconPath { .. })
+            && hocon_escaped_display(name)
+        {
+            return Some(Cow::Owned(hocon::substitution_literal(name, true)));
+        }
         if !matches!(self.case, CompletionCase::FollowLastAsciiLetter { .. }) {
             return Some(Cow::Borrowed(name));
         }
@@ -669,7 +739,11 @@ impl CompletionItems {
                     || byte.is_ascii_digit()
                     || matches!(byte, b'_' | b'-' | b'.' | b':' | b'/')
             }),
-            Some(CandidateInsertion::Literal(_) | CandidateInsertion::DeclaredKey) => true,
+            Some(
+                CandidateInsertion::Literal(_)
+                | CandidateInsertion::DeclaredKey
+                | CandidateInsertion::HoconPath { .. },
+            ) => true,
             _ => text
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
@@ -741,6 +815,12 @@ impl CompletionItems {
                 }
                 return Some((self.range.clone(), text));
             }
+            CandidateInsertion::HoconPath { quoted } => {
+                return Some((
+                    self.range.clone(),
+                    hocon::substitution_literal(&candidate.name, *quoted),
+                ));
+            }
             CandidateInsertion::QuotedMaterial => {
                 let name = self.display_name(index)?;
                 return Some((self.range.clone(), format!("\"{name}\"")));
@@ -775,6 +855,7 @@ impl CompletionItems {
                     candidate.insertion,
                     CandidateInsertion::Literal(_)
                         | CandidateInsertion::DeclaredKey
+                        | CandidateInsertion::HoconPath { .. }
                         | CandidateInsertion::Catalog {
                             source: CatalogSource::MinecraftSounds,
                             ..
@@ -794,10 +875,18 @@ impl CompletionItems {
     pub fn matching_fragments(&self, index: usize) -> Vec<Range<usize>> {
         let mut parts = Vec::new();
         if let Some(candidate) = self.candidates.get(index) {
+            // Экранированный вид пустого/управляющего имени имеет иные
+            // байтовые координаты. Не рисуем фрагменты исходной строки в нём.
+            if matches!(candidate.insertion, CandidateInsertion::HoconPath { .. })
+                && hocon_escaped_display(&candidate.name)
+            {
+                return parts;
+            }
             if matches!(
                 candidate.insertion,
                 CandidateInsertion::Literal(_)
                     | CandidateInsertion::DeclaredKey
+                    | CandidateInsertion::HoconPath { .. }
                     | CandidateInsertion::Catalog {
                         source: CatalogSource::MinecraftSounds,
                         ..
@@ -810,6 +899,10 @@ impl CompletionItems {
         }
         parts
     }
+}
+
+fn hocon_escaped_display(name: &str) -> bool {
+    name.is_empty() || name.chars().any(char::is_control)
 }
 
 /// Произвольные строки SDK, не имена ASCII enum: не делим UTF-8
@@ -1001,6 +1094,7 @@ impl Presentation {
             return None;
         }
         Some(CompletionTarget {
+            hocon_generation: None,
             id: target.id,
             epoch: target.epoch,
             generation: target.generation,
@@ -1018,35 +1112,92 @@ impl Presentation {
     }
 
     pub fn completion_request(&self, build_pending: bool) -> Option<CompletionRequest> {
-        let target = self.completion_target()?;
-        let (_, root, source) = self.registered_file(target.id)?;
-        let provider = completion_provider(
-            crate::extensions::installed()?,
-            source.relative_path(),
-            root.confirmed_artifacts()
-                .filter(|artifacts| !build_pending && artifacts.plugins_complete())
-                .map(|artifacts| artifacts.plugins()),
-        )?;
+        self.completion_request_for(build_pending, false)
+    }
+
+    pub fn automatic_completion_target(&self) -> Option<CompletionTarget> {
+        let mut target = self.completion_target()?;
+        let (_, _, source) = self.registered_file(target.id)?;
+        if FileKind::from_path(source.relative_path()) != FileKind::Hocon {
+            return None;
+        }
         let text = self.workspace.document(target.id)?.text;
-        let catalog_pin = if provider.uses_catalog() {
+        if !hocon::substitution_trigger(&text, target.caret) {
+            return None;
+        }
+        target.hocon_generation = Some(self.hocon_lookup_generation);
+        Some(target)
+    }
+
+    pub fn automatic_completion_request(&self) -> Option<CompletionRequest> {
+        self.completion_request_for(false, true)
+    }
+
+    fn completion_request_for(
+        &self,
+        build_pending: bool,
+        automatic: bool,
+    ) -> Option<CompletionRequest> {
+        let mut target = self.completion_target()?;
+        let (_, root, source) = self.registered_file(target.id)?;
+        let file_kind = FileKind::from_path(source.relative_path());
+        if automatic && file_kind != FileKind::Hocon {
+            return None;
+        }
+        let text = self.workspace.document(target.id)?.text;
+        let substitution =
+            file_kind == FileKind::Hocon && hocon::substitution_trigger(&text, target.caret);
+        if automatic && !substitution {
+            return None;
+        }
+        let hocon = if substitution {
+            target.hocon_generation = Some(self.hocon_lookup_generation);
+            Some(HoconRequest {
+                relative_path: source.relative_path().to_owned(),
+                overlays: self.hocon_overlays(target.id, source.root_id()),
+            })
+        } else {
+            None
+        };
+        // Явный lookup сохраняет прежний провайдер и может обратиться к
+        // нему, если лексически вероятная подстановка не подтверждена.
+        let provider = if automatic {
+            None
+        } else {
+            crate::extensions::installed().and_then(|registry| {
+                completion_provider(
+                    registry,
+                    source.relative_path(),
+                    root.confirmed_artifacts()
+                        .filter(|artifacts| !build_pending && artifacts.plugins_complete())
+                        .map(|artifacts| artifacts.plugins()),
+                )
+            })
+        };
+        if provider.is_none() && hocon.is_none() {
+            return None;
+        }
+        let catalog_pin = if provider.is_some_and(CompletionProvider::uses_catalog) {
             root.confirmed_artifacts_arc().map(CatalogPin)
         } else {
             None
         };
-        let (sound_catalog, sound_pending) =
-            if provider.uses_minecraft_sounds() && catalog_pin.is_some() {
-                self.minecraft_font_version(root)
-                    .map_or((None, false), |version| {
-                        self.resources.completion_sound_snapshot(
-                            target.project,
-                            &target.binding,
-                            target.epoch,
-                            version,
-                        )
-                    })
-            } else {
-                (None, false)
-            };
+        let (sound_catalog, sound_pending) = if provider
+            .is_some_and(CompletionProvider::uses_minecraft_sounds)
+            && catalog_pin.is_some()
+        {
+            self.minecraft_font_version(root)
+                .map_or((None, false), |version| {
+                    self.resources.completion_sound_snapshot(
+                        target.project,
+                        &target.binding,
+                        target.epoch,
+                        version,
+                    )
+                })
+        } else {
+            (None, false)
+        };
         Some(CompletionRequest {
             target,
             provider,
@@ -1055,6 +1206,7 @@ impl Presentation {
             catalog_pin,
             sound_catalog,
             sound_pending,
+            hocon,
         })
     }
 
@@ -1072,7 +1224,7 @@ impl Presentation {
         items: &mut CompletionItems,
     ) -> Option<CompletionTarget> {
         let mut target = self.completion_target()?;
-        if !self.catalog_current(old)
+        if !self.completion_dependencies_current(old)
             || target.id != old.id
             || target.epoch != old.epoch
             || target.generation != old.generation
@@ -1083,6 +1235,20 @@ impl Presentation {
         }
         let after = self.workspace.document(target.id)?.text;
         let (range, prefix) = match items.insertion() {
+            Some(CandidateInsertion::HoconPath { .. }) | None if old.hocon_generation.is_some() => {
+                let range = updated_range(before, &after, items.range.clone(), target.caret)?;
+                let raw = after.get(range.clone())?;
+                let caret = target.caret.checked_sub(range.start)?;
+                let prefix = hocon::substitution_segment_prefix(raw, caret)?;
+                let quoted = raw.trim_start().starts_with('"');
+                if matches!(items.insertion(), Some(CandidateInsertion::HoconPath { quoted: old }) if *old != quoted)
+                {
+                    for candidate in &mut items.candidates {
+                        candidate.insertion = CandidateInsertion::HoconPath { quoted };
+                    }
+                }
+                (range, prefix)
+            }
             Some(
                 CandidateInsertion::Literal(_)
                 | CandidateInsertion::Catalog { .. }
@@ -1109,12 +1275,19 @@ impl Presentation {
             _ => updated_key(before, &after, items.range.clone(), target.caret)?,
         };
         target.catalog_pin = old.catalog_pin.clone();
+        target.hocon_generation = old.hocon_generation;
         items.range = range;
         items.prefix = prefix;
         Some(target)
     }
 
-    fn catalog_current(&self, target: &CompletionTarget) -> bool {
+    fn completion_dependencies_current(&self, target: &CompletionTarget) -> bool {
+        if target
+            .hocon_generation
+            .is_some_and(|generation| generation != self.hocon_lookup_generation)
+        {
+            return false;
+        }
         target.catalog_pin.as_ref().is_none_or(|pin| {
             self.registered_file(target.id)
                 .and_then(|(_, root, _)| root.confirmed_artifacts())
@@ -1127,7 +1300,8 @@ impl Presentation {
             return false;
         };
         current.catalog_pin = target.catalog_pin.clone();
-        current == *target && self.catalog_current(target)
+        current.hocon_generation = target.hocon_generation;
+        current == *target && self.completion_dependencies_current(target)
     }
 }
 

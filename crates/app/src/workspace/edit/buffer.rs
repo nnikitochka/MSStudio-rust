@@ -1370,6 +1370,10 @@ impl Workspace {
                         else {
                             continue;
                         };
+                        if snapshot.analysis.include_reference(&range).is_some() {
+                            feedback.external_reference = Some(range);
+                            continue;
+                        }
                         let Some((path, target)) = snapshot.analysis.reference_declaration(&range)
                         else {
                             continue;

@@ -1,24 +1,21 @@
 //! Фоновая проекция для выбранного HOCON. Канал и поток создаются лишь
 //! по новому запросу; отменённый поток заканчивается до старта следующего.
-use std::{
-    io::ErrorKind,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
 };
 
+use super::hocon_load::HoconLoader;
 use super::{IoHost, ProjectIo};
 use crate::{
     domain::{
         hocon::resolver::{self, Load},
-        projects::{ProjectError, ProjectFileId, ProjectRepository},
+        projects::ProjectRepository,
     },
     presentation::{Presentation, hocon_graph::Request},
-    workspace::{HoconDependencyVersion, HoconVersions, PreviewText, TextEncoding},
+    workspace::PreviewText,
 };
-use sha2::{Digest, Sha256};
 
 pub(super) struct Pending {
     token: Arc<AtomicBool>,
@@ -105,9 +102,6 @@ fn execute_with_forward(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut versions = HoconVersions::new();
-    // Отказ в UTF-8/ограничении размера тоже мог прочитать байты.
-    let mut disk_left = 4 * 1024 * 1024;
     // Короткая блокировка каталога только для получения актуальной привязки;
     // длительный обратный проход не задерживает сохранение других документов.
     let project = repository
@@ -116,44 +110,17 @@ fn execute_with_forward(
             Ok(project.clone())
         })
         .ok()?;
+    let mut loader = HoconLoader::new(&scope.binding, overlays);
     let analysis = document.needs_hocon_forward_graph().then(|| {
         resolver::analyze(source.relative_path(), &document.text, |path, remaining| {
             if cancel.load(Ordering::Relaxed) {
-                return Load::Unknown;
-            }
-            if let Some((version, text)) = overlays.get(path) {
-                if text.len() > remaining {
-                    return Load::Unknown;
-                }
-                versions.insert(path.to_owned(), *version);
-                return Load::Text(Arc::from(text.as_ref()));
-            }
-            if let Some((hash, facts)) = super::hocon_index::load(scope.binding.path(), path) {
-                if facts.source_bytes() > remaining {
-                    return Load::Unknown;
-                }
-                versions.insert(path.to_owned(), HoconDependencyVersion::Disk(hash));
-                return Load::Facts(Arc::new(facts));
-            }
-            let dep = ProjectFileId::new(source.root_id(), path.to_owned());
-            if disk_left == 0 {
-                return Load::Unknown;
-            }
-            let (result, consumed) =
-                project.read_text_limited_metered(&dep, remaining.min(disk_left));
-            disk_left = disk_left.saturating_sub(consumed);
-            match result {
-                Ok(raw) => {
-                    let text = TextEncoding::detect(&raw).decode(raw.into());
-                    let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-                    versions.insert(path.to_owned(), HoconDependencyVersion::Disk(digest));
-                    Load::Text(text)
-                }
-                Err(ProjectError::Io(ErrorKind::NotFound)) => Load::Missing,
-                Err(_) => Load::Unknown,
+                Load::Unknown
+            } else {
+                loader.load(&project, path, remaining)
             }
         })
     });
+    let versions = loader.versions;
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -173,10 +140,12 @@ fn execute_with_forward(
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
+    use crate::workspace::HoconDependencyVersion;
     use crate::{
         presentation::{Action, EditorInput, Effect},
         project_io::fixtures::{EditingFixture, action, complete},
     };
+    use sha2::{Digest, Sha256};
     use std::{fs, time::Instant};
 
     const SOURCE: &str = "include required(file(\"./packs/names.conf\"))\nlabel = ${supply}\n";
@@ -210,6 +179,157 @@ mod tests {
         f.state
             .apply_editor_batch_with_navigation(batch, Instant::now())
             .1
+    }
+
+    #[test]
+    fn explicit_include_without_substitutions_opens_file_and_preserves_a_dirty_tab() {
+        let source = "include required(file(\"packs/names.conf\"))\n";
+        let mut f = EditingFixture::for_file("screen.conf", source);
+        fs::create_dir(f.root.join("packs")).unwrap();
+        fs::write(f.root.join("packs/names.conf"), "not_parsed = [").unwrap();
+        let start = source.find("packs/names.conf").unwrap();
+        let range = start..start + "packs/names.conf".len();
+        let click = |f: &mut EditingFixture, range| {
+            let (mut batch, _) = f.state.editor_input_target().unwrap();
+            batch.commands = vec![EditorInput::NavigateReference { range }];
+            f.state
+                .apply_editor_batch_with_navigation(batch, Instant::now())
+        };
+        assert!(matches!(click(&mut f, range.clone()).1, Effect::None));
+        resolve(&mut f);
+        let origin = f.state.model().editor.document.unwrap();
+        assert_eq!(origin.document.interactive_links(), &[range.clone()]);
+        assert!(origin.document.include_link_stamp(&range).is_some());
+        assert!(matches!(
+            click(&mut f, start + 1..range.end).1,
+            Effect::None
+        ));
+        let (feedback, effect) = click(&mut f, range.clone());
+        assert!(matches!(effect, Effect::Project(_)));
+        assert!(!feedback.changed && !feedback.text_changed);
+        complete(&mut f.state, &f.repo, effect);
+        let destination = f.state.model().editor.document.unwrap();
+        let target = destination.id;
+        assert_ne!(target, f.file);
+        assert_eq!(&*destination.document.text, "not_parsed = [");
+
+        let dirty = "# Несохранённое значение\nkey = 42\n";
+        assert!(
+            f.state
+                .update_text(target, dirty.to_owned(), Instant::now())
+        );
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        let caret = dirty.find("key").unwrap();
+        batch.commands = vec![EditorInput::SetCaret {
+            byte: caret,
+            extend: false,
+        }];
+        f.state.apply_editor_batch(batch, Instant::now());
+        let origin = f.file;
+        action(&mut f.state, &f.repo, Action::OpenFile(origin));
+        resolve(&mut f);
+        let (feedback, effect) = click(&mut f, range);
+        assert!(matches!(effect, Effect::Changed));
+        assert!(!feedback.changed && !feedback.text_changed);
+        let destination = f.state.model().editor.document.unwrap();
+        assert_eq!(destination.id, target);
+        assert_eq!(&*destination.document.text, dirty);
+        assert_eq!(destination.editor_buffer.unwrap().primary.head, caret);
+        assert_eq!(
+            fs::read_to_string(f.root.join("packs/names.conf")).unwrap(),
+            "not_parsed = ["
+        );
+    }
+
+    #[test]
+    fn include_navigation_preserves_undo_after_autosave_of_an_open_tab() {
+        let mut f = EditingFixture::for_file("screen.conf", "include \"saved.conf\"\n");
+        let old = "# old\nkey=42\n";
+        let saved = "# xold\nkey=42\n";
+        let disk = f.root.join("saved.conf");
+        fs::write(&disk, old).unwrap();
+        resolve(&mut f);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::NavigateReference { range: 9..19 }];
+        let (_, effect) = f
+            .state
+            .apply_editor_batch_with_navigation(batch, Instant::now());
+        complete(&mut f.state, &f.repo, effect);
+        let target = f.state.model().editor.document.unwrap().id;
+        assert_ne!(target, f.file);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![
+            EditorInput::SetCaret {
+                byte: 2,
+                extend: false,
+            },
+            EditorInput::Insert("x".into()),
+        ];
+        assert!(
+            f.state
+                .apply_editor_batch(batch, Instant::now())
+                .text_changed
+        );
+        for phase in [
+            crate::workspace::SavePhase::Record,
+            crate::workspace::SavePhase::Commit,
+        ] {
+            let (job, _) = f.state.next_save(Instant::now(), true);
+            let job = job.expect("автосохранение целевой вкладки");
+            assert_eq!(job.phase, phase);
+            f.save(job).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+        let before = f
+            .state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .editor_buffer
+            .unwrap();
+
+        let origin = f.file;
+        action(&mut f.state, &f.repo, Action::OpenFile(origin));
+        resolve(&mut f);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::NavigateReference { range: 9..19 }];
+        let (_, effect) = f
+            .state
+            .apply_editor_batch_with_navigation(batch, Instant::now());
+        assert!(matches!(effect, Effect::Changed));
+        let destination = f.state.model().editor.document.unwrap();
+        assert_eq!(destination.id, target);
+        assert_eq!(destination.editor_buffer.unwrap().primary, before.primary);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::Undo];
+        assert!(
+            f.state
+                .apply_editor_batch(batch, Instant::now())
+                .text_changed
+        );
+        assert_eq!(
+            &*f.state.model().editor.document.unwrap().document.text,
+            old
+        );
+    }
+
+    #[test]
+    fn include_navigation_does_not_open_a_changed_disk_target() {
+        let mut f = EditingFixture::for_file("screen.conf", "include \"base.json\"\n");
+        fs::write(f.root.join("base.json"), "{\"old\": 1}").unwrap();
+        resolve(&mut f);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::NavigateReference { range: 9..18 }];
+        let (_, effect) = f
+            .state
+            .apply_editor_batch_with_navigation(batch, Instant::now());
+        assert!(matches!(effect, Effect::Project(_)));
+        fs::write(f.root.join("base.json"), "{\"new\": 2}").unwrap();
+        complete(&mut f.state, &f.repo, effect);
+        let doc = f.state.model().editor.document.unwrap();
+        assert_eq!(doc.id, f.file);
+        assert!(doc.document.interactive_links().is_empty());
     }
 
     #[test]
@@ -419,7 +539,12 @@ mod tests {
         verify(&f);
         fs::write(&import, "warmShade = 1\n\"warm Shade\" = 2\n").unwrap();
         watch(&mut f, "colors.conf");
-        assert!(graphed_document(&f).reference_declaration(&other).is_none());
+        assert!(
+            graphed_document(&f)
+                .analysis()
+                .and_then(|analysis| analysis.reference_declaration(&other))
+                .is_none()
+        );
         resolve(&mut f);
         let doc = graphed_document(&f);
         let analysis = doc.analysis().unwrap();

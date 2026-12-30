@@ -1,13 +1,15 @@
 //! Локальный анализ HOCON без чтения include и вычисления подстановок.
 
+mod completion;
 mod grammar;
 mod lexer;
 mod material;
 mod path;
 mod references;
 
+pub use completion::{substitution_literal, substitution_segment_prefix, substitution_trigger};
 pub use material::material_value_context;
-pub use references::{ReferenceTarget, resolver};
+pub use references::{IncludeTarget, ReferenceTarget, resolver};
 
 use std::{
     path::{Path, PathBuf},
@@ -25,6 +27,7 @@ type Syntax = Analysis<HoconHighlightKind, HoconDiagnosticKind>;
 pub struct HoconAnalysis {
     syntax: Syntax,
     references: Vec<ReferenceTarget>,
+    includes: Vec<IncludeTarget>,
     dependencies: Vec<PathBuf>,
     needs_graph: bool,
     has_declarations: bool,
@@ -58,9 +61,21 @@ impl HoconAnalysis {
         &self.references
     }
 
+    pub fn include_targets(&self) -> &[IncludeTarget] {
+        &self.includes
+    }
+
+    pub fn include_document(&self, target: &IncludeTarget) -> Option<&Path> {
+        usize::from(target.document())
+            .checked_sub(1)
+            .and_then(|i| self.dependencies.get(i))
+            .map(PathBuf::as_path)
+    }
+
     pub fn bytes(&self) -> usize {
         self.syntax.bytes()
             + self.references.capacity() * size_of::<ReferenceTarget>()
+            + self.includes.capacity() * size_of::<IncludeTarget>()
             + self.dependencies.capacity() * size_of::<PathBuf>()
             + self
                 .dependencies
@@ -69,7 +84,7 @@ impl HoconAnalysis {
                 .sum::<usize>()
     }
 
-    /// Прямой граф нужен для разрешения подстановок или проверки локального include.
+    /// Нужна проверка локальных include или разрешение подстановок через импорты.
     pub fn needs_graph(&self) -> bool {
         self.needs_graph
     }
@@ -120,6 +135,7 @@ impl HoconAnalysis {
             .map(|syntax| Self {
                 syntax,
                 references: Vec::new(),
+                includes: Vec::new(),
                 dependencies: Vec::new(),
                 needs_graph: false,
                 has_declarations: false,
@@ -250,21 +266,26 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
         .collect();
     let graph_start = Instant::now();
     result.has_declarations = complete && parsed.has_declarations;
+    let mut includes = Vec::new();
     let references = complete
         .then(|| {
-            let local = parsed.references?;
-            result.needs_graph = local.needs_graph();
-            if let Some(input) = graph.as_mut() {
+            let local = parsed.references;
+            result.needs_graph = !parsed.local_includes.is_empty()
+                || local.as_ref().is_some_and(references::Builder::needs_graph);
+            if result.needs_graph
+                && let Some(input) = graph.as_mut()
+            {
                 resolver::resolve(
                     input,
-                    local,
+                    local.unwrap_or_default(),
                     source,
                     &lexical.tokens,
                     deadline,
                     &mut result.dependencies,
+                    (&parsed.local_includes, &mut includes),
                 )
             } else {
-                local.finish(source, &lexical.tokens, deadline)
+                local?.finish(source, &lexical.tokens, deadline)
             }
         })
         .flatten();
@@ -340,6 +361,7 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
         result.set_numeric_values(parsed.numbers);
         if let Some((targets, diagnostics)) = references {
             result.references = targets;
+            result.includes = includes;
             result.diagnostics.extend(diagnostics);
         } else if graph_limited {
             result.diagnostics.push(HoconDiagnostic {

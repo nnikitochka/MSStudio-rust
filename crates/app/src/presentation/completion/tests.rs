@@ -549,3 +549,157 @@ fn declared_keys_quote_exact_names_and_replace_whole_token() {
         assert_eq!(text, expected);
     }
 }
+
+#[test]
+fn hocon_lookup_quotes_empty_and_control_names_for_display_and_insertion() {
+    let items = CompletionItems {
+        range: 3..4,
+        needs_colon: false,
+        candidates: ["", "key\nname"]
+            .into_iter()
+            .map(|name| CompletionCandidate {
+                name: name.into(),
+                right_text: None,
+                insertion: CandidateInsertion::HoconPath { quoted: false },
+            })
+            .collect(),
+        prefix: "key".into(),
+        case: CompletionCase::Preserve,
+    };
+    assert_eq!(items.display_name(0).as_deref(), Some("\"\""));
+    assert_eq!(items.display_name(1).as_deref(), Some("\"key\\nname\""));
+    assert_eq!(items.matching_indices(), [1]);
+    assert!(items.matching_fragments(1).is_empty());
+    assert_eq!(
+        items.replacement(1, 4, false),
+        Some((3..4, "\"key\\nname\"".into()))
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+mod hocon_lookup {
+    use super::*;
+    use crate::{domain::projects::WatchScope, project_io::fixtures::EditingFixture};
+    use std::{fs, time::Instant};
+
+    fn caret(fixture: &mut EditingFixture, byte: usize) {
+        let (mut batch, _) = fixture.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::SetCaret {
+            byte,
+            extend: false,
+        }];
+        assert!(
+            fixture
+                .state
+                .apply_editor_batch(batch, Instant::now())
+                .error
+                .is_none()
+        );
+    }
+
+    fn ready(request: CompletionRequest, fixture: &EditingFixture) -> CompletionItems {
+        match request.resolve(Ok(fixture.repo.clone())) {
+            CompletionOutcome::Ready(items) => items,
+            _ => panic!("ожидалось подтверждённое автодополнение HOCON"),
+        }
+    }
+
+    #[test]
+    fn intrinsic_lookup_reads_the_bound_include_and_replaces_only_the_active_path() {
+        let source = "include \"dep.conf\"\nserver.local=1\nref=${?server.poRT[]}, after=42\n";
+        let mut f = EditingFixture::for_file("root.conf", source);
+        fs::write(f.root.join("dep.conf"), "server { port=25565, pool=2 }\n").unwrap();
+        fs::write(f.root.join("unrelated.conf"), "server.power=1\n").unwrap();
+        caret(&mut f, source.find("poRT").unwrap() + 2);
+        let request = f
+            .state
+            .completion_request(false)
+            .expect("не зависит от расширений и ядра");
+        let target = request.target.clone();
+        let items = ready(request, &f);
+        let shown = items
+            .matching_indices()
+            .into_iter()
+            .map(|i| items.candidates[i].name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(shown, ["pool", "port"]);
+        assert!(!items.candidates.iter().any(|c| c.name == "power"));
+        let index = items
+            .candidates
+            .iter()
+            .position(|c| c.name == "port")
+            .unwrap();
+        let enter = items.replacement(index, target.caret, false).unwrap();
+        let tab = items.replacement(index, target.caret, true).unwrap();
+        assert_eq!(enter, tab);
+        assert_eq!(&source[enter.0.clone()], "poRT");
+        let feedback = f
+            .state
+            .apply_editor_batch(target.edit(enter.0, enter.1), Instant::now());
+        assert!(feedback.text_changed);
+        assert_eq!(
+            &*f.state.workspace.document(f.file).unwrap().text,
+            &source.replace("poRT", "port")
+        );
+        assert!(!f.state.completion_current(&target));
+    }
+
+    #[test]
+    fn incremental_lookup_preserves_snapshot_except_on_a_changed_parent_or_dependency() {
+        let source = "server { port=1, pool=2 }\nref=${server.po}\n";
+        let mut f = EditingFixture::for_file("root.conf", source);
+        caret(&mut f, source.rfind("po").unwrap() + 2);
+        let request = f.state.automatic_completion_request().unwrap();
+        let target = request.target.clone();
+        let before = f.state.completion_snapshot(&target).unwrap();
+        let mut items = match request.resolve(Err(
+            crate::domain::projects::ProjectError::StorageUnavailable,
+        )) {
+            CompletionOutcome::Ready(items) => items,
+            _ => panic!("локальная подстановка не должна требовать чтения каталога проектов"),
+        };
+        let scope = WatchScope {
+            project: target.project,
+            binding: target.binding.clone(),
+        };
+        f.state
+            .hocon_files_changed(&scope, Some(&[PathBuf::from("root.conf")]));
+        assert!(
+            f.state.completion_current(&target),
+            "собственное автосохранение не закрывает lookup"
+        );
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::Type("r".into())];
+        assert!(
+            f.state
+                .apply_editor_batch(batch, Instant::now())
+                .text_changed
+        );
+        let target = f
+            .state
+            .refresh_completion(&target, &before, &mut items)
+            .unwrap();
+        assert_eq!(items.prefix, "por");
+        assert_eq!(items.matching_indices().len(), 1);
+        assert_eq!(items.candidates[items.matching_indices()[0]].name, "port");
+        assert!(f.state.completion_current(&target));
+        f.state
+            .hocon_files_changed(&scope, Some(&[PathBuf::from("other.conf")]));
+        assert!(!f.state.completion_current(&target));
+    }
+
+    #[test]
+    fn automatic_lookup_is_not_opened_for_plain_strings_comments_or_other_formats() {
+        for (name, marked) in [
+            ("root.conf", "key=1\n# ${ke|}"),
+            ("root.conf", "key=1\nvalue=\"${ke|}\""),
+            ("root.conf", "key=1\nvalue=${key}, after=ke|"),
+            ("root.yml", "key: 1\nvalue: ${ke|}"),
+        ] {
+            let byte = marked.find('|').unwrap();
+            let mut f = EditingFixture::for_file(name, &marked.replacen('|', "", 1));
+            caret(&mut f, byte);
+            assert!(f.state.automatic_completion_request().is_none(), "{marked}");
+        }
+    }
+}

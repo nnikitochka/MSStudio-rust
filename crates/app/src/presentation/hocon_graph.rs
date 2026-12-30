@@ -5,11 +5,11 @@ use crate::{
     domain::project_files::FileKind as DiskKind,
     domain::projects::{ProjectFileId, WatchScope},
     workspace::{
-        FileId, HoconDependencyVersion, HoconDocumentPin, PreviewText, RootHealth, TextSource,
+        FileId, HoconDependencyVersion, HoconDocumentPin, HoconOverlays, PreviewText, RootHealth,
+        TextSource,
     },
 };
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -39,7 +39,7 @@ pub(crate) struct Request {
     pub(crate) origin: HoconDependencyVersion,
     pub(crate) inventory: Vec<PathBuf>,
     pub(crate) inventory_complete: bool,
-    pub(crate) overlays: BTreeMap<PathBuf, (HoconDependencyVersion, TextSource)>,
+    pub(crate) overlays: HoconOverlays,
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
@@ -93,6 +93,19 @@ impl Presentation {
     }
 
     pub(crate) fn hocon_files_changed(&mut self, scope: &WatchScope, paths: Option<&[PathBuf]>) {
+        if self
+            .workspace
+            .active_file()
+            .and_then(|id| self.workspace.file(id))
+            .and_then(|file| file.source.as_ref())
+            .is_some_and(|origin| {
+                origin.root_id() == scope.binding.id()
+                    && paths
+                        .is_none_or(|paths| paths.iter().any(|path| path != origin.relative_path()))
+            })
+        {
+            self.hocon_lookup_generation = self.hocon_lookup_generation.wrapping_add(1);
+        }
         let Some(active) = self.hocon_active.as_deref() else {
             return;
         };
@@ -114,6 +127,42 @@ impl Presentation {
         {
             self.refresh_hocon_usages();
         }
+    }
+
+    pub(super) fn hocon_overlays(
+        &self,
+        file: FileId,
+        root: crate::domain::projects::ServerRootId,
+    ) -> HoconOverlays {
+        // Только открытые изменённые буферы этой сборки. Текст передаётся по общей ссылке.
+        self.workspace
+            .open_files()
+            .iter()
+            .filter_map(|&id| {
+                if id == file || !self.workspace.edit_dirty(id) {
+                    return None;
+                }
+                let other = self.workspace.file(id)?.source.as_ref()?;
+                if other.root_id() != root {
+                    return None;
+                }
+                let doc = self.workspace.document(id)?;
+                let TextSource::Buffer(buffer) = &doc.text else {
+                    return None;
+                };
+                Some((
+                    other.relative_path().to_owned(),
+                    (
+                        HoconDependencyVersion::Open {
+                            id,
+                            generation: self.workspace.edit_generation(id),
+                            revision: buffer.revision(),
+                        },
+                        doc.text,
+                    ),
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn take_hocon_request(&mut self) -> Option<Request> {
@@ -147,36 +196,7 @@ impl Presentation {
             (Vec::new(), false)
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        // Только открытые изменённые буферы этой сборки. Текст передаётся по общей ссылке.
-        let overlays = self
-            .workspace
-            .open_files()
-            .iter()
-            .filter_map(|&id| {
-                if id == file || !self.workspace.edit_dirty(id) {
-                    return None;
-                }
-                let other = self.workspace.file(id)?.source.as_ref()?;
-                if other.root_id() != source.root_id() {
-                    return None;
-                }
-                let doc = self.workspace.document(id)?;
-                let TextSource::Buffer(buffer) = &doc.text else {
-                    return None;
-                };
-                Some((
-                    other.relative_path().to_owned(),
-                    (
-                        HoconDependencyVersion::Open {
-                            id,
-                            generation: self.workspace.edit_generation(id),
-                            revision: buffer.revision(),
-                        },
-                        doc.text,
-                    ),
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let overlays = self.hocon_overlays(file, source.root_id());
         // Несохранённые вкладки могут временно отсутствовать в частичном
         // дереве. Включаем известные HOCON-снимки в тот же ограниченный список.
         if document.has_hocon_declarations() {
@@ -266,6 +286,21 @@ impl Presentation {
     }
 
     pub(crate) fn hocon_buffer_changed(&mut self, file: FileId) {
+        if self
+            .workspace
+            .active_file()
+            .filter(|id| *id != file)
+            .and_then(|id| self.workspace.file(id))
+            .and_then(|origin| origin.source.as_ref())
+            .zip(
+                self.workspace
+                    .file(file)
+                    .and_then(|file| file.source.as_ref()),
+            )
+            .is_some_and(|(origin, changed)| origin.root_id() == changed.root_id())
+        {
+            self.hocon_lookup_generation = self.hocon_lookup_generation.wrapping_add(1);
+        }
         let Some(active) = self.hocon_active.as_deref() else {
             return;
         };

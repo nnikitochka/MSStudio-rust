@@ -626,6 +626,14 @@ impl Studio {
                 crate::presentation::EditorInput::DeleteSurrounding { .. }
             )
         });
+        let completion_typing = input.commands.iter().any(|command| {
+            matches!(
+                command,
+                crate::presentation::EditorInput::Type(_)
+                    | crate::presentation::EditorInput::Backspace
+                    | crate::presentation::EditorInput::ImeCommit(_)
+            )
+        });
         let completion_guard = self.completion_before_edit(&input);
         let (feedback, navigation) = self
             .presentation
@@ -640,6 +648,9 @@ impl Studio {
             } else {
                 self.completion.close();
             }
+        }
+        if completion_typing && feedback.text_changed && feedback.error.is_none() && !navigated {
+            self.automatic_completion_after_edit();
         }
         if surrounding {
             if !feedback.surrounding_applied || feedback.error.is_some() {

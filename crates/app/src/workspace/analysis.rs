@@ -387,6 +387,18 @@ impl SyntaxAnalysis {
             .then(|| (analysis.reference_document(target), target.declaration()))
     }
 
+    pub(crate) fn include_reference(&self, source: &Range<usize>) -> Option<&Path> {
+        let Self::Hocon(analysis) = self else {
+            return None;
+        };
+        let targets = analysis.include_targets();
+        let index = targets.partition_point(|target| target.source().start < source.start);
+        let target = targets.get(index)?;
+        analysis
+            .include_document(target)
+            .filter(|_| target.source() == *source)
+    }
+
     pub fn bytes(&self) -> usize {
         match self {
             Self::Yaml(analysis) => analysis.bytes(),
