@@ -854,8 +854,18 @@ mod tests {
                                 "{ch}"
                             );
                         }
-                        assert!(fonts.has_glyph(&plain, '😀'));
-                        assert!(fonts.has_glyph(&italic, '😀'));
+                        // Значок есть в резервном egui-icons даже без
+                        // системных шрифтов и опциональных цветных эмодзи.
+                        let fallback = egui::special_emojis::GIT;
+                        for font in [&plain, &italic] {
+                            let faces = fonts.characters(&font.family).get(&fallback).unwrap();
+                            assert!(faces.iter().any(|name| name == "egui-icons"));
+                            assert!(fonts.has_glyph(font, fallback));
+                        }
+                        assert_eq!(
+                            fonts.glyph_width(&plain, fallback),
+                            fonts.glyph_width(&italic, fallback)
+                        );
                     });
                 })
                 .drop_without_applying_deltas();
