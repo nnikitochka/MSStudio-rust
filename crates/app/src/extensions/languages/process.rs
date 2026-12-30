@@ -421,6 +421,87 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn same_trusted_bridge_runs_an_unrelated_synthetic_language() {
+        let area = Fixture::create();
+        let executable = area.0.join("fixture-language");
+        let code = area.0.join("fixture.rs");
+        // Независимый синтетический провайдер не использует анализатор,
+        // пакет и идентификатор Skript. Нужен только транспорт редактора.
+        fs::write(&code, r##"
+use std::io::{self, Read, Write};
+fn main() -> io::Result<()> {
+    let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
+    while let Ok(()) = read(&mut stdin, &mut stdout) {}
+    Ok(())
+}
+fn read(stdin: &mut impl Read, stdout: &mut impl Write) -> io::Result<()> {
+    let mut length = [0; 4];
+    stdin.read_exact(&mut length)?;
+    let mut body = vec![0; u32::from_le_bytes(length) as usize];
+    stdin.read_exact(&mut body)?;
+    let body = String::from_utf8(body).unwrap();
+    let snapshot = body.split("\"snapshot\":").nth(1).unwrap().split_inclusive('}').next().unwrap();
+    let value = if body.contains("\"kind\":\"analyze\"") {
+        r#"{"kind":"analysis","value":{"coverage":"complete","highlights":[{"range":{"start":0,"end":3},"role":"keyword"}],"diagnostics":[],"folds":[],"hovers":[]}}"#
+    } else {
+        r#"{"kind":"completion","value":{"range":{"start":0,"end":3},"prefix":"sum","candidates":[{"label":"summation","insert":"summation","detail":"synthetic"}]}}"#
+    };
+    let reply = format!(r#"{{"api_version":1,"snapshot":{snapshot},"output":{value}}}"#);
+    stdout.write_all(&(reply.len() as u32).to_le_bytes())?;
+    stdout.write_all(reply.as_bytes())?;
+    stdout.flush()
+}
+"##).unwrap();
+        let compile = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "-C", "strip=symbols", "-o"])
+            .arg(&executable)
+            .arg(&code)
+            .status()
+            .unwrap();
+        assert!(compile.success());
+        let hash: String = Sha256::digest(fs::read(&executable).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let provider = Provider {
+            descriptor: ProviderDescriptor {
+                id: "synthetic".into(),
+                name: "Synthetic".into(),
+                sha256: hash,
+                artifact_owner: None,
+                extensions: vec!["synthetic".into()],
+                exclusions: vec![],
+            },
+            executable,
+            active: true,
+        };
+        let session = Session::spawn(&provider).unwrap();
+        let cancel = AtomicBool::new(false);
+        let source = |serial, operation| Request {
+            api_version: API_VERSION,
+            snapshot: Snapshot {
+                request: serial,
+                document: 1,
+                context: 0,
+            },
+            source: "sum".into(),
+            profile: None,
+            operation,
+        };
+        let analyzed = session
+            .call(source(1, Operation::Analyze), &cancel)
+            .unwrap();
+        assert!(matches!(analyzed.output, Output::Analysis(a) if a.highlights.len() == 1));
+        let completed = session
+            .call(source(2, Operation::Complete { caret: 3 }), &cancel)
+            .unwrap();
+        assert!(
+            matches!(completed.output, Output::Completion(Some(c)) if c.candidates[0].insert == "summation")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sleeping_child_cannot_outlive_failed_session() {
         // Процесс не читает stdin и гарантированно не отвечает по протоколу.
         // Здесь проверяется настоящий тайм-аут, а не случайная задержка.
