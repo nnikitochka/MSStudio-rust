@@ -99,6 +99,7 @@ def main():
     target = (args.target_dir or workspace / "target").resolve()
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     suffix = ".exe" if os.name == "nt" else ""
+    manifest_digest = sha256(args.catalog_manifest) if args.catalog_manifest is not None else None
     catalogs, files = read_catalogs(args.catalog_manifest)
     notices, coverage = read_notices(args.catalog_manifest, catalogs)
     env.pop("MSSTUDIO_SKRIPT_RELEASE_CATALOG_FILE", None)
@@ -133,6 +134,8 @@ def main():
     if directory.is_symlink() or not directory.is_dir():
         raise OSError("каталог установки языковых провайдеров недоверенный")
     destination = directory / f"msstudio-language-skript{suffix}"
+    if args.catalog_manifest is not None and sha256(args.catalog_manifest) != manifest_digest:
+        raise ValueError("список справочников изменился во время сборки")
     if files:
         catalog_dir = directory / "skript-catalogs"
         catalog_dir.mkdir(exist_ok=True)
@@ -144,6 +147,7 @@ def main():
             if sha256(asset) != catalog["sha256"]:
                 raise ValueError(f"изменился справочник {path.name} при копировании")
         copy_notices(catalog_dir, notices, coverage)
+        copy_atomic(args.catalog_manifest, catalog_dir / "manifest.json")
     copy_atomic(program, destination)
     print(release / f"msstudio{suffix}")
     print(destination)
