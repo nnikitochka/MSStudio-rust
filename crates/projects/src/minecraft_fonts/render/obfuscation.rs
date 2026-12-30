@@ -1,6 +1,6 @@
 //! Маска меняет только нарисованный глиф. Исходный текст, перенос,
 //! продвижения и координаты ввода были определены до выбора его замены.
-use super::ObfuscationCatalog;
+use super::{ObfuscationCatalog, ObfuscationSprite};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -11,9 +11,9 @@ pub struct LoadedObfuscation {
 
 impl LoadedObfuscation {
     pub(super) fn from_bundle(bundle: &crate::minecraft_fonts::FontBundle) -> Self {
-        match ObfuscationCatalog::build(bundle) {
+        match ObfuscationCatalog::open(bundle) {
             Ok(catalog) => Self {
-                catalog: Arc::new(catalog),
+                catalog,
                 partial: false,
             },
             Err(_) => Self {
@@ -29,6 +29,9 @@ pub struct ObfuscatedInk {
     pub catalog: Arc<ObfuscationCatalog>,
     pub cells: Vec<ObfuscatedCell>,
     pub atlas: InkAtlas,
+    /// Первый кадр создаётся тем же фоновым заданием, что и растр. При
+    /// передаче текстуры в UI эта временная выборка сразу освобождается.
+    pub first_frame: Option<InkImage>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,10 +48,9 @@ impl ObfuscatedInk {
             let [w, h] = catalog.bucket_extent(cell.bucket);
             tile = [tile[0].max(w), tile[1].max(h)];
         }
-        let columns = ((cells.len() * tile[1].max(1)) as f64 / tile[0].max(1) as f64)
-            .sqrt()
-            .ceil() as usize;
-        let columns = columns.clamp(1, cells.len().max(1));
+        let max_cols = (1023 / tile[0].max(1)).max(1);
+        let rows = cells.len().div_ceil(max_cols).max(1);
+        let columns = cells.len().div_ceil(rows).max(1);
         // Белый texel для декораций резервируется независимо от glyph ink.
         let size = [
             1 + columns * tile[0],
@@ -57,6 +59,7 @@ impl ObfuscatedInk {
         Self {
             catalog,
             cells,
+            first_frame: None,
             atlas: InkAtlas {
                 tile,
                 columns,
@@ -64,18 +67,125 @@ impl ObfuscatedInk {
             },
         }
     }
+    pub(super) fn prepare_first_frame(&mut self) {
+        let bytes = self.texture_bytes();
+        // Запас не больше общего бюджета изображений. Отсутствие памяти
+        // не превращает структуру с произвольным атласом в огромный буфер.
+        if bytes > 4_000_000 {
+            return;
+        }
+        let mut frame = InkImage {
+            rgba: vec![0; bytes],
+            metrics: vec![InkMetrics::default(); self.cells.len()],
+        };
+        frame.rgba[..4].fill(255);
+        let keys = self
+            .cells
+            .iter()
+            .map(|c| {
+                (
+                    c.bucket,
+                    obfuscation_index(0, u64::from(c.source), self.catalog.bucket_len(c.bucket)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut start = 0;
+        while start < keys.len() {
+            let mut end = (start + 64).min(keys.len());
+            let samples = loop {
+                match self.catalog.sample(&keys[start..end], 16_000) {
+                    Ok(s) => break Some(s),
+                    Err(_) if end - start > 1 => end = start + (end - start) / 2,
+                    Err(_) => break None,
+                }
+            };
+            for (i, &(bucket, index)) in keys[start..end].iter().enumerate() {
+                let sprite = samples.as_ref().and_then(|s| s.sprite(bucket, index));
+                frame.metrics[start + i] = self.atlas.write(
+                    &mut frame.rgba,
+                    self.atlas.size[0],
+                    self.atlas.slot(start + i),
+                    self.catalog.bucket_extent(bucket),
+                    sprite,
+                );
+            }
+            start = end;
+        }
+        self.first_frame = Some(frame);
+    }
     pub fn texture_bytes(&self) -> usize {
         self.atlas.size[0] * self.atlas.size[1] * 4
     }
 }
 
 impl InkAtlas {
+    pub fn cell_size(&self) -> [usize; 2] {
+        self.tile
+    }
+
+    /// Преобразуем только выбранный компактный спрайт, не распаковывая всю строку.
+    pub fn write(
+        &self,
+        image: &mut [u8],
+        stride: usize,
+        at: [usize; 2],
+        extent: [usize; 2],
+        sprite: Option<ObfuscationSprite<'_>>,
+    ) -> InkMetrics {
+        let metrics = sprite.map_or_else(
+            || InkMetrics {
+                width: extent[0].min(10) as u8,
+                height: extent[1].min(16) as u8,
+                ascent: 14,
+                bold_offset: 2,
+            },
+            |s| InkMetrics {
+                width: s.width as u8,
+                height: s.height as u8,
+                ascent: s.ascent as i8,
+                bold_offset: s.bold_offset as i8,
+            },
+        );
+        let w = usize::from(metrics.width);
+        let h = usize::from(metrics.height);
+        for y in 0..h {
+            let offset = ((at[1] + y) * stride + at[0]) * 4;
+            let row = &mut image[offset..offset + w * 4];
+            if let Some(s) = sprite {
+                s.write_row(y, row);
+            } else {
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let a = if x < 2 || x + 2 >= w || y < 2 || y + 2 >= h {
+                        255
+                    } else {
+                        0
+                    };
+                    pixel.copy_from_slice(&[255, 255, 255, a]);
+                }
+            }
+        }
+        metrics
+    }
     pub fn slot(&self, index: usize) -> [usize; 2] {
         [
             1 + (index % self.columns) * self.tile[0],
             (index / self.columns) * self.tile[1],
         ]
     }
+}
+
+#[derive(Debug)]
+pub struct InkImage {
+    pub rgba: Vec<u8>,
+    pub metrics: Vec<InkMetrics>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InkMetrics {
+    pub width: u8,
+    pub height: u8,
+    pub ascent: i8,
+    pub bold_offset: i8,
 }
 
 #[derive(Clone, Copy, Debug)]

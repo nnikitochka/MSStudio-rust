@@ -5,10 +5,9 @@ use eframe::egui::{
     vec2,
 };
 use msstudio::minecraft_fonts::render::{
-    InkAtlas, ObfuscatedCell, ObfuscatedInk, ObfuscationSprite, obfuscation_index,
+    GlyphSamples, InkMetrics, ObfuscatedCell, ObfuscatedInk, obfuscation_index,
 };
 use std::{
-    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -17,6 +16,7 @@ use std::{
 };
 
 pub(super) mod native;
+mod sampler;
 
 pub(super) fn set_animation(ctx: &Context, enabled: bool) {
     let id = Id::unique("minecraft-obfuscated-animation");
@@ -27,27 +27,33 @@ pub(super) fn set_animation(ctx: &Context, enabled: bool) {
     });
 }
 
+fn animation_enabled(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::unique("minecraft-obfuscated-animation")))
+        .unwrap_or(true)
+        && ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+}
+
 pub(super) fn frame(painter: &Painter, rect: Rect) -> Option<u64> {
     if !painter.is_visible() || !rect.intersect(painter.clip_rect()).is_positive() {
         return None;
     }
     let ctx = painter.ctx();
-    if !ctx
-        .data(|d| d.get_temp::<bool>(Id::unique("minecraft-obfuscated-animation")))
-        .unwrap_or(true)
-        || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
-    {
-        return Some(0);
-    }
+    Some(if animation_enabled(ctx) {
+        next_frame(ctx)
+    } else {
+        0
+    })
+}
+
+fn next_frame(ctx: &Context) -> u64 {
     // Клиент выбирает при отрисовке, не по игровому tick. IDE сама
     // запрашивает не более 60 кадров/с только пока видна меняющаяся маска.
     ctx.request_repaint_after(Duration::from_secs_f64(1.0 / 60.));
-    Some(ctx.cumulative_frame_nr().wrapping_add(1))
+    ctx.cumulative_frame_nr().wrapping_add(1)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Key {
-    phase: u64,
     rect: Rect,
     clip: Rect,
     scale: f32,
@@ -57,6 +63,7 @@ struct Key {
 struct Layer {
     key: Option<Key>,
     texture: Option<TextureHandle>,
+    metrics: Vec<InkMetrics>,
     mesh: Option<Arc<Mesh>>,
 }
 
@@ -67,14 +74,28 @@ pub(super) struct GameInk {
 }
 
 impl GameInk {
-    pub(super) fn new(ink: ObfuscatedInk) -> Self {
+    pub(super) fn new(mut ink: ObfuscatedInk, ctx: &Context) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let frame = ink
+            .first_frame
+            .take()
+            .expect("первый кадр подготовлен worker");
+        let texture = ctx.load_texture(
+            "minecraft-mask-ink",
+            egui::ColorImage::from_rgba_unmultiplied(ink.atlas.size, &frame.rgba),
+            TextureOptions::NEAREST,
+        );
+        let layer = Layer {
+            texture: Some(texture),
+            metrics: frame.metrics,
+            ..Layer::default()
+        };
         Self {
             ink,
             seed: NEXT
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_mul(0xd1342543de82ef95),
-            layer: Mutex::default(),
+            layer: Mutex::new(layer),
         }
     }
 
@@ -85,6 +106,7 @@ impl GameInk {
     pub(super) fn retained_bytes(&self) -> usize {
         let state = self.layer.lock().unwrap();
         self.ink.cells.capacity() * size_of::<ObfuscatedCell>()
+            + state.metrics.capacity() * size_of::<InkMetrics>()
             + state.mesh.as_ref().map_or(0, |m| {
                 m.vertices.capacity() * size_of::<egui::epaint::Vertex>()
                     + m.indices.capacity() * size_of::<u32>()
@@ -107,46 +129,64 @@ impl GameInk {
             );
             source_cell.intersect(clip).is_positive()
         };
-        let mut visible_cells = self
+        let mut rows = self
             .ink
             .cells
             .iter()
-            .filter(|cell| visible(cell))
+            .enumerate()
+            .filter(|(_, c)| visible(c))
             .peekable();
-        if visible_cells.peek().is_none() {
+        if rows.peek().is_none() {
             return;
         }
-        let animated = visible_cells.clone().any(|c| {
+        let animated = rows.clone().any(|(_, c)| {
             self.ink.catalog.bucket_len(c.bucket) > 1
                 && self.ink.catalog.bucket_extent(c.bucket) != [0, 0]
         });
-        let phase = if animated {
-            frame(painter, rect).unwrap_or(0)
-        } else {
-            0
-        };
-        let key = Key {
-            phase,
-            rect,
-            clip,
-            scale,
-        };
+        let key = Key { rect, clip, scale };
         let mut layer = self.layer.lock().unwrap();
-        if layer.key != Some(key) {
-            let mut atlas = FrameAtlas::default();
-            let mut cells = Vec::new();
-            for cell in visible_cells {
-                let index = obfuscation_index(
-                    phase,
-                    (if phase == 0 { 0 } else { self.seed }).wrapping_add(u64::from(cell.source)),
-                    self.ink.catalog.bucket_len(cell.bucket),
-                );
-                let sprite = atlas.add((cell.bucket, index), || {
-                    self.ink.catalog.sprite(cell.bucket, index)
-                });
-                cells.push((cell, sprite));
+        let mut redraw = layer.key != Some(key);
+        if animated && animation_enabled(painter.ctx()) {
+            let hash = rows.clone().fold(self.seed, |key, (_, c)| {
+                key.rotate_left(11).wrapping_mul(0x9e3779b185ebca87) ^ u64::from(c.source)
+            });
+            let owner = Id::unique(hash);
+            if !sampler::muted(painter.ctx(), owner, &self.ink.catalog) {
+                let phase = next_frame(painter.ctx());
+                let keys = rows
+                    .clone()
+                    .map(|(_, c)| {
+                        (
+                            c.bucket,
+                            obfuscation_index(
+                                phase,
+                                self.seed.wrapping_add(u64::from(c.source)),
+                                self.ink.catalog.bucket_len(c.bucket),
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(batch) =
+                    sampler::ready(painter.ctx(), &self.ink.catalog, owner, &keys, phase)
+                {
+                    debug_assert!(batch.phase != 0);
+                    let updates = rows
+                        .clone()
+                        .skip(batch.offset)
+                        .zip(batch.keys.iter())
+                        .map(|((slot, c), &(bucket, index))| {
+                            debug_assert_eq!(c.bucket, bucket);
+                            (slot, bucket, index)
+                        })
+                        .collect::<Vec<_>>();
+                    redraw |= layer.update(&self.ink, &updates, &batch.glyphs);
+                }
             }
-            layer.update(painter.ctx(), key, self.ink.atlas, atlas, &cells);
+        }
+        // Даже пока случайные глифы читаются, уже готовый GPU-кадр
+        // следует за строкой и учитывает новую видимую область.
+        if redraw {
+            layer.remesh(&self.ink, key, rows);
         }
         if let Some(mesh) = &layer.mesh {
             painter
@@ -156,109 +196,77 @@ impl GameInk {
     }
 }
 
-/// Атлас только глифов, действительно выбранных для видимой маски кадра.
-/// Нет растеризации строки/фона, декодирования ZIP или отдельных upload на знак.
-#[derive(Default)]
-struct FrameAtlas<'a> {
-    sprites: Vec<Sprite<'a>>,
-    indices: HashMap<(i32, usize), usize>,
-}
-enum Sprite<'a> {
-    Font(ObfuscationSprite<'a>),
-    Missing,
-}
-
-impl<'a> FrameAtlas<'a> {
-    fn add(
-        &mut self,
-        key: (i32, usize),
-        get: impl FnOnce() -> Option<ObfuscationSprite<'a>>,
-    ) -> usize {
-        *self.indices.entry(key).or_insert_with(|| {
-            let index = self.sprites.len();
-            self.sprites
-                .push(get().map_or(Sprite::Missing, Sprite::Font));
-            index
-        })
-    }
-}
-
-impl Sprite<'_> {
-    fn metrics(&self) -> (usize, usize, i32, i32) {
-        match self {
-            Self::Font(s) => (s.width, s.height, s.ascent, s.bold_offset),
-            // SpecialGlyphs.MISSING: ширина 5, высота 8, bearingTop 7
-            // в игровых единицах; растр MS Studio двойного разрешения.
-            Self::Missing => (10, 16, 14, 2),
-        }
-    }
-
-    fn row(&self, y: usize, target: &mut [u8]) {
-        match self {
-            Self::Font(s) => s.write_row(y, target),
-            Self::Missing => {
-                for (x, pixel) in target.chunks_exact_mut(4).enumerate() {
-                    let alpha = if !(2..8).contains(&x) || !(2..14).contains(&y) {
-                        255
-                    } else {
-                        0
-                    };
-                    pixel.copy_from_slice(&[255, 255, 255, alpha]);
-                }
-            }
-        }
-    }
-}
-
 impl Layer {
+    /// Слоты постоянно принадлежат ячейкам. При запоздалой или ограниченной
+    /// выборке остальные символы не исчезают и не выдают исходный текст.
     fn update(
         &mut self,
-        ctx: &Context,
+        ink: &ObfuscatedInk,
+        mut updates: &[(usize, i32, usize)],
+        samples: &GlyphSamples,
+    ) -> bool {
+        let [tile_w, tile_h] = ink.atlas.cell_size();
+        if tile_w == 0 || tile_h == 0 || updates.is_empty() {
+            return false;
+        }
+        let texture = self.texture.as_mut().expect("атлас уже загружен");
+        let mut changed = false;
+        while let Some(&(first, _, _)) = updates.first() {
+            let [x, y] = ink.atlas.slot(first);
+            let n = 1 + updates
+                .iter()
+                .skip(1)
+                .enumerate()
+                .take_while(|(i, (slot, _, _))| {
+                    *slot == first + *i + 1 && ink.atlas.slot(*slot)[1] == y
+                })
+                .count();
+            let width = n * tile_w;
+            let mut rgba = vec![0; width * tile_h * 4];
+            for (i, &(slot, bucket, index)) in updates[..n].iter().enumerate() {
+                let metrics = ink.atlas.write(
+                    &mut rgba,
+                    width,
+                    [i * tile_w, 0],
+                    ink.catalog.bucket_extent(bucket),
+                    samples.sprite(bucket, index),
+                );
+                changed |= self.metrics[slot] != metrics;
+                self.metrics[slot] = metrics;
+            }
+            texture.set_partial(
+                [x, y],
+                egui::ColorImage::from_rgba_unmultiplied([width, tile_h], &rgba),
+                TextureOptions::NEAREST,
+            );
+            updates = &updates[n..];
+        }
+        changed
+    }
+
+    fn remesh<'a>(
+        &mut self,
+        ink: &ObfuscatedInk,
         key: Key,
-        layout: InkAtlas,
-        atlas: FrameAtlas<'_>,
-        cells: &[(&ObfuscatedCell, usize)],
+        cells: impl Iterator<Item = (usize, &'a ObfuscatedCell)>,
     ) {
-        let mut width = 1;
-        let mut height = 1;
-        for (index, s) in atlas.sprites.iter().enumerate() {
-            let [x, y] = layout.slot(index);
-            let (w, h, _, _) = s.metrics();
-            if w > 0 && h > 0 {
-                width = width.max(x + w);
-                height = height.max(y + h);
-            }
-        }
-        let mut rgba = vec![0; width * height * 4];
-        rgba[..4].fill(255);
-        for (index, s) in atlas.sprites.iter().enumerate() {
-            let [x, y] = layout.slot(index);
-            let (w, h, _, _) = s.metrics();
-            if w == 0 || h == 0 {
-                continue;
-            }
-            for row in 0..h {
-                let start = ((row + y) * width + x) * 4;
-                s.row(row, &mut rgba[start..start + w * 4]);
-            }
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        if self.texture.is_none() {
-            let blank = egui::ColorImage::filled(layout.size, Color32::TRANSPARENT);
-            self.texture =
-                Some(ctx.load_texture("minecraft-mask-ink", blank, TextureOptions::NEAREST));
-        }
-        let texture = self.texture.as_mut().unwrap();
-        texture.set_partial([0, 0], image, TextureOptions::NEAREST);
+        let layout = ink.atlas;
+        let texture = self.texture.as_ref().expect("атлас уже загружен");
         let [tw, th] = texture.resolution();
         let mut mesh = Mesh::with_texture(texture.id());
         let uv = |x: usize, y: usize| pos2(x as f32 / tw as f32, y as f32 / th as f32);
         let at_white = pos2(0.5 / tw as f32, 0.5 / th as f32);
         let white = Rect::from_min_max(at_white, at_white);
         let pos = |x: i32, y: i32| key.rect.min + vec2(x as f32, y as f32) * key.scale;
-        for &(c, index) in cells {
+        for (index, c) in cells {
             let [u, v] = layout.slot(index);
-            let (w, h, ascent, bold_offset) = atlas.sprites[index].metrics();
+            let m = self.metrics[index];
+            let (w, h, ascent, bold_offset) = (
+                usize::from(m.width),
+                usize::from(m.height),
+                i32::from(m.ascent),
+                i32::from(m.bold_offset),
+            );
             let tint = Color32::from_rgb(c.foreground[0], c.foreground[1], c.foreground[2]);
             let shear = |row: usize| {
                 if c.italic {
@@ -351,12 +359,13 @@ mod tests {
                 .render_inline(&styled.text, &styled.spans, [255; 3], 2048, bytes - 1)
                 .is_err()
         );
-        let ink = GameInk::new(raster.obfuscation.unwrap());
         let ctx = Context::default();
+        let ink = GameInk::new(raster.obfuscation.unwrap(), &ctx);
         let mut identity = None;
-        for n in 0..15 {
-            let enabled = n < 10;
-            let clipped = n >= 13;
+        let mut active_uploads = 0;
+        for n in 0..40 {
+            let enabled = n < 30;
+            let clipped = n >= 36;
             let out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 set_animation(ui.ctx(), enabled);
                 let mut target = Rect::from_min_size(
@@ -381,14 +390,16 @@ mod tests {
                 .set
                 .get(&id)
                 .map_or(0, |changes| changes.len());
-            if n > 10 {
-                assert_eq!(uploads, 0);
-            } else {
-                assert!(uploads > 0);
+            if !enabled || clipped {
+                assert_eq!(uploads, 0, "не загружаем маску для OFF/невидимого значения");
+            } else if n > 0 && uploads != 0 {
+                active_uploads += 1;
             }
             drop(lock);
             out.drop_without_applying_deltas();
+            std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(active_uploads >= 3, "фоновые выборки должны попадать в GPU");
     }
 
     #[test]

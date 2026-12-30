@@ -286,7 +286,15 @@ fn game_scene_wraps_to_width_limits_rows_and_masks_obfuscated_ink() {
     let cell = &ink.cells[0];
     assert_eq!(cell.bucket, 3);
     assert_eq!(ink.catalog.bucket_len(cell.bucket), 1);
-    assert_eq!(ink.catalog.sprite(cell.bucket, 0).unwrap().width, 4);
+    assert_eq!(
+        ink.catalog
+            .sample(&[(cell.bucket, 0)], 2_000)
+            .unwrap()
+            .sprite(cell.bucket, 0)
+            .unwrap()
+            .width,
+        4
+    );
     assert_eq!(masked.rows(), reference.rows());
     assert_eq!(masked.byte_at(0., 11.), reference.byte_at(0., 11.));
 }
@@ -303,7 +311,7 @@ fn obfuscation_is_ink_only_and_shares_version_resources_across_renders() {
     let layout = plain
         .render_inline("A ЖA", &[], [255; 3], 512, 100000)
         .unwrap();
-    assert!(font.obfuscation.get().is_none());
+    assert!(font.obfuscation.is_empty());
     let active = plain.with_obfuscation(&font);
     for spelling in [
         "&kA Ж&rA",
@@ -328,7 +336,7 @@ fn obfuscation_is_ink_only_and_shares_version_resources_across_renders() {
         );
         assert!(std::sync::Arc::ptr_eq(
             &ink.catalog,
-            &font.obfuscation.get().unwrap().catalog
+            active.catalog.as_ref().unwrap()
         ));
     }
     let styled = parse("&c&k&l&o&nЖ&fA", FormatPolicy::LOGS);

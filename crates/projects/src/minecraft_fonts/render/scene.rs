@@ -75,7 +75,7 @@ impl SceneGeometry {
         }
         let mut prepared =
             PreviewGlyphs::new(bundle, text_tokens.iter().map(|token| token.character))?;
-        if spans.iter().any(|span| span.style.obfuscated) {
+        if PreviewGlyphs::needs_obfuscation(bundle, text, spans) {
             prepared = prepared.with_obfuscation(bundle);
         }
         let PreviewGlyphs {
@@ -122,7 +122,7 @@ impl SceneGeometry {
                 .filter(|span| span.range.contains(&at))
                 .map_or_else(Style::default, |span| span.style)
         };
-        paint_lines(
+        let mut raster = paint_lines(
             &self.lines,
             &self.glyphs,
             (self.width, self.limits.centered),
@@ -130,7 +130,9 @@ impl SceneGeometry {
             self.catalog.as_ref(),
             default_rgb,
             style_at,
-        )
+        );
+        raster.prepare_mask();
+        raster
     }
 
     pub fn rows(&self) -> &[SceneBounds] {

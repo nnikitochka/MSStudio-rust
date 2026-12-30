@@ -15,9 +15,9 @@ mod obfuscation;
 mod scene;
 mod unihex;
 
-pub use catalog::{ObfuscationCatalog, ObfuscationSprite};
+pub use catalog::{GlyphSamples, ObfuscationCache, ObfuscationCatalog, ObfuscationSprite};
 pub use obfuscation::{
-    InkAtlas, LoadedObfuscation, ObfuscatedCell, ObfuscatedInk, obfuscation_index,
+    InkAtlas, InkMetrics, LoadedObfuscation, ObfuscatedCell, ObfuscatedInk, obfuscation_index,
 };
 pub use scene::{SceneBounds, SceneGeometry, SceneLimits};
 
@@ -73,6 +73,35 @@ pub struct RasterPreview {
 }
 
 impl RasterPreview {
+    fn prepare_mask(&mut self) {
+        let Some(ink) = &mut self.obfuscation else {
+            return;
+        };
+        ink.prepare_first_frame();
+        if ink.first_frame.is_some() {
+            return;
+        }
+        // Непомерный атлас пользовательского шрифта: ограниченный missing-
+        // контур вместо раскрытия исходного текста или выделения гигабайтов.
+        for cell in &ink.cells {
+            for y in (cell.baseline - 14).max(0)..(cell.baseline + 2).min(self.height as i32) {
+                for x in cell.x.max(0)..(cell.x + 10).min(self.width as i32) {
+                    if x - cell.x >= 2
+                        && x - cell.x < 8
+                        && y - cell.baseline >= -12
+                        && y - cell.baseline < 0
+                    {
+                        continue;
+                    }
+                    let off = (y as usize * self.width as usize + x as usize) * 4;
+                    self.rgba[off..off + 3].copy_from_slice(&cell.foreground);
+                    self.rgba[off + 3] = 255;
+                }
+            }
+        }
+        self.partial = true;
+        self.obfuscation = None;
+    }
     pub fn texture_bytes(&self) -> usize {
         self.rgba.len()
             + self
@@ -383,12 +412,21 @@ impl PreviewGlyphs {
             inline_metrics: InlineMetrics::for_bundle(bundle),
         })
     }
+    pub fn needs_obfuscation(bundle: &FontBundle, text: &str, spans: &[Span]) -> bool {
+        spans.iter().take(MAX_SPANS).any(|s| {
+            s.style.obfuscated
+                && text.get(s.range.clone()).is_some_and(|s| {
+                    s.chars()
+                        .take(MAX_SCALARS)
+                        .any(|ch| !ch.is_control() && ObfuscationCatalog::applies_in(bundle, ch))
+                })
+        })
+    }
+
     /// Вызывается только для пакета, в котором есть активная маска.
     pub fn with_obfuscation(mut self, bundle: &FontBundle) -> Self {
-        let saved = bundle
-            .obfuscation
-            .get_or_init(|| LoadedObfuscation::from_bundle(bundle));
-        self.catalog = Some(std::sync::Arc::clone(&saved.catalog));
+        let saved = LoadedObfuscation::from_bundle(bundle);
+        self.catalog = Some(saved.catalog);
         self.partial |= saved.partial;
         self
     }
@@ -429,7 +467,7 @@ impl PreviewGlyphs {
         {
             return Err(PreviewError::ResourceLimit);
         }
-        let image = render_lines(
+        let mut image = render_lines(
             &[line],
             false,
             &self.glyphs,
@@ -445,19 +483,22 @@ impl PreviewGlyphs {
         {
             return Err(PreviewError::ResourceLimit);
         }
+        image.prepare_mask();
         Ok(image)
     }
 
     pub fn render(&self, text: &str, spans: &[Span], default_rgb: [u8; 3]) -> RasterPreview {
         let (tokens, text_limited) = tokens(text, spans);
-        render(
+        let mut result = render(
             tokens,
             text_limited,
             &self.glyphs,
             self.partial,
             self.catalog.as_ref(),
             default_rgb,
-        )
+        );
+        result.prepare_mask();
+        result
     }
 }
 
@@ -469,7 +510,7 @@ pub fn rasterize_preview(
     default_rgb: [u8; 3],
 ) -> Result<RasterPreview, PreviewError> {
     let mut glyphs = PreviewGlyphs::new(bundle, styled.text.chars().take(MAX_SCALARS))?;
-    if styled.spans.iter().any(|span| span.style.obfuscated) {
+    if PreviewGlyphs::needs_obfuscation(bundle, &styled.text, &styled.spans) {
         glyphs = glyphs.with_obfuscation(bundle);
     }
     let mut result = glyphs.render(&styled.text, &styled.spans, default_rgb);

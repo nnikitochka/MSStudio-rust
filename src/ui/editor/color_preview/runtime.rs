@@ -633,9 +633,9 @@ impl Runtime {
                                         texture,
                                         width: bitmap.width,
                                         height: bitmap.height,
-                                        obfuscation: bitmap
-                                            .obfuscation
-                                            .map(crate::ui::obfuscation::GameInk::new),
+                                        obfuscation: bitmap.obfuscation.map(|ink| {
+                                            crate::ui::obfuscation::GameInk::new(ink, ctx)
+                                        }),
                                         fallbacks: bitmap.fallbacks,
                                         caret_x: bitmap.caret_x,
                                     })
@@ -709,11 +709,9 @@ impl Runtime {
                         .flat_map(|v| v.styled.text.chars()),
                 )
                 .ok()?;
-                if rows
-                    .iter()
-                    .flat_map(|(_, row)| &row.values)
-                    .any(|value| value.styled.spans.iter().any(|span| span.style.obfuscated))
-                {
+                if rows.iter().flat_map(|(_, row)| &row.values).any(|value| {
+                    PreviewGlyphs::needs_obfuscation(b, &value.styled.text, &value.styled.spans)
+                }) {
                     Some(glyphs.with_obfuscation(b))
                 } else {
                     Some(glyphs)
