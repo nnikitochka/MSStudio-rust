@@ -626,7 +626,10 @@ def entries(path, data, templates=None, table_api=False):
             call = legacy(ts, groups, i, tables)
         if has_modern_api and ts[i] == "register":
             call = modern(ts, groups, i, templates, inherited)
-        if call is None and ts[i].startswith("new") and "com.github.shanebeee.skr.Registration" in names:
+        if call is None and ts[i].startswith("new") and names & {
+            "com.github.shanebeee.skr.Registration",
+            "com.shanebeestudios.skbee.api.registration.Registration",
+        }:
             call = skbee_registration(ts, groups, i)
         if call is None and ts[i] in templates:
             call = property_call(ts, groups, i, inherited, templates, shadowed)
