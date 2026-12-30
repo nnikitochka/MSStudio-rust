@@ -9,7 +9,8 @@ use std::{
     sync::OnceLock,
 };
 
-use msstudio_extensions::{DisabledExtensions, language::ProviderDescriptor};
+use msstudio_extensions::{DisabledExtensions, Registry, language::ProviderDescriptor};
+use msstudio_projects::session::{InstalledLanguageProvider, SessionRepository};
 
 static INSTALLED: OnceLock<Box<[Provider]>> = OnceLock::new();
 
@@ -17,24 +18,16 @@ pub(crate) struct Provider {
     descriptor: ProviderDescriptor,
     executable: PathBuf,
     active: bool,
+    installed: Option<InstalledLanguageProvider>,
 }
 
 impl Provider {
-    pub(crate) fn id(&self) -> &str {
-        &self.descriptor.id
+    pub(crate) fn installed_package(&self) -> Option<&InstalledLanguageProvider> {
+        self.installed.as_ref()
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.descriptor.name
-    }
-
-    pub(crate) fn target(&self) -> String {
-        self.descriptor
-            .extensions
-            .iter()
-            .map(|ext| format!("*.{ext}"))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     fn plugin_profile(
@@ -142,42 +135,46 @@ fn profile(
     })
 }
 
-pub(crate) fn initialize(preferences: Option<&DisabledExtensions>) -> bool {
-    let source = option_env!("MSSTUDIO_RELEASE_LANGUAGE_PROVIDERS").unwrap_or("[]");
-    let Some(descriptors) = ProviderDescriptor::from_release_manifest(source.as_bytes()) else {
-        return true;
-    };
-    if descriptors.is_empty() {
-        let _ = INSTALLED.set(Box::new([]));
-        return false;
+pub(crate) fn initialize(
+    repository: &SessionRepository,
+    preferences: Option<&DisabledExtensions>,
+    declarative: &Registry,
+) -> bool {
+    let (packages, mut failed) = repository.installed_language_packages();
+    // Идентификаторы и расширения не должны конкурировать за один документ.
+    // Не выбираем владельца произвольно по порядку чтения каталога.
+    let mut ids = std::collections::BTreeMap::<String, usize>::new();
+    let mut extensions = std::collections::BTreeMap::<String, usize>::new();
+    for package in &packages {
+        *ids.entry(package.info.descriptor.id.clone()).or_default() += 1;
+        for extension in &package.info.descriptor.extensions {
+            *extensions.entry(extension.clone()).or_default() += 1;
+        }
     }
-    let Ok(parent) = std::env::current_exe() else {
-        return true;
-    };
-    let Some(parent) = parent.parent() else {
-        return true;
-    };
-    let directory = parent.join("language-providers");
-    let mut failed = false;
-    let providers = descriptors
+    let providers = packages
         .into_iter()
-        .filter_map(|descriptor| {
-            let executable = directory.join(descriptor.executable_name());
-            match executable.symlink_metadata() {
-                Ok(metadata) if metadata.is_file() => {
-                    let active = preferences.is_some_and(|p| p.is_enabled(&descriptor.id));
-                    Some(Provider {
-                        descriptor,
-                        executable,
-                        active,
-                    })
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                _ => {
-                    failed = true;
-                    None
-                }
+        .filter_map(|package| {
+            let descriptor = &package.info.descriptor;
+            if ids.get(&descriptor.id) != Some(&1)
+                || descriptor
+                    .extensions
+                    .iter()
+                    .any(|extension| extensions.get(extension) != Some(&1))
+                || declarative
+                    .manifests()
+                    .iter()
+                    .any(|manifest| manifest.id() == descriptor.id)
+            {
+                failed = true;
+                return None;
             }
+            Some(Provider {
+                active: preferences.is_some_and(|p| p.is_enabled(&descriptor.id)),
+                descriptor: descriptor.clone(),
+                executable: package.executable.clone(),
+                // Подтверждённое поколение защищено от удаления до выхода IDE.
+                installed: Some(package),
+            })
         })
         .collect();
     let _ = INSTALLED.set(providers);

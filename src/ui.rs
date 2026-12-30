@@ -76,6 +76,7 @@ pub(crate) struct Studio {
     project_io: ProjectIo,
     io_host: crate::project_io::IoHost,
     session_io: Option<SessionIo>,
+    extension_io: msstudio_app::extension_io::ExtensionIo,
     session_loaded: bool,
     session_load_failed: bool,
     last_saved_session: Option<std::sync::Arc<SessionState>>,
@@ -305,6 +306,7 @@ impl Studio {
                 open_external: crate::platform_open::open,
             },
             session_io: None,
+            extension_io: Default::default(),
             session_loaded: true,
             session_load_failed: false,
             last_saved_session: None,
@@ -855,6 +857,38 @@ impl Studio {
                 SessionEvent::ExtensionsFailed => self
                     .presentation
                     .notify_error(NotificationSource::Extensions, Key::ExtensionLoadFailed),
+            }
+        }
+    }
+
+    fn poll_extension_packages(&mut self, context: &Context) {
+        use msstudio_app::extension_io::ExtensionOutcome;
+        if let Some(result) = self.extension_io.take() {
+            self.presentation.complete_extension_package(result);
+            context.request_repaint();
+        }
+        if let Some(request) = self.presentation.take_extension_package_request() {
+            let submitted = !self.session_load_failed
+                && self
+                    .session_io
+                    .as_ref()
+                    .and_then(SessionIo::repository)
+                    .is_some_and(|repository| {
+                        self.extension_io.submit(
+                            repository,
+                            request,
+                            crate::directory_picker::choose_language_package,
+                            self.localization.text(Key::SettingsExtensionsPickerTitle),
+                            self.localization.text(Key::SettingsExtensionsPickerFilter),
+                            self.io_host.wake.clone(),
+                        )
+                    });
+            if !submitted {
+                self.presentation
+                    .complete_extension_package(ExtensionOutcome::Failed(
+                        Key::SettingsExtensionsPackageIo,
+                    ));
+                context.request_repaint();
             }
         }
     }

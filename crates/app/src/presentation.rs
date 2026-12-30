@@ -41,12 +41,14 @@ mod search;
 mod server_run;
 mod session;
 mod settings;
-pub use crate::extensions::InstalledExtension;
+pub use crate::extensions::{InstalledExtension, ManagedExtension, PackageChange};
 pub use msstudio_extensions::DisabledExtensions;
 pub use msstudio_projects::keymap::KeymapIssue;
 pub use settings::{ColorPreviewResourceStatus, SettingsAction, SettingsModel, SettingsPage};
+mod settings_extensions;
 mod settings_storage;
 pub use msstudio_projects::cache_storage::CacheKind;
+pub use settings_extensions::{PackageReviewModel, PackageSettingsModel};
 pub use settings_storage::{
     StorageConfirmation, StorageKinds, StorageOutcome, StoragePhase, StorageProgressModel,
     StorageRequest, StorageResult, StorageRow, StorageSettingsModel, StorageWork,

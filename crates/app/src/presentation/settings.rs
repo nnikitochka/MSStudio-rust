@@ -51,6 +51,7 @@ pub(super) struct SettingsState {
     pub(super) current: AppearanceSettings,
     pub(super) color_preview: ColorPreviewSettings,
     pub(super) extensions: Vec<InstalledExtension>,
+    pub(super) packages: super::settings_extensions::PackageState,
     pub(super) disabled_extensions: DisabledExtensions,
     pub(super) keymap: Keymap,
     pub(super) window_size: SettingsWindowSize,
@@ -89,6 +90,7 @@ pub struct SettingsModel<'a> {
     pub matches_extensions: bool,
     pub extensions: &'a [InstalledExtension],
     pub extension_draft: &'a DisabledExtensions,
+    pub extension_packages: super::PackageSettingsModel<'a>,
     pub keymap_draft: &'a Keymap,
     pub keymap_issue: Option<KeymapIssue>,
     pub matches_keymap: bool,
@@ -124,6 +126,11 @@ pub enum SettingsAction {
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
     ColorPreviewGroupListRows(bool),
+    ChooseExtensionPackage,
+    ConfirmExtensionPackage,
+    CancelExtensionPackage,
+    RemoveExtensionPackage(String),
+    ConfirmRemoveExtensionPackage,
     ExtensionEnabled {
         id: String,
         enabled: bool,
@@ -211,6 +218,8 @@ const EXTENSION_KEYS: &[Key] = &[
     Key::SettingsExtensionsEnabled,
     Key::SettingsExtensionsDisabled,
     Key::SettingsExtensionsRestart,
+    Key::SettingsExtensionsInstallFile,
+    Key::SettingsExtensionsRemove,
 ];
 
 fn matches(query: &str, localization: Localization, keys: &[Key]) -> bool {
@@ -372,16 +381,19 @@ impl Presentation {
             matches_extensions,
             extensions: &self.settings.extensions,
             extension_draft: &dialog.extension_draft,
+            extension_packages: self.settings.packages.model(&self.settings.extensions),
             keymap_draft: &dialog.keymap_draft,
             keymap_issue: dialog.keymap_issue,
             matches_keymap,
             matches_storage,
             storage: self.settings.storage.model(),
-            extensions_restart_required: self
-                .settings
-                .extensions
-                .iter()
-                .any(|entry| entry.active != dialog.extension_draft.is_enabled(&entry.id)),
+            extensions_restart_required: self.settings.extensions.iter().any(|entry| {
+                entry
+                    .managed
+                    .as_ref()
+                    .is_some_and(|managed| managed.pending.is_some())
+                    || entry.active != dialog.extension_draft.is_enabled(&entry.id)
+            }),
             minecraft_version: self.settings.resource.version.as_deref(),
             minecraft_font_status: self.settings.resource.status,
             choosing_custom_font: dialog.pending_picker.is_some(),
@@ -417,6 +429,17 @@ impl Presentation {
         if matches!(action, SettingsAction::OpenResourceReadiness) {
             return self.dispatch_resource(super::ResourceAction::OpenReadiness);
         }
+        if let Some(effect) = self.dispatch_packages(&action) {
+            return effect;
+        }
+        if self.settings.packages.busy()
+            && matches!(
+                action,
+                SettingsAction::Cancel | SettingsAction::Apply | SettingsAction::Ok
+            )
+        {
+            return Effect::None;
+        }
         if let Some(effect) = self.dispatch_storage(&action) {
             return effect;
         }
@@ -429,6 +452,11 @@ impl Presentation {
             return Effect::None;
         };
         match action {
+            SettingsAction::ChooseExtensionPackage
+            | SettingsAction::ConfirmExtensionPackage
+            | SettingsAction::CancelExtensionPackage
+            | SettingsAction::RemoveExtensionPackage(_)
+            | SettingsAction::ConfirmRemoveExtensionPackage => unreachable!("handled by packages"),
             SettingsAction::StorageRefresh
             | SettingsAction::StorageClear(_)
             | SettingsAction::StorageClearAll
@@ -453,6 +481,7 @@ impl Presentation {
                 Effect::Changed
             }
             SettingsAction::Cancel => {
+                self.settings.packages.clear_review();
                 self.settings.dialog = None;
                 Effect::Changed
             }
@@ -474,6 +503,7 @@ impl Presentation {
                     self.session_changed();
                 }
                 if close {
+                    self.settings.packages.clear_review();
                     self.settings.dialog = None;
                 }
                 if appearance_changed {
@@ -580,7 +610,12 @@ impl Presentation {
                 keymap_result(dialog, Ok(changed))
             }
             SettingsAction::ExtensionEnabled { id, enabled } => {
-                if !self.settings.extensions.iter().any(|entry| entry.id == id) {
+                if !self.settings.extensions.iter().any(|entry| {
+                    entry.id == id
+                        && entry.managed.as_ref().is_none_or(|managed| {
+                            managed.pending != Some(super::PackageChange::Removed)
+                        })
+                }) {
                     return Effect::None;
                 }
                 match dialog.extension_draft.set_enabled(&id, enabled) {
@@ -707,6 +742,7 @@ mod tests {
             id: "org.example.demo".to_owned(),
             target: "plugins/ExamplePlugin/config.yml".to_owned(),
             active: true,
+            managed: None,
         }];
         state.open_settings();
         state.dispatch_settings(SettingsAction::Search("exampleplugin".to_owned()));

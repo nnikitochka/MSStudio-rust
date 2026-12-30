@@ -466,6 +466,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                 id: "org.example.demo".to_owned(),
                 target: "plugins/ExamplePlugin/config.yml".to_owned(),
                 active: run.variant != "extensions-inactive",
+                managed: None,
             }];
             let mut extension_draft = crate::presentation::DisabledExtensions::default();
             if matches!(
@@ -524,6 +525,7 @@ pub fn draw(studio: &mut Studio, ui: &mut Ui, run: &CaseRun, run_root: &Path) {
                     keymap_issue: None,
                     extensions: if extension_page { &extensions } else { &[] },
                     extension_draft: &extension_draft,
+                    extension_packages: Default::default(),
                     extensions_restart_required: run.variant == "extensions-disabled",
                     minecraft_version: None,
                     minecraft_font_status: crate::presentation::ColorPreviewResourceStatus::Missing,

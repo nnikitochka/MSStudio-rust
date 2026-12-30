@@ -30,6 +30,7 @@ impl Studio {
         // Следующий снимок записывает только доступная для ввода панель.
         file_drop::DropView::clear(ui.ctx());
         self.poll_session(ui.ctx());
+        self.poll_extension_packages(ui.ctx());
         super::keymap::publish(ui.ctx(), self.presentation.keymap());
         let bindings = super::keymap::active(ui.ctx());
         let settings_open = self.presentation.settings_model().is_some();

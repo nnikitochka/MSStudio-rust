@@ -24,6 +24,7 @@ pub enum SessionEvent {
 }
 
 pub struct SessionIo {
+    repository: Option<SessionRepository>,
     latest: Arc<Mutex<Option<Arc<SessionState>>>>,
     wake: Option<SyncSender<()>>,
     events: Receiver<SessionEvent>,
@@ -36,6 +37,7 @@ impl SessionIo {
         repaint: Arc<dyn Fn() + Send + Sync>,
         repository: Result<SessionRepository, SessionError>,
     ) -> Self {
+        let extension_repository = repository.as_ref().ok().cloned();
         let latest = Arc::new(Mutex::new(None));
         let pending = Arc::clone(&latest);
         let (wake, requests) = mpsc::sync_channel(1);
@@ -117,12 +119,17 @@ impl SessionIo {
                 loaded_on_error.send(SessionEvent::Loaded(Err(SessionError::StorageUnavailable)));
         }
         Self {
+            repository: extension_repository,
             latest,
             wake: Some(wake),
             events,
             done,
             worker,
         }
+    }
+
+    pub fn repository(&self) -> Option<SessionRepository> {
+        self.repository.clone()
     }
 
     pub fn take_event(&self) -> Option<SessionEvent> {

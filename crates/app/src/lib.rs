@@ -1,4 +1,5 @@
 mod configuration;
+pub mod extension_io;
 mod extensions;
 pub mod localization;
 pub mod presentation;

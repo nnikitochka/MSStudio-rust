@@ -224,6 +224,105 @@ fn extensions_page(
     actions: &mut Vec<SettingsAction>,
     viewport_height: f32,
 ) {
+    use crate::presentation::PackageChange;
+    let packages = &model.extension_packages;
+    let reviewing = packages.review.is_some() || packages.remove.is_some();
+    let choose = ui.add_enabled(
+        !packages.busy && !reviewing,
+        egui::Button::new(t.text(Key::SettingsExtensionsInstallFile)),
+    );
+    #[cfg(test)]
+    super::test_support::ui_lab::observe::scroll_response(
+        ui,
+        "settings.extensions.install-file",
+        &choose,
+    );
+    if choose.clicked() {
+        actions.push(SettingsAction::ChooseExtensionPackage);
+    }
+    if packages.busy {
+        ui.weak(t.text(Key::SettingsExtensionsPackageBusy));
+    }
+    if let Some(key) = packages.notice {
+        ui.label(t.text(key));
+    }
+    if let Some(review) = &packages.review {
+        ui.separator();
+        ui.label(format!("{} {}", review.name, review.version));
+        ui.weak(review.id);
+        if let Some(version) = review.previous_version {
+            ui.label(format!(
+                "{}: {version}",
+                t.text(Key::SettingsExtensionsPackagePrevious)
+            ));
+        }
+        ui.weak(format!(
+            "{}: {} / {}",
+            t.text(Key::SettingsExtensionsPackageTarget),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        ui.weak(format!(
+            "{}: {:.1} MB",
+            t.text(Key::SettingsExtensionsPackageSize),
+            review.unpacked_bytes as f64 / 1_000_000.
+        ));
+        ui.weak(format!(
+            "{}: {}",
+            t.text(Key::SettingsExtensionsPackagePublisher),
+            review.publisher
+        ));
+        ui.label(t.text(Key::SettingsExtensionsPackageNative));
+        if review.already_installed {
+            ui.weak(t.text(Key::SettingsExtensionsPackageAlreadyInstalled));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let response = ui.add_enabled(
+                !review.already_installed,
+                egui::Button::new(t.text(if review.previous_version.is_some() {
+                    Key::SettingsExtensionsUpdate
+                } else {
+                    Key::SettingsExtensionsInstall
+                })),
+            );
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::scroll_response(
+                ui,
+                "settings.extensions.confirm-install",
+                &response,
+            );
+            if response.clicked() {
+                actions.push(SettingsAction::ConfirmExtensionPackage);
+            }
+            if ui.button(t.text(Key::SettingsCancel)).clicked() {
+                actions.push(SettingsAction::CancelExtensionPackage);
+            }
+        });
+        return;
+    }
+    if let Some(row) = packages.remove {
+        ui.separator();
+        if let Some(managed) = &row.managed {
+            ui.label(format!("{} {}", managed.name, managed.version));
+        }
+        ui.label(t.text(Key::SettingsExtensionsPackageRemoveConfirm));
+        ui.horizontal_wrapped(|ui| {
+            let response = ui.button(t.text(Key::SettingsExtensionsRemove));
+            #[cfg(test)]
+            super::test_support::ui_lab::observe::scroll_response(
+                ui,
+                "settings.extensions.confirm-remove",
+                &response,
+            );
+            if response.clicked() {
+                actions.push(SettingsAction::ConfirmRemoveExtensionPackage);
+            }
+            if ui.button(t.text(Key::SettingsCancel)).clicked() {
+                actions.push(SettingsAction::CancelExtensionPackage);
+            }
+        });
+        return;
+    }
     let restart = t.text(Key::SettingsExtensionsRestart);
     let restart_height = ui
         .painter()
@@ -240,16 +339,16 @@ fn extensions_page(
             >= restart_height
                 + 2. * ui.spacing().item_spacing.y
                 + 8.
-                + metrics::DIALOG_CONTROL_HEIGHT;
+                + 2. * metrics::DIALOG_CONTROL_HEIGHT;
     let notice = |ui: &mut Ui| {
         if model.extensions_restart_required {
             ui.label(restart);
         } else {
             ui.weak(restart);
         }
+        ui.weak(t.text(Key::SettingsExtensionsPackageHint));
     };
-    // Там, где подсказка вытеснила бы все флажки, ставим её под списком.
-    // Само изменение флажка не меняет порядок и высоту элементов.
+    // В компактном окне подсказка не вытесняет кнопки первого пакета.
     if notice_first {
         notice(ui);
         ui.add_space(8.);
@@ -261,20 +360,89 @@ fn extensions_page(
     for extension in model.extensions {
         ui.push_id(&extension.id, |ui| {
             let mut enabled = model.extension_draft.is_enabled(&extension.id);
-            let response = ui.checkbox(&mut enabled, &extension.id);
-            #[cfg(test)]
-            super::test_support::ui_lab::observe::scroll_response(
-                ui,
-                "settings.extensions.toggle",
-                &response,
-            );
-            if response.changed() {
-                actions.push(SettingsAction::ExtensionEnabled {
-                    id: extension.id.clone(),
-                    enabled,
+            if let Some(managed) = &extension.managed {
+                ui.label(format!("{} {}", managed.name, managed.version));
+                ui.weak(format!(
+                    "{} · {}",
+                    extension.target,
+                    t.text(Key::SettingsExtensionsSignedType)
+                ));
+                if let Some(change) = managed.pending {
+                    ui.label(t.text(match change {
+                        PackageChange::Installed => Key::SettingsExtensionsPackagePendingInstall,
+                        PackageChange::Updated => Key::SettingsExtensionsPackagePendingUpdate,
+                        PackageChange::Removed => Key::SettingsExtensionsPackagePendingRemove,
+                    }));
+                }
+                if let Some(version) = managed
+                    .active_version
+                    .as_ref()
+                    .filter(|version| version.as_str() != managed.version.as_str())
+                {
+                    ui.weak(format!(
+                        "{}: {version}",
+                        t.text(Key::SettingsExtensionsPackageActiveVersion)
+                    ));
+                }
+                let available = !packages.busy && managed.pending != Some(PackageChange::Removed);
+                ui.horizontal_wrapped(|ui| {
+                    let response = ui.add_enabled(
+                        available,
+                        egui::Button::new(t.text(if enabled {
+                            Key::SettingsExtensionsDisable
+                        } else {
+                            Key::SettingsExtensionsEnable
+                        })),
+                    );
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::scroll_response(
+                        ui,
+                        "settings.extensions.toggle",
+                        &response,
+                    );
+                    if response.clicked() {
+                        actions.push(SettingsAction::ExtensionEnabled {
+                            id: extension.id.clone(),
+                            enabled: !enabled,
+                        });
+                    }
+                    let response = ui.add_enabled(
+                        available,
+                        egui::Button::new(t.text(Key::SettingsExtensionsRemove)),
+                    );
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::scroll_response(
+                        ui,
+                        "settings.extensions.remove",
+                        &response,
+                    );
+                    if response.clicked() {
+                        actions.push(SettingsAction::RemoveExtensionPackage(extension.id.clone()));
+                    }
                 });
+            } else {
+                let response = ui.add_enabled(
+                    !packages.busy,
+                    egui::Checkbox::new(&mut enabled, &extension.id),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::scroll_response(
+                    ui,
+                    "settings.extensions.toggle",
+                    &response,
+                );
+                if response.changed() {
+                    actions.push(SettingsAction::ExtensionEnabled {
+                        id: extension.id.clone(),
+                        enabled,
+                    });
+                }
+                ui.weak(format!(
+                    "{} · {}",
+                    extension.target,
+                    t.text(Key::SettingsExtensionsDeclarativeType)
+                ));
             }
-            ui.weak(&extension.target);
             ui.weak(t.text(if extension.active {
                 Key::SettingsExtensionsEnabled
             } else {
@@ -882,7 +1050,12 @@ impl Studio {
                 ok,
                 Layout::left_to_right(Align::Center),
             );
-            if primary.sized_button(&mut ok_ui, t.text(Key::SettingsOk), true, ok.size()) {
+            if primary.sized_button(
+                &mut ok_ui,
+                t.text(Key::SettingsOk),
+                !model.extension_packages.busy,
+                ok.size(),
+            ) {
                 actions.push(SettingsAction::Ok);
             }
             let mut cancel_ui = section(
@@ -895,7 +1068,7 @@ impl Studio {
             let (_cancel_response, cancel_clicked) = primary.secondary(
                 &mut cancel_ui,
                 cancel_label,
-                true,
+                !model.extension_packages.busy,
                 egui::Button::new(cancel_label)
                     .min_size(cancel.size())
                     .truncate(),
@@ -919,7 +1092,7 @@ impl Studio {
             let (_apply_response, apply_clicked) = primary.secondary(
                 &mut apply_ui,
                 apply_label,
-                model.dirty,
+                model.dirty && !model.extension_packages.busy,
                 egui::Button::new(apply_label)
                     .min_size(apply.size())
                     .truncate(),

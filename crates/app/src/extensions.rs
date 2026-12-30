@@ -18,8 +18,9 @@ pub(crate) fn initialize(
     preferences: Option<&DisabledExtensions>,
 ) -> bool {
     let (registry, failed) = load(repository, preferences);
+    let native_failed = languages::initialize(repository, preferences, &registry);
     let _ = INSTALLED.set(registry);
-    failed | languages::initialize(preferences)
+    failed | native_failed
 }
 
 fn load(
@@ -43,6 +44,26 @@ pub struct InstalledExtension {
     pub id: String,
     pub target: String,
     pub active: bool,
+    pub managed: Option<ManagedExtension>,
+}
+
+/// Управляемый подписанный пакет может отличаться от версии,
+/// зафиксированной этим запуском приложения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedExtension {
+    pub name: String,
+    pub version: String,
+    pub generation: String,
+    pub extensions: Vec<String>,
+    pub active_version: Option<String>,
+    pub pending: Option<PackageChange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageChange {
+    Installed,
+    Updated,
+    Removed,
 }
 
 pub(crate) fn catalog() -> Vec<InstalledExtension> {
@@ -56,19 +77,41 @@ pub(crate) fn catalog() -> Vec<InstalledExtension> {
             id: manifest.id().to_owned(),
             target: manifest.file_components().join("/"),
             active: registry.is_active(manifest.id()),
+            managed: None,
         })
         .collect();
-    catalog.extend(
-        languages::installed()
-            .iter()
-            .map(|provider| InstalledExtension {
-                id: provider.id().to_owned(),
-                target: provider.target(),
-                active: provider.active(),
-            }),
-    );
+    catalog.extend(languages::installed().iter().filter_map(|provider| {
+        let info = &provider.installed_package()?.info;
+        Some(managed_row(info, provider.active(), None))
+    }));
     catalog.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     catalog
+}
+
+pub(crate) fn managed_row(
+    info: &msstudio_projects::session::LanguagePackageInfo,
+    active: bool,
+    pending: Option<PackageChange>,
+) -> InstalledExtension {
+    InstalledExtension {
+        id: info.descriptor.id.clone(),
+        target: info
+            .descriptor
+            .extensions
+            .iter()
+            .map(|ext| format!("*.{ext}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        active,
+        managed: Some(ManagedExtension {
+            name: info.descriptor.name.clone(),
+            version: info.version.clone(),
+            generation: info.generation.clone(),
+            extensions: info.descriptor.extensions.clone(),
+            active_version: active.then(|| info.version.clone()),
+            pending,
+        }),
+    }
 }
 
 #[cfg(test)]

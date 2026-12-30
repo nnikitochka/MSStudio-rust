@@ -15,6 +15,28 @@ pub(super) fn choose_directory(title: &str) -> Result<Option<PathBuf>, ()> {
     }
 }
 
+/// Выбор пакета сам по себе ничего не устанавливает. Проверка содержимого
+/// и выдача допуска выполняются отдельной операцией репозитория.
+pub(super) fn choose_language_package(title: &str, filter: &str) -> Result<Option<PathBuf>, ()> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        match rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(filter, &["msse"])
+            .pick_file()
+        {
+            Some(path) if path.is_absolute() => Ok(Some(path)),
+            Some(_) => Err(()),
+            None => Ok(None),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (title, filter);
+        Err(())
+    }
+}
+
 /// None означает отсутствие результата (отмена либо ошибка backend).
 /// Принимаем исходный PathBuf, без преобразования в строку.
 fn validate_selection(selected: Option<PathBuf>) -> Result<Option<PathBuf>, ()> {

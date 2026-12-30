@@ -1,8 +1,7 @@
 //! Один процесс на активного провайдера; в простое каналы спят.
 
 use std::{
-    fs::File,
-    io::{self, Read},
+    io,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -17,7 +16,10 @@ use msstudio_extensions::language::{
     API_VERSION, InstalledPlugin, InstalledProfile, MAX_RESPONSE_BYTES, Operation, Output, Request,
     Response, Snapshot, read_frame,
 };
+#[cfg(test)]
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::{fs::File, io::Read};
 
 use super::Provider;
 use crate::workspace::{PreviewText, SyntaxAnalysis};
@@ -35,6 +37,7 @@ pub(crate) enum Report {
     Unavailable,
 }
 
+#[cfg(test)]
 const MAX_EXECUTABLE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CALL_TIME: Duration = Duration::from_secs(3);
 const CANCEL_GRANULARITY: Duration = Duration::from_millis(25);
@@ -366,6 +369,19 @@ impl Drop for Session {
 }
 
 fn verified_executable(provider: &Provider) -> io::Result<std::path::PathBuf> {
+    if let Some(installed) = provider.installed_package() {
+        installed.verify_for_launch().map_err(io::Error::other)?;
+        return Ok(provider.executable.clone());
+    }
+    // Синтетические провайдеры существуют только в тестах транспорта.
+    #[cfg(not(test))]
+    return Err(io::ErrorKind::PermissionDenied.into());
+    #[cfg(test)]
+    verify_synthetic(provider)
+}
+
+#[cfg(test)]
+fn verify_synthetic(provider: &Provider) -> io::Result<std::path::PathBuf> {
     let path = &provider.executable;
     // Каталог поставки — часть доверенной локальной установки IDE.
     // Ссылки, проекты и PATH не являются путями установки.
@@ -458,6 +474,7 @@ mod tests {
             descriptor,
             executable: executable.clone(),
             active: true,
+            installed: None,
         };
         fs::write(&executable, b"abc").unwrap();
         assert_eq!(verified_executable(&provider).unwrap(), executable);
@@ -534,6 +551,7 @@ fn read(stdin: &mut impl Read, stdout: &mut impl Write) -> io::Result<()> {
             },
             executable,
             active: true,
+            installed: None,
         };
         let session = Session::spawn(&provider).unwrap();
         let cancel = AtomicBool::new(false);
