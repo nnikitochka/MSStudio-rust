@@ -255,6 +255,7 @@ fn extensions_page(
                 "{}: {version}",
                 t.text(Key::SettingsExtensionsPackagePrevious)
             ));
+            ui.weak(t.text(Key::SettingsExtensionsPackageUpdatePolicy));
         }
         ui.weak(format!(
             "{}: {} / {}",

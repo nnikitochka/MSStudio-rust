@@ -559,6 +559,7 @@ keys! {
     SettingsExtensionsPackageVersion => "settings.extensions.package_version",
     SettingsExtensionsPackageActiveVersion => "settings.extensions.package_active_version",
     SettingsExtensionsPackagePrevious => "settings.extensions.package_previous",
+    SettingsExtensionsPackageUpdatePolicy => "settings.extensions.package_update_policy",
     SettingsExtensionsPackageTarget => "settings.extensions.package_target",
     SettingsExtensionsPackageSize => "settings.extensions.package_size",
     SettingsExtensionsPackageSaved => "settings.extensions.package_saved",
