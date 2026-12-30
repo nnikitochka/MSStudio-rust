@@ -378,10 +378,10 @@ pub(crate) mod metrics {
     // IdeaMenuUI normal density: 24 px + vertical selection outerInsets 1+1.
     pub const EDITOR_MENU_OUTER_X: i8 = 7;
     pub const EDITOR_MENU_OUTER_Y: i8 = 5;
-    // Native WLToolkit старой MS Studio: R8 и слабая тень до 5px вокруг.
-    pub const EDITOR_MENU_CORNER_RADIUS: u8 = 8;
-    pub const EDITOR_MENU_SHADOW_BLUR: u8 = 10;
-    pub const EDITOR_MENU_SHADOW_ALPHA: u8 = 64;
+    // IDEA RoundedWindow: PopupMenu.borderCornerRadius (логические пункты).
+    pub const POPUP_CORNER_RADIUS: u8 = 8;
+    pub const POPUP_SHADOW_BLUR: u8 = 10;
+    pub const POPUP_SHADOW_ALPHA: u8 = 64;
     // DarculaMenuItemBorder и BegMenuItemUI: innerInsets 6, textIconGap 4.
     pub const EDITOR_MENU_ITEM_INNER_X: f32 = 6.;
     pub const EDITOR_MENU_ITEM_GAP: f32 = 4.;

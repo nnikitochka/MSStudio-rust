@@ -1,7 +1,7 @@
 //! Единое контекстное меню Islands Dark.
 use eframe::egui::{
-    Align2, Color32, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Shadow,
-    Stroke, Style, Ui, WidgetInfo,
+    Align2, CursorIcon, FontFamily, FontId, Margin, Rect, Response, Role, Sense, Stroke, Style, Ui,
+    WidgetInfo,
     containers::menu::{MenuState, SubMenu},
     pos2, vec2,
 };
@@ -22,17 +22,13 @@ use crate::{
 
 fn context_style(style: &mut Style) {
     style.spacing.item_spacing = vec2(0., 0.);
-    style.visuals.window_fill = color(ISLAND_DARK.popup);
-    style.visuals.window_stroke = Stroke::new(1., color(ISLAND_DARK.outline));
+    let frame = super::widgets::island_popup_frame(&ISLAND_DARK);
+    style.visuals.window_fill = frame.fill;
+    style.visuals.window_stroke = frame.stroke;
     style.spacing.menu_margin =
         Margin::symmetric(metrics::EDITOR_MENU_OUTER_X, metrics::EDITOR_MENU_OUTER_Y);
-    style.visuals.menu_corner_radius = metrics::EDITOR_MENU_CORNER_RADIUS.into();
-    style.visuals.popup_shadow = Shadow {
-        offset: [0, 0],
-        blur: metrics::EDITOR_MENU_SHADOW_BLUR,
-        spread: 0,
-        color: Color32::from_black_alpha(metrics::EDITOR_MENU_SHADOW_ALPHA),
-    };
+    style.visuals.menu_corner_radius = frame.corner_radius;
+    style.visuals.popup_shadow = frame.shadow;
 }
 
 #[derive(Clone, Copy)]
