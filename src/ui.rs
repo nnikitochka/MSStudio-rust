@@ -44,6 +44,7 @@ mod project;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod project_editor_tests;
 mod projects;
+mod reference_icons;
 mod resource_audio;
 mod resource_browser;
 mod resource_readiness;

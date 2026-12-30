@@ -451,9 +451,13 @@ pub(super) fn floating_popup_chrome(
             color(palette.toolbar_hover),
         );
     }
-    ui.painter().line_segment(
-        [center - vec2(6., 0.), center + vec2(6., 0.)],
-        egui::Stroke::new(1., color(0xCED0D6)),
+    // TitlePanel centers a 16px icon in integral layout coordinates.
+    glyph(
+        p,
+        Icon::HideToolWindow,
+        egui::pos2(center.x, header.top() + (header.height() / 2.).floor()),
+        16.,
+        0xCED0D6,
     );
     action_focus(ui.painter(), hide, &button, true, palette);
     let hide_response = button.on_hover_text(hide_hint);

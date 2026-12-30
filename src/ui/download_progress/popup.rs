@@ -207,7 +207,7 @@ impl Studio {
                                 ui.painter().hline(
                                     area.x_range(),
                                     area.top() + 14.,
-                                    egui::Stroke::new(1., color(0x40434A)),
+                                    egui::Stroke::new(1., color(0x33353B)),
                                 );
                             }
                             let detail = task.detail_text(t);

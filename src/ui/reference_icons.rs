@@ -1,4 +1,4 @@
-//! Альфа-атлас точных 16×16 SVG меню IntelliJ; никаких SVG-парсеров в рантайме.
+//! Альфа-атлас точных 16×16 SVG IntelliJ; никаких SVG-парсеров в рантайме.
 use eframe::egui::{
     Color32, ColorImage, Context, Id, Painter, Pos2, Rect, TextureHandle, TextureId,
     TextureOptions, emath::GuiRounding, pos2, vec2,
@@ -7,27 +7,27 @@ use eframe::egui::{
 use crate::presentation::Icon;
 
 const EDGE: f32 = 16.;
-const ICON_COUNT: usize = 4;
+const ICON_COUNT: usize = 5;
 const RASTERS: [(usize, &[u8]); 5] = [
     (
         16,
-        include_bytes!("../../../assets/editor-menu-icons/atlas-16.alpha"),
+        include_bytes!("../../assets/editor-menu-icons/atlas-16.alpha"),
     ),
     (
         20,
-        include_bytes!("../../../assets/editor-menu-icons/atlas-20.alpha"),
+        include_bytes!("../../assets/editor-menu-icons/atlas-20.alpha"),
     ),
     (
         24,
-        include_bytes!("../../../assets/editor-menu-icons/atlas-24.alpha"),
+        include_bytes!("../../assets/editor-menu-icons/atlas-24.alpha"),
     ),
     (
         32,
-        include_bytes!("../../../assets/editor-menu-icons/atlas-32.alpha"),
+        include_bytes!("../../assets/editor-menu-icons/atlas-32.alpha"),
     ),
     (
         48,
-        include_bytes!("../../../assets/editor-menu-icons/atlas-48.alpha"),
+        include_bytes!("../../assets/editor-menu-icons/atlas-48.alpha"),
     ),
 ];
 
@@ -70,12 +70,13 @@ fn atlas(ctx: &Context, edge: usize, mask: &[u8]) -> TextureId {
     id
 }
 
-pub(super) fn paint(painter: &Painter, icon: Icon, center: Pos2, tint: Color32) -> bool {
+pub(super) fn paint(painter: &Painter, icon: Icon, center: Pos2, side: f32, tint: Color32) -> bool {
     let index = match icon {
         Icon::Cut => 0,
         Icon::Copy => 1,
         Icon::Paste => 2,
         Icon::ChevronRight => 3,
+        Icon::HideToolWindow => 4,
         _ => return false,
     };
     let ctx = painter.ctx();
@@ -89,10 +90,10 @@ pub(super) fn paint(painter: &Painter, icon: Icon, center: Pos2, tint: Color32) 
         pos2(x as f32 / width, 1. / height),
         pos2((x + edge) as f32 / width, (edge + 1) as f32 / height),
     );
-    let min = (center - vec2(EDGE / 2., EDGE / 2.)).round_to_pixels(pixels_per_point);
+    let min = (center - vec2(side / 2., side / 2.)).round_to_pixels(pixels_per_point);
     painter.image(
         atlas(ctx, edge, mask),
-        Rect::from_min_size(min, vec2(EDGE, EDGE)),
+        Rect::from_min_size(min, vec2(side, side)),
         uv,
         tint,
     );
