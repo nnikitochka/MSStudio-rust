@@ -311,6 +311,87 @@ mod tests {
     use crate::ui::test_support::HeadlessContextExt;
 
     #[test]
+    fn obfuscation_reuses_one_gpu_atlas_without_uploads_when_static_or_clipped() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        use msstudio::minecraft_fonts::{FontBundle, FontProvider, render::PreviewGlyphs};
+        use msstudio::text_colors::{FormatPolicy, parse};
+
+        let mut pixels = [0u8; 6 * 2 * 4];
+        for (x, y) in [(0, 0), (1, 0), (3, 1), (4, 1), (5, 0)] {
+            pixels[(y * 6 + x) * 4..(y * 6 + x + 1) * 4].fill(255);
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 6, 2, ExtendedColorType::Rgba8)
+            .unwrap();
+        let bundle = FontBundle {
+            version: "fixture".into(),
+            partial: false,
+            needs_legacy_upgrade: false,
+            obfuscation: Default::default(),
+            providers: vec![FontProvider::Bitmap {
+                png: png.into(),
+                height: 2,
+                ascent: 2,
+                chars: vec!["ABC".into()],
+            }],
+        };
+        let source = format!("&k{}", "ABC".repeat(75));
+        let styled = parse(&source, FormatPolicy::LOGS);
+        let glyphs = PreviewGlyphs::new(&bundle, "ABC".chars())
+            .unwrap()
+            .with_obfuscation(&bundle);
+        let raster = glyphs
+            .render_inline(&styled.text, &styled.spans, [255; 3], 2048, 4_000_000)
+            .unwrap();
+        let bytes = raster.texture_bytes();
+        assert!(bytes > raster.rgba.len());
+        assert!(
+            glyphs
+                .render_inline(&styled.text, &styled.spans, [255; 3], 2048, bytes - 1)
+                .is_err()
+        );
+        let ink = GameInk::new(raster.obfuscation.unwrap());
+        let ctx = Context::default();
+        let mut identity = None;
+        for n in 0..15 {
+            let enabled = n < 10;
+            let clipped = n >= 13;
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                set_animation(ui.ctx(), enabled);
+                let mut target = Rect::from_min_size(
+                    pos2(1., 1.),
+                    vec2(raster.width as f32, raster.height as f32),
+                );
+                if clipped {
+                    target = target.translate(vec2(1e6, 0.));
+                }
+                ink.paint(ui.painter(), target, 1.);
+            });
+            let lock = ink.layer.lock().unwrap();
+            let texture = lock.texture.as_ref().unwrap();
+            assert_eq!(
+                ink.texture_bytes(),
+                texture.resolution().iter().product::<usize>() * 4
+            );
+            let id = *identity.get_or_insert(texture.id());
+            assert_eq!(id, texture.id());
+            let uploads = out
+                .textures_delta
+                .set
+                .get(&id)
+                .map_or(0, |changes| changes.len());
+            if n > 10 {
+                assert_eq!(uploads, 0);
+            } else {
+                assert!(uploads > 0);
+            }
+            drop(lock);
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn obfuscation_wakes_only_visible_enabled_focused_paint() {
         let ctx = Context::default();
         for (enabled, visible, focused) in [
