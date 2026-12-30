@@ -23,6 +23,7 @@ enum Indicator {
     Findings {
         warnings_only: bool,
         count: usize,
+        other_warnings: usize,
         pending: bool,
         partial: bool,
     },
@@ -37,6 +38,7 @@ impl Indicator {
             Self::Findings {
                 warnings_only: errors == 0,
                 count: if errors == 0 { warnings } else { errors },
+                other_warnings: if errors > 0 { warnings } else { 0 },
                 pending,
                 partial: status.limited || status.unavailable || status.uncertain,
             }
@@ -51,6 +53,24 @@ impl Indicator {
 
     fn navigable(self) -> bool {
         matches!(self, Self::Findings { pending: false, .. })
+    }
+
+    fn secondary(self) -> Option<Self> {
+        match self {
+            Self::Findings {
+                other_warnings: count,
+                pending,
+                partial,
+                ..
+            } if count > 0 => Some(Self::Findings {
+                warnings_only: true,
+                count,
+                other_warnings: 0,
+                pending,
+                partial,
+            }),
+            _ => None,
+        }
     }
 
     fn count(self) -> Option<String> {
@@ -162,9 +182,19 @@ fn geometry_for(
     let count = indicator.count();
     Geometry::new(
         rect,
-        count
-            .as_deref()
-            .map(|count| text_width(ui.painter(), count, metrics::SMALL_SIZE)),
+        count.as_deref().map(|count| {
+            let first = text_width(ui.painter(), count, metrics::SMALL_SIZE);
+            first
+                + indicator
+                    .secondary()
+                    .and_then(Indicator::count)
+                    .map_or(0., |other| {
+                        metrics::INSPECTION_ICON
+                            + 2. * metrics::INSPECTION_COUNT_PADDING
+                            + metrics::INSPECTION_COUNT_GAP
+                            + text_width(ui.painter(), &other, metrics::SMALL_SIZE)
+                    })
+        }),
         indicator.navigable(),
         caret,
     )
@@ -258,26 +288,33 @@ impl Studio {
         if pending {
             icon_painter.multiply_opacity(0.5);
         }
-        paint_indicator(
-            &icon_painter,
-            icon_center,
-            indicator,
-            palette,
-            self.palette.island,
-        );
-        if let Some(count) = count {
-            text(
-                &icon_painter,
-                icon_center
-                    + vec2(
-                        metrics::INSPECTION_ICON * 0.5 + metrics::INSPECTION_COUNT_GAP,
-                        0.,
-                    ),
-                Align2::LEFT_CENTER,
-                count,
-                metrics::SMALL_SIZE,
-                palette.inspection_foreground,
-            );
+        let mut center = icon_center;
+        for item in [
+            Some(indicator),
+            indicator.secondary().filter(|_| !g.compact),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paint_indicator(&icon_painter, center, item, palette, self.palette.island);
+            if let Some(label) = item.count().filter(|_| !g.compact) {
+                text(
+                    &icon_painter,
+                    center
+                        + vec2(
+                            metrics::INSPECTION_ICON * 0.5 + metrics::INSPECTION_COUNT_GAP,
+                            0.,
+                        ),
+                    Align2::LEFT_CENTER,
+                    &label,
+                    metrics::SMALL_SIZE,
+                    palette.inspection_foreground,
+                );
+                center.x += metrics::INSPECTION_ICON
+                    + 2. * metrics::INSPECTION_COUNT_PADDING
+                    + metrics::INSPECTION_COUNT_GAP
+                    + text_width(&icon_painter, &label, metrics::SMALL_SIZE);
+            }
         }
         let response =
             response.on_hover_ui(|ui| self.inspection_detail(ui, status, indicator, current));
@@ -636,6 +673,15 @@ mod tests {
             first_error: None,
         };
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("3"));
+        status.warnings = 2;
+        let mixed = Indicator::new(&status, true);
+        assert!(mixed.navigable());
+        assert_eq!(mixed.count().as_deref(), Some("3"));
+        assert_eq!(
+            mixed.secondary().and_then(Indicator::count).as_deref(),
+            Some("2")
+        );
+        status.warnings = 0;
         status.pending = true;
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));
         assert!(!Indicator::new(&status, true).navigable());
