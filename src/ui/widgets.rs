@@ -455,6 +455,20 @@ impl PopupTab {
     }
 }
 
+/// Общая оболочка всплывающих окон Islands Dark, без отступов содержимого.
+pub(super) fn island_popup_frame(palette: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .corner_radius(metrics::POPUP_CORNER_RADIUS)
+        .fill(color(palette.popup))
+        .stroke(Stroke::new(1., color(palette.outline)))
+        .shadow(egui::Shadow {
+            offset: [0, 0],
+            blur: metrics::POPUP_SHADOW_BLUR,
+            spread: 0,
+            color: Color32::from_black_alpha(metrics::POPUP_SHADOW_ALPHA),
+        })
+}
+
 pub(super) const FLOATING_POPUP_HEADER: f32 = 39.;
 
 pub(super) struct FloatingPopupChrome {
@@ -472,12 +486,12 @@ pub(super) fn floating_popup_chrome(
     hide_hint: &str,
     palette: &Palette,
 ) -> FloatingPopupChrome {
-    let inner = outer.shrink(1.);
+    let frame = island_popup_frame(palette);
+    let inner = outer.shrink(frame.stroke.width);
     let header = inner.with_max_y(inner.top() + FLOATING_POPUP_HEADER.min(inner.height()));
     let body = inner.with_min_y(header.bottom());
     let p = ui.painter();
-    p.rect_filled(outer, 0, color(0x33353B));
-    p.rect_filled(inner, 0, color(palette.popup));
+    p.add(frame.paint(inner));
     let hide = header
         .with_min_x(header.right() - 30.)
         .with_max_x(header.right() - 14.)

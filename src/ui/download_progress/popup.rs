@@ -353,19 +353,34 @@ mod tests {
                 },
                 |ui| s.download_progress_docked(ui),
             )
-            .drop_without_applying_deltas();
         };
-        frame(&mut studio);
-        frame(&mut studio);
+        frame(&mut studio).drop_without_applying_deltas();
+        let visible = frame(&mut studio);
+        let bounds = studio.download_status.bounds.get().unwrap();
         assert!(studio.download_status.docked());
-        assert_eq!(studio.download_status.bounds.get().unwrap().height(), 141.);
+        assert_eq!(bounds.height(), 141.);
+        // Проверяем отрисованную оболочку: квадратная заливка окна здесь недопустима.
+        let has_round_frame = visible.shapes.iter().any(|entry| {
+            let egui::Shape::Vec(layers) = &entry.shape else {
+                return false;
+            };
+            layers.iter().any(|layer| {
+                matches!(layer, egui::Shape::Rect(r)
+                if r.rect == bounds && r.corner_radius == egui::CornerRadius::same(8)
+                    && r.fill == color(studio.palette.popup)
+                    && r.stroke == egui::Stroke::new(1., color(studio.palette.outline))
+                    && r.stroke_kind == egui::StrokeKind::Inside)
+            })
+        });
+        assert!(has_round_frame);
+        visible.drop_without_applying_deltas();
         studio.hide_download_progress(&ctx);
         assert!(!studio.color_preview.progress.take_cancel());
         assert!(studio.color_preview.progress.active());
         studio.download_status.open();
-        frame(&mut studio);
+        frame(&mut studio).drop_without_applying_deltas();
         studio.color_preview.progress.finish(Ok(false));
-        frame(&mut studio);
+        frame(&mut studio).drop_without_applying_deltas();
         assert!(!studio.download_status.docked());
     }
     #[test]
