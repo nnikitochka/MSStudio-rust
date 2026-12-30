@@ -52,7 +52,11 @@ pub(super) fn check_mode(
     imported: bool,
 ) -> Result<Parsed> {
     let references = (imported
-        || material_at.is_none() && tokens.iter().any(|token| token.kind == Kind::Substitution))
+        || material_at.is_none()
+            && tokens.iter().any(|token| {
+                token.kind == Kind::Substitution
+                    || token.kind == Kind::Word && &source[token.range()] == "include"
+            }))
     .then(Builder::default);
     let mut parser = Parser {
         source,
@@ -218,7 +222,12 @@ impl Parser<'_> {
             if self.include_keyword() {
                 let (required, resource) = self.include()?;
                 if let Some((references, scope)) = self.references.as_mut().zip(self.scope) {
-                    references.include(scope, start, required, resource);
+                    references.include(
+                        scope,
+                        start..self.tokens[self.position - 1].end,
+                        required,
+                        resource,
+                    );
                 }
             } else {
                 let key = self.path(H::Key)?;

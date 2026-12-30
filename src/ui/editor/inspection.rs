@@ -20,7 +20,8 @@ enum Indicator {
     Clean,
     Checking,
     Incomplete,
-    Errors {
+    Findings {
+        warnings_only: bool,
         count: usize,
         pending: bool,
         partial: bool,
@@ -31,9 +32,11 @@ impl Indicator {
     fn new(status: &SyntaxStatus, current: bool) -> Self {
         let pending = status.pending || !current;
         let errors = if current { status.errors } else { 0 };
-        if errors > 0 {
-            Self::Errors {
-                count: errors,
+        let warnings = if current { status.warnings } else { 0 };
+        if errors > 0 || warnings > 0 {
+            Self::Findings {
+                warnings_only: errors == 0,
+                count: if errors == 0 { warnings } else { errors },
                 pending,
                 partial: status.limited || status.unavailable || status.uncertain,
             }
@@ -47,15 +50,16 @@ impl Indicator {
     }
 
     fn navigable(self) -> bool {
-        matches!(self, Self::Errors { pending: false, .. })
+        matches!(self, Self::Findings { pending: false, .. })
     }
 
     fn count(self) -> Option<String> {
         match self {
-            Self::Errors {
+            Self::Findings {
                 count,
                 pending,
                 partial,
+                ..
             } => Some(if pending || partial {
                 format!("≥{count}")
             } else {
@@ -227,7 +231,7 @@ impl Studio {
             Indicator::Clean => Key::InspectionNoProblems,
             Indicator::Checking => Key::InspectionPending,
             Indicator::Incomplete => Key::InspectionPartial,
-            Indicator::Errors { .. } => Key::InspectionProblems,
+            Indicator::Findings { .. } => Key::InspectionProblems,
         };
         let response = ui.interact(g.status, owner.with("inspection-status"), Sense::click());
         response.widget_info(|| {
@@ -249,7 +253,7 @@ impl Studio {
         } else {
             g.status.center()
         };
-        let pending = matches!(indicator, Indicator::Errors { pending: true, .. });
+        let pending = matches!(indicator, Indicator::Findings { pending: true, .. });
         let mut icon_painter = painter.clone();
         if pending {
             icon_painter.multiply_opacity(0.5);
@@ -417,7 +421,15 @@ impl Studio {
                 ),
             };
         let pending = status.pending || !current;
-        let count = if current { status.errors } else { 0 };
+        let count = if current {
+            if status.errors == 0 {
+                status.warnings
+            } else {
+                status.errors
+            }
+        } else {
+            0
+        };
         let partial = status.limited || status.unavailable || status.uncertain;
         let key = if pending {
             if count > 0 {
@@ -429,8 +441,12 @@ impl Studio {
             match indicator {
                 Indicator::Clean => ok,
                 Indicator::Incomplete => incomplete,
-                Indicator::Errors { .. } if partial => incomplete_errors,
-                Indicator::Errors { .. } => errors,
+                Indicator::Findings {
+                    warnings_only: true,
+                    ..
+                } => Key::SyntaxWarnings,
+                Indicator::Findings { .. } if partial => incomplete_errors,
+                Indicator::Findings { .. } => errors,
                 Indicator::Checking => Key::SyntaxChecking,
             }
         };
@@ -440,6 +456,14 @@ impl Studio {
                 .replace("{count}", &count.to_string())
                 .replace("{format}", status.format.name()),
         );
+        if current && status.errors > 0 && status.warnings > 0 {
+            ui.label(
+                self.localization
+                    .text(Key::SyntaxWarnings)
+                    .replace("{count}", &status.warnings.to_string())
+                    .replace("{format}", status.format.name()),
+            );
+        }
         if pending {
             ui.label(self.localization.text(Key::SyntaxCheckingExplanation));
             return;
@@ -511,7 +535,10 @@ fn paint_indicator(
                 Stroke::new(2., color(palette.inspection_ok)),
             ));
         }
-        Indicator::Errors { .. } => {
+        Indicator::Findings {
+            warnings_only: false,
+            ..
+        } => {
             painter.circle_filled(center, 6., color(palette.inspection_error));
             painter.line_segment(
                 [center + vec2(0., -3.), center],
@@ -519,7 +546,11 @@ fn paint_indicator(
             );
             painter.circle_filled(center + vec2(0., 3.), 0.9, color(background));
         }
-        Indicator::Incomplete => {
+        Indicator::Incomplete
+        | Indicator::Findings {
+            warnings_only: true,
+            ..
+        } => {
             painter.add(eframe::egui::Shape::convex_polygon(
                 vec![
                     center + vec2(0., -6.),
@@ -585,7 +616,7 @@ mod tests {
             );
             let state = Indicator::new(&invalid, true);
             assert!(
-                matches!(state, Indicator::Errors { .. } | Indicator::Incomplete),
+                matches!(state, Indicator::Findings { .. } | Indicator::Incomplete),
                 "{path}: {state:?}"
             );
             assert_eq!(state.navigable(), invalid.errors > 0);
@@ -597,6 +628,7 @@ mod tests {
         let mut status = SyntaxStatus {
             format: SyntaxFormat::Yaml,
             errors: 3,
+            warnings: 0,
             pending: false,
             limited: false,
             unavailable: false,

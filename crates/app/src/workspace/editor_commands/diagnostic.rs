@@ -15,7 +15,7 @@ pub(crate) fn target_byte(
 ) -> Option<usize> {
     let offsets = analysis?
         .diagnostics()
-        .filter(|diagnostic| diagnostic.kind.is_error())
+        .filter(|diagnostic| diagnostic.kind.is_problem())
         .map(|diagnostic| source.floor_char_boundary(diagnostic.range.start.min(source.len())));
     select_offset(offsets, caret, direction)
 }

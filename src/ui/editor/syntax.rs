@@ -246,7 +246,13 @@ pub(super) fn layout_fragment(
             byte_start,
             palette,
             |token| &token.range,
-            |token| hocon_text_format(token.kind, palette),
+            |token| {
+                let mut format = hocon_text_format(token.kind, palette);
+                if analysis.unused_include_at(token.range.start).is_some() {
+                    format.color = color(palette.unused_element);
+                }
+                format
+            },
         ),
     }
 }
@@ -827,6 +833,37 @@ mod tests {
                 assert_eq!(format.underline.color, color(ISLAND_DARK.editor.error));
             }
         }
+    }
+
+    #[test]
+    fn unused_include_uses_islands_foreground_without_changing_content_or_comments() {
+        use msstudio::hocon::resolver::{self, Load};
+        let source = "include file(\"empty.conf\") # tail\nactive=1";
+        let analysis = SyntaxAnalysis::Hocon(resolver::analyze(
+            std::path::Path::new("root.conf"),
+            source,
+            |_, _| Load::Text("{}".into()),
+        ));
+        let job = layout_fragment(&analysis, source, 0, &ISLAND_DARK.editor);
+        assert_eq!(job.text, source);
+        let end = source.find(')').unwrap() + 1;
+        for section in job.sections.iter().filter(|s| s.byte_range.start < end) {
+            if source[section.byte_range.clone()].trim().is_empty() {
+                continue;
+            }
+            assert_eq!(section.format.color, color(0x6f737a));
+            assert_eq!(section.format.underline.width, 0.);
+            assert_eq!(
+                section.format.background,
+                eframe::egui::Color32::TRANSPARENT
+            );
+        }
+        let comment = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.contains(&source.find('#').unwrap()))
+            .unwrap();
+        assert_eq!(comment.format.color, color(ISLAND_DARK.editor.comment));
     }
 
     #[test]

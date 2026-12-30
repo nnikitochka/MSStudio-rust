@@ -34,7 +34,7 @@ impl Presentation {
         };
         if !analysis
             .diagnostics()
-            .any(|error| error.kind.is_error() && error.range.start == byte)
+            .any(|error| error.kind.is_problem() && error.range.start == byte)
         {
             return false;
         }

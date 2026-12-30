@@ -83,7 +83,7 @@ pub(super) enum Resource {
 }
 
 struct Import {
-    offset: u32,
+    range: Range<u32>,
     scope: usize,
     required: bool,
     resource: Resource,
@@ -160,14 +160,14 @@ impl Builder {
     pub(super) fn include(
         &mut self,
         scope: usize,
-        offset: usize,
+        range: Range<usize>,
         required: bool,
         resource: Resource,
     ) {
-        self.nodes[scope].includes.push(offset as u32);
+        self.nodes[scope].includes.push(range.start as u32);
         self.imports.push(Import {
             scope,
-            offset: offset as u32,
+            range: narrow(range),
             required,
             resource,
         });
@@ -210,7 +210,11 @@ impl Builder {
     }
 
     pub(super) fn needs_graph(&self) -> bool {
-        !self.imports.is_empty() && !self.pending.is_empty()
+        !self.imports.is_empty()
+            && (!self.pending.is_empty()
+                || self.imports.iter().any(|import| {
+                    !import.required && !matches!(import.resource, Resource::External)
+                }))
     }
 
     fn prepare(&mut self) {

@@ -86,6 +86,7 @@ pub(crate) struct EditorPalette {
     pub text: u32,
     pub gutter: u32,
     pub gutter_active: u32,
+    pub unused_element: u32,
     pub usage_lens: u32,
     pub usage_lens_hover: u32,
     pub fold_icon: u32,
@@ -247,6 +248,8 @@ pub(crate) const ISLAND_DARK: Palette = Palette {
         yaml_fill: 0x402929,
     },
     editor: EditorPalette {
+        // IslandSchemeDark: NOT_USED_ELEMENT_ATTRIBUTES.
+        unused_element: 0x6f737a,
         usage_lens: 0x727782,
         usage_lens_hover: 0x71a1fe,
         text: 0xbcbec4,

@@ -229,19 +229,21 @@ impl Presentation {
             return false;
         }
         let file = active.file;
-        fn has_missing(preview: &PreviewText) -> bool {
-            preview.analysis().is_some_and(|analysis| {
-                analysis
-                    .diagnostics()
-                    .any(|d| d.kind == crate::workspace::SyntaxDiagnosticKind::UnresolvedReference)
-            })
+        fn has(preview: &PreviewText, kind: crate::workspace::SyntaxDiagnosticKind) -> bool {
+            preview
+                .analysis()
+                .is_some_and(|analysis| analysis.diagnostics().any(|d| d.kind == kind))
         }
-        let missing = has_missing(&preview)
-            && !self
-                .workspace
-                .document(file)
-                .as_ref()
-                .is_some_and(has_missing);
+        let previous = self.workspace.document(file);
+        let appeared =
+            |kind| has(&preview, kind) && !previous.as_ref().is_some_and(|doc| has(doc, kind));
+        let missing = appeared(crate::workspace::SyntaxDiagnosticKind::UnresolvedReference);
+        let identity = (active.epoch, file);
+        let unused = has(
+            &preview,
+            crate::workspace::SyntaxDiagnosticKind::UnusedInclude,
+        );
+        let verified = preview.analysis().is_some() && !preview.hocon_forward_incomplete();
         let changed = self
             .workspace
             .publish_hocon_graph(file, &active.pin, preview);
@@ -250,6 +252,15 @@ impl Presentation {
                 super::NotificationSource::Files,
                 crate::localization::Key::HoconUnresolvedReference,
             );
+        }
+        if changed && verified {
+            if unused && self.hocon_unused_notice != Some(identity) {
+                self.notify_warning(
+                    super::NotificationSource::Files,
+                    crate::localization::Key::HoconUnusedInclude,
+                );
+            }
+            self.hocon_unused_notice = unused.then_some(identity);
         }
         changed
     }

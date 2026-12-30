@@ -788,6 +788,50 @@ mod tests {
     }
 
     #[test]
+    fn hocon_unused_include_reaches_problems_and_invalidates_with_dependency() {
+        use crate::presentation::PanelId;
+        let mut f = EditingFixture::for_file("screen.conf", "include \"defaults.conf\"\n");
+        let dependency = f.root.join("defaults.conf");
+        fs::write(&dependency, "# пусто\n").unwrap();
+        resolve(&mut f);
+        let status = f.state.model().editor.syntax().unwrap();
+        assert_eq!((status.errors, status.warnings), (0, 1));
+        f.state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        let problems = f.state.model().problems.unwrap().file.unwrap();
+        assert_eq!(problems.rows.len(), 1);
+        assert!(problems.rows[0].warning);
+        assert_eq!(
+            problems.rows[0].message,
+            crate::localization::Key::HoconEmptyInclude
+        );
+        assert_eq!(problems.rows[0].line, 1);
+        assert_ne!(f.state.dispatch(problems.rows[0].action), Effect::None);
+        let origin = "include \"defaults.conf\"\n";
+        replace(&mut f, origin.len()..origin.len(), "# комментарий");
+        analyze(&mut f);
+        resolve(&mut f);
+        f.state
+            .dispatch(Action::ActivatePanel(PanelId::Notifications));
+        let notices = f.state.model().notifications.unwrap();
+        assert_eq!(
+            notices
+                .entries()
+                .filter(|n| n.detail == crate::localization::Key::HoconUnusedInclude)
+                .map(|n| n.count)
+                .sum::<u32>(),
+            1
+        );
+        let (_, scope) = f.state.sync_build_watch().unwrap();
+        fs::write(&dependency, "port=25565\n").unwrap();
+        f.state
+            .hocon_files_changed(&scope, Some(&["defaults.conf".into()]));
+        assert_eq!(f.state.model().editor.syntax().unwrap().warnings, 0);
+        resolve(&mut f);
+        let status = f.state.model().editor.syntax().unwrap();
+        assert_eq!((status.errors, status.warnings), (0, 0));
+    }
+
+    #[test]
     fn project_without_hocon_never_requests_graph_or_disk_index() {
         let mut f = EditingFixture::for_file("settings.properties", "plain=on");
         assert!(f.state.take_hocon_index().is_none());

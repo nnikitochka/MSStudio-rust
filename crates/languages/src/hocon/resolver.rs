@@ -15,6 +15,8 @@ use crate::{
 };
 #[path = "resolver/facts.rs"]
 mod facts;
+#[path = "resolver/unused_includes.rs"]
+mod unused_includes;
 pub use facts::{DocumentFacts, FACTS_VERSION, parse_facts};
 use facts::{Event, Local};
 
@@ -389,6 +391,17 @@ impl Graph<'_> {
                         uncertain.push(part.name.clone());
                     }
                 }
+            }
+        }
+        // Обратному поиску нужны только адреса; инспекция работает один раз в прямом проходе.
+        if trace_uncertain.is_none() {
+            let previous = diagnostics.len();
+            if self.inspect_unused(facts, &mut diagnostics).is_none() {
+                // У необязательной инспекции закончился бюджет; доказанные
+                // переходы и ошибки основного резолвера это не отменяет.
+                diagnostics.truncate(previous);
+            } else if previous != diagnostics.len() {
+                diagnostics.sort_unstable_by_key(|diagnostic| diagnostic.range.start);
             }
         }
         for target in &mut targets {

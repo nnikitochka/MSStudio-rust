@@ -45,6 +45,15 @@ impl std::ops::DerefMut for HoconAnalysis {
 }
 
 impl HoconAnalysis {
+    /// Независимый от синтаксиса слой: выделение, токены и ссылки остаются прежними.
+    pub fn unused_include_at(&self, byte: usize) -> Option<&HoconDiagnostic> {
+        self.diagnostics
+            .partition_point(|d| d.range.start <= byte)
+            .checked_sub(1)
+            .map(|i| &self.diagnostics[i])
+            .filter(|d| d.kind == HoconDiagnosticKind::UnusedInclude && d.range.contains(&byte))
+    }
+
     pub fn reference_targets(&self) -> &[ReferenceTarget] {
         &self.references
     }
@@ -60,7 +69,7 @@ impl HoconAnalysis {
                 .sum::<usize>()
     }
 
-    /// Синтаксически подтверждены и импорты, и подстановки.
+    /// Прямой граф нужен для разрешения подстановок или проверки локального include.
     pub fn needs_graph(&self) -> bool {
         self.needs_graph
     }
@@ -141,6 +150,7 @@ pub enum HoconDiagnosticKind {
     Syntax,
     InvalidEscape,
     UnresolvedReference,
+    UnusedInclude,
     ResourceLimit,
     Unavailable,
 }
@@ -148,6 +158,8 @@ pub enum HoconDiagnosticKind {
 /// Причины, которые непосредственно различают лексер/грамматика.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HoconDiagnosticReason {
+    EmptyInclude,
+    OverriddenInclude,
     TrailingContent,
     ExpectedAssignment,
     AppendInsideArray,
@@ -299,12 +311,15 @@ fn analyze_with(source: &str, mut graph: Option<resolver::Input<'_>>) -> HoconAn
     if let Some((_, diagnostics)) = &references
         && lexical.spans.len() + diagnostics.len() <= MAX_HIGHLIGHTS
     {
-        lexical
-            .spans
-            .extend(diagnostics.iter().map(|diagnostic| HoconHighlight {
-                range: diagnostic.range.clone(),
-                kind: HoconHighlightKind::UnresolvedSubstitution,
-            }));
+        lexical.spans.extend(
+            diagnostics
+                .iter()
+                .filter(|d| d.kind == HoconDiagnosticKind::UnresolvedReference)
+                .map(|diagnostic| HoconHighlight {
+                    range: diagnostic.range.clone(),
+                    kind: HoconHighlightKind::UnresolvedSubstitution,
+                }),
+        );
     }
     match disjoint_ranges(&lexical.spans, priority) {
         Ok(spans) if Instant::now() < deadline => result.highlights = spans,

@@ -130,6 +130,7 @@ pub enum SyntaxDiagnosticKind {
     DuplicateKey,
     UnknownAlias,
     UnresolvedReference,
+    UnusedInclude,
     InvalidUnicodeEscape,
     InvalidEscape,
     Uncertain,
@@ -140,6 +141,10 @@ pub enum SyntaxDiagnosticKind {
 }
 
 impl SyntaxDiagnosticKind {
+    pub fn is_problem(self) -> bool {
+        self.is_error() || self == Self::UnusedInclude
+    }
+
     pub fn is_error(self) -> bool {
         matches!(
             self,
@@ -686,6 +691,7 @@ impl SyntaxAnalysis {
                     HoconDiagnosticKind::UnresolvedReference => {
                         SyntaxDiagnosticKind::UnresolvedReference
                     }
+                    HoconDiagnosticKind::UnusedInclude => SyntaxDiagnosticKind::UnusedInclude,
                     HoconDiagnosticKind::ResourceLimit => SyntaxDiagnosticKind::ResourceLimit,
                     HoconDiagnosticKind::Unavailable => SyntaxDiagnosticKind::Unavailable,
                 },
