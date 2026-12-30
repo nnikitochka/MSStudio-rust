@@ -399,6 +399,10 @@ pub(super) fn is_prepaint_event(event: &Event, bindings: &Bindings) -> bool {
         Event::Copy => bindings.matches(ActionId::EditorCopy, event),
         Event::Cut => bindings.matches(ActionId::EditorCut, event),
         Event::ModifiersChanged(mods) => !mods.alt,
+        // Отпускание клавиши не порождает EditorInput. Сохраняем событие
+        // для обычной маршрутизации, но оно не мешает применить текст
+        // до следующей явной команды (например, отпускание Ctrl+Space).
+        Event::Key { pressed: false, .. } => true,
         Event::Key {
             key,
             physical_key,

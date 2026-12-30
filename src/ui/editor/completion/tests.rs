@@ -754,8 +754,9 @@ fn hocon_lookup_requires_explicit_completion_and_keeps_only_requested_revision()
         assert!(!studio.project_io.completion_pending());
     };
     let explicit = |studio: &mut Studio| {
-        // Штатное настраиваемое действие Complete, здесь сочетание по умолчанию.
-        frame(studio, vec![key(Key::Space, Modifiers::CTRL)]);
+        // Проверяем очередь уже принятого явного действия. Порядок настоящих
+        // клавиш и настраиваемое сочетание проверяет отдельный тест ниже.
+        studio.request_completion();
     };
     let take_popup = |studio: &mut Studio| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -825,4 +826,108 @@ fn hocon_lookup_requires_explicit_completion_and_keeps_only_requested_revision()
     frame(&mut studio, vec![key(Key::Tab, Modifiers::NONE)]);
     assert!(document_text(&studio).contains("ref=${?server.port"));
     no_lookup(&studio);
+}
+
+#[test]
+fn hocon_repeated_explicit_lookup_orders_typing_before_latest_request_in_one_frame() {
+    let source = "server { port=2, policy=3 }\nref=${server.p}\n";
+    let mut fixture = EditingFixture::for_file("root.conf", source);
+    // Каретка сразу после p, до закрывающей скобки подстановки.
+    let caret = source.find("server.p").unwrap() + "server.p".len();
+    fixture
+        .state
+        .dispatch(Action::SetCaret(fixture.file, 2, 15));
+    let ctx = Context::default();
+    let mut studio = Studio::with_state(
+        &ctx,
+        Localization::russian(),
+        false,
+        false,
+        false,
+        fixture.state,
+        ProjectIo::new(Ok(fixture.repo.clone())),
+    );
+    for _ in 0..4 {
+        lookup_frame(&ctx, &mut studio, vec![]).drop_without_applying_deltas();
+    }
+    let target = studio.presentation.completion_target_for_test().unwrap();
+    assert_eq!(target.caret, caret);
+    let (input, editable) = studio.presentation.editor_input_target().unwrap();
+    assert!(editable && super::super::surface::typing_has_owner(&ctx, &input));
+    let stroke = |key, pressed, modifiers| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    // Один native-like пакет: первый Ctrl+Space, два отдельных символа
+    // с отпусканием клавиш, второй явный Ctrl+Space. До выдачи результата
+    // не вызываем poll_completion и не вводим никаких дополнительных букв.
+    lookup_frame(
+        &ctx,
+        &mut studio,
+        vec![
+            stroke(Key::Space, true, Modifiers::CTRL),
+            stroke(Key::Space, false, Modifiers::CTRL),
+            stroke(Key::O, true, Modifiers::NONE),
+            Event::Text("o".into()),
+            stroke(Key::O, false, Modifiers::NONE),
+            stroke(Key::R, true, Modifiers::NONE),
+            Event::Text("r".into()),
+            stroke(Key::R, false, Modifiers::NONE),
+            stroke(Key::Space, true, Modifiers::CTRL),
+            stroke(Key::Space, false, Modifiers::CTRL),
+        ],
+    )
+    .drop_without_applying_deltas();
+    let typed = source.replace("${server.p}", "${server.por}");
+    assert_eq!(
+        studio
+            .presentation
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .text
+            .as_ref(),
+        typed
+    );
+    assert!(studio.project_io.completion_pending());
+    let target = studio
+        .completion
+        .requested
+        .as_ref()
+        .expect("не потеряно второе явное нажатие");
+    assert!(studio.presentation.completion_current(target));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while studio.completion.popup.is_none() {
+        studio.poll_completion(&ctx);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "явный запрос последнего префикса не опубликован"
+        );
+        std::thread::yield_now();
+    }
+    lookup_frame(&ctx, &mut studio, vec![]).drop_without_applying_deltas();
+    let popup = studio.completion.popup.as_ref().unwrap();
+    assert_eq!(popup.items.prefix, "por");
+    assert_eq!(popup.matches.len(), 1);
+    assert_eq!(popup.items.candidates[popup.matches[0]].name, "port");
+    lookup_frame(&ctx, &mut studio, vec![lookup_key(Key::Enter)]).drop_without_applying_deltas();
+    assert_eq!(
+        studio
+            .presentation
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .document
+            .text
+            .as_ref(),
+        typed.replace("${server.por}", "${server.port}")
+    );
+    assert!(studio.completion.popup.is_none());
+    assert!(!studio.project_io.completion_pending());
 }

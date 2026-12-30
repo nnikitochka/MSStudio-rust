@@ -464,18 +464,14 @@ impl Studio {
                 self.completion.close();
                 return;
             }
-            self.handle_lookup_keys(ctx);
         }
-        let bindings = keymap::active(ctx);
-        let trigger = ctx.input_mut(|input| bindings.consume(ActionId::Complete, input));
-        if trigger && self.completion.popup.is_none() {
-            self.request_completion();
-        }
+        self.handle_lookup_keys(ctx);
     }
 
     fn handle_lookup_keys(&mut self, ctx: &Context) {
+        let bindings = keymap::active(ctx);
         let mut clicked_candidate = None;
-        while self.completion.requested.is_some() {
+        loop {
             let list_open = self
                 .completion
                 .popup
@@ -497,7 +493,10 @@ impl Studio {
                     else {
                         return None;
                     };
-                    if *modifiers != Modifiers::NONE {
+                    if bindings.matches(ActionId::Complete, event) {
+                        return Some((index, *key, true));
+                    }
+                    if self.completion.requested.is_none() || *modifiers != Modifiers::NONE {
                         return None;
                     }
                     (matches!(key, Key::Escape)
@@ -516,10 +515,10 @@ impl Studio {
                                     | Key::Enter
                                     | Key::Tab
                             ))
-                    .then_some((index, *key))
+                    .then_some((index, *key, false))
                 })
             });
-            let Some((index, key)) = next else {
+            let Some((index, key, complete)) = next else {
                 return;
             };
 
@@ -550,9 +549,9 @@ impl Studio {
                 continue;
             }
 
-            // В одном кадре могут прийти буква, Backspace и затем Enter.
-            // Сначала редактируем сам префикс через обычную транзакцию.
-            let bindings = keymap::active(ctx);
+            // В одном кадре могут прийти буквы, Backspace и явный Complete
+            // или Enter. Сначала применяем предшествующий ввод штатной
+            // транзакцией: запрос должен видеть именно эту ревизию.
             let prefix_has_input = ctx.input(|input| {
                 super::surface::completion_prefix_has_input(&input.events[..index], &bindings)
             });
@@ -569,6 +568,26 @@ impl Studio {
                 // Не принимаем устаревшую подсказку в смешанном кадре.
                 self.completion.close();
                 return;
+            }
+            if complete {
+                // Обрабатываем ровно это нажатие, а не все Complete в кадре:
+                // между двумя явными вызовами мог измениться префикс.
+                ctx.input_mut(|input| {
+                    input.events.remove(index);
+                    if input
+                        .events
+                        .get(index)
+                        .is_some_and(|event| keymap::paired_text(key, event))
+                    {
+                        input.events.remove(index);
+                    }
+                });
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                if self.completion.popup.is_none() {
+                    self.request_completion();
+                }
+                clicked_candidate = None;
+                continue;
             }
             // После фильтрации прошлый видимый кандидат мог исчезнуть. Не
             // подменяем явный щелчок другим предложением при подтверждении.
@@ -616,7 +635,8 @@ impl Studio {
                     return;
                 }
                 self.completion.close();
-                return;
+                clicked_candidate = None;
+                continue;
             }
             let Some(popup) = &mut self.completion.popup else {
                 return;
@@ -647,7 +667,8 @@ impl Studio {
                 Key::Enter | Key::Tab => {
                     let selected = popup.selected;
                     self.accept_completion(ctx, selected, key == Key::Tab);
-                    return;
+                    clicked_candidate = None;
+                    continue;
                 }
                 _ => unreachable!(),
             }
