@@ -431,6 +431,33 @@ mod tests {
     }
 
     #[test]
+    fn index_completion_retries_a_resource_limited_forward_graph() {
+        use crate::workspace::SyntaxDiagnosticKind;
+        let mut f = fixture();
+        let import = f.root.join("packs/names.conf");
+        fs::write(
+            &import,
+            "include file(\"packs/missing.conf\")\n".repeat(513),
+        )
+        .unwrap();
+        resolve(&mut f);
+        let doc = graphed_document(&f);
+        assert!(
+            doc.analysis()
+                .unwrap()
+                .diagnostics()
+                .any(|d| d.kind == SyntaxDiagnosticKind::ResourceLimit)
+        );
+
+        let (_, scope) = f.state.sync_build_watch().unwrap();
+        fs::write(&import, TARGET).unwrap();
+        f.state.hocon_index_completed(&scope);
+        resolve(&mut f);
+        assert!(matches!(click(&mut f), Effect::Project(_)));
+        assert!(!graphed_document(&f).hocon_forward_incomplete());
+    }
+
+    #[test]
     fn code_vision_keeps_geometry_through_record_and_forward_without_stale_navigation() {
         let source = format!("include file(\"side.conf\")\n{USAGE_SOURCE}");
         let mut f = EditingFixture::for_file("screen.conf", &source);

@@ -282,14 +282,19 @@ impl Presentation {
 
 impl Presentation {
     pub(crate) fn hocon_index_completed(&mut self, scope: &WatchScope) {
-        if let Some(active) = self.hocon_active.as_deref()
-            && active.scope == *scope
-            && self
-                .workspace
-                .document(active.file)
-                .is_some_and(|doc| doc.has_hocon_declarations())
+        let Some(active) = self.hocon_active.as_deref() else {
+            return;
+        };
+        if active.scope == *scope
+            && let Some(document) = self.workspace.document(active.file)
         {
-            self.refresh_hocon_usages();
+            if document.hocon_forward_incomplete() {
+                // На первом проходе мог исчерпаться бюджет; готовый индекс
+                // позволяет повторить прямой поиск, не доверяя частичному графу.
+                self.invalidate_hocon_reference(active.file);
+            } else if document.has_hocon_declarations() {
+                self.refresh_hocon_usages();
+            }
         }
     }
 
