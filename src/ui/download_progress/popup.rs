@@ -360,20 +360,21 @@ mod tests {
         let bounds = studio.download_status.bounds.get().unwrap();
         assert!(studio.download_status.docked());
         assert_eq!(bounds.height(), 141.);
-        // Проверяем отрисованную оболочку: квадратная заливка окна здесь недопустима.
-        let has_round_frame = visible.shapes.iter().any(|entry| {
-            let egui::Shape::Vec(layers) = &entry.shape else {
-                return false;
-            };
-            layers.iter().any(|layer| {
-                matches!(layer, egui::Shape::Rect(r)
-                if r.rect == bounds && r.corner_radius == egui::CornerRadius::same(8)
-                    && r.fill == color(studio.palette.popup)
-                    && r.stroke == egui::Stroke::new(1., color(studio.palette.outline))
-                    && r.stroke_kind == egui::StrokeKind::Inside)
+        // Обводка занимает края, а не дугу внутри угла: это различает
+        // RoundedWindow JBR и обычный круглый stroke той же ширины.
+        let mask_contains = |point, fill| {
+            visible.shapes.iter().any(|entry| {
+                entry.clip_rect.contains(point)
+                    && matches!(&entry.shape, egui::Shape::Rect(r)
+                        if r.rect == bounds && r.corner_radius == egui::CornerRadius::same(8)
+                            && r.fill == fill && r.stroke.is_empty())
             })
-        });
-        assert!(has_round_frame);
+        };
+        let outline = color(studio.palette.outline);
+        let diagonal = bounds.min + vec2(2.5, 2.5);
+        assert!(mask_contains(bounds.center_top() + vec2(0., 0.5), outline));
+        assert!(mask_contains(diagonal, color(studio.palette.popup)));
+        assert!(!mask_contains(diagonal, outline));
         visible.drop_without_applying_deltas();
         studio.hide_download_progress(&ctx);
         assert!(!studio.color_preview.progress.take_cancel());
