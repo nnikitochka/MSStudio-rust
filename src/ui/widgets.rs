@@ -90,7 +90,7 @@ fn font_definitions() -> egui::FontDefinitions {
         (
             "jetbrains-comment-italic",
             super::editor::typography::comment_italic_family(),
-            include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/JetBrainsMonoNL-Italic.ttf").as_slice(),
         ),
         (
             super::editor::BOLD_BRACE_FONT,
@@ -733,19 +733,25 @@ mod tests {
                 ui.ctx().fonts_mut(|fonts| {
                     // Шаг моноширинного шрифта составляет 0,6 em. При 20 px
                     // все глифы имеют одинаковую дробную фазу растеризации.
-                    let mut layout =
-                        |text| fonts.layout_no_wrap(text, FontId::monospace(20.), Color32::WHITE);
-                    for operator in ["=>", "!=", "===", "->", "++", "<=", "!==", "::"] {
-                        let combined = layout(operator.to_owned());
-                        assert_eq!(combined.rows[0].glyphs.len(), operator.len());
-                        // Сравниваем растеризованные глифы, а не только их ширину:
-                        // некоторые лигатуры занимают те же позиции, что и отдельные символы.
-                        for (glyph, chr) in combined.rows[0].glyphs.iter().zip(operator.chars()) {
-                            let separate = layout(chr.to_string());
-                            assert_eq!(
-                                glyph.uv_rect, separate.rows[0].glyphs[0].uv_rect,
-                                "{operator}"
-                            );
+                    for font_id in [
+                        FontId::monospace(20.),
+                        FontId::new(20., crate::ui::editor::typography::comment_italic_family()),
+                    ] {
+                        let mut layout =
+                            |text| fonts.layout_no_wrap(text, font_id.clone(), Color32::WHITE);
+                        for operator in ["=>", "!=", "===", "->", "++", "<=", "!==", "::"] {
+                            let combined = layout(operator.to_owned());
+                            assert_eq!(combined.rows[0].glyphs.len(), operator.len());
+                            // Сравниваем глифы, а не только их ширину:
+                            // лигатура может занимать прежние позиции.
+                            for (glyph, chr) in combined.rows[0].glyphs.iter().zip(operator.chars())
+                            {
+                                let separate = layout(chr.to_string());
+                                assert_eq!(
+                                    glyph.uv_rect, separate.rows[0].glyphs[0].uv_rect,
+                                    "{font_id:?} {operator}"
+                                );
+                            }
                         }
                     }
                 });
