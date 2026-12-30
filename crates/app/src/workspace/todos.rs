@@ -187,7 +187,6 @@ pub(super) fn detect(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::workspace::PreviewText;
     use std::path::Path;
 
