@@ -1,5 +1,6 @@
 //! Декларативный API v1. Не содержит загрузчика JVM, файлового или UI API.
 mod catalog_id;
+pub mod language;
 mod manifest;
 mod preferences;
 mod required;
