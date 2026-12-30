@@ -129,6 +129,20 @@ impl Presentation {
         needed.then_some(root)
     }
 
+    pub(super) fn observes_hocon_root(&self, root: ServerRootId) -> bool {
+        self.build_watch_root() == Some(root)
+            && self.workspace.root_health(root) != Some(RootHealth::Pending)
+            && !self
+                .build_live
+                .scope
+                .as_ref()
+                .is_some_and(|(epoch, scope)| {
+                    *epoch == self.workspace.epoch()
+                        && scope.binding.id() == root
+                        && self.build_live.available == Some(false)
+                })
+    }
+
     /// Scope подписки учитывает и логическую привязку, и конкретное
     /// открытие workspace (даже при переоткрытии того же проекта).
     pub fn sync_build_watch(&mut self) -> Option<(u64, WatchScope)> {

@@ -22,6 +22,7 @@ pub(crate) struct Active {
     pub(crate) scope: WatchScope,
     pub(crate) file: FileId,
     pin: HoconDocumentPin,
+    inspect_unused: bool,
     inventory_revision: Option<(u64, RootHealth)>,
     cancel: Arc<AtomicBool>,
 }
@@ -39,6 +40,7 @@ pub(crate) struct Request {
     pub(crate) origin: HoconDependencyVersion,
     pub(crate) inventory: Vec<PathBuf>,
     pub(crate) inventory_complete: bool,
+    pub(crate) inspect_unused: bool,
     pub(crate) overlays: HoconOverlays,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -57,6 +59,7 @@ impl Presentation {
                     .workspace
                     .hocon_inventory_revision(active.scope.binding.id())
                     == active.inventory_revision
+                && self.observes_hocon_root(active.scope.binding.id()) == active.inspect_unused
                 && !self.virtual_editor_active()
             {
                 return;
@@ -216,11 +219,13 @@ impl Presentation {
             }
         }
         let inventory_revision = self.workspace.hocon_inventory_revision(source.root_id());
+        let inspect_unused = self.observes_hocon_root(source.root_id());
         self.hocon_active = Some(Box::new(Active {
             scope: scope.clone(),
             epoch: self.workspace.epoch(),
             file,
             pin,
+            inspect_unused,
             inventory_revision,
             cancel: cancel.clone(),
         }));
@@ -231,6 +236,7 @@ impl Presentation {
             origin,
             inventory,
             inventory_complete,
+            inspect_unused,
             overlays,
             cancel,
         })

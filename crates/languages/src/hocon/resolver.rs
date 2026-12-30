@@ -41,25 +41,38 @@ type Loader<'a> = dyn FnMut(&Path, usize) -> Load + 'a;
 
 pub(in crate::hocon) struct Input<'a> {
     path: &'a Path,
+    inspect_unused: bool,
     load: &'a mut Loader<'a>,
 }
 
 pub fn analyze(
     root_relative: &Path,
     source: &str,
+    load: impl FnMut(&Path, usize) -> Load,
+) -> HoconAnalysis {
+    analyze_with_inspections(root_relative, source, true, load)
+}
+
+/// Не выдаём доказательство избыточности, если редактор не может получать
+/// изменения этой сборки. Обычные переходы и подстановки продолжают работать.
+pub fn analyze_with_inspections(
+    root_relative: &Path,
+    source: &str,
+    inspect_unused: bool,
     mut load: impl FnMut(&Path, usize) -> Load,
 ) -> HoconAnalysis {
     crate::hocon::analyze_with(
         source,
         Some(Input {
             path: root_relative,
+            inspect_unused,
             load: &mut load,
         }),
     )
 }
 
 type References = (Vec<ReferenceTarget>, Vec<HoconDiagnostic>);
-type IncludeSources<'a> = (&'a str, &'a [Resource]);
+type IncludeSources<'a> = (&'a str, &'a [Resource], bool);
 
 pub(in crate::hocon) fn resolve(
     input: &mut Input<'_>,
@@ -81,7 +94,7 @@ pub(in crate::hocon) fn resolve(
         deadline,
         dependencies,
         None,
-        Some((source, resources)),
+        Some((source, resources, input.inspect_unused)),
     )?;
     *includes = targets;
     Some(references)
@@ -149,13 +162,13 @@ fn resolve_facts(
     if include_sources.is_none() || !facts.queries().is_empty() {
         graph.expand(facts, 0, 0)?;
     }
+    let inspect_unused =
+        include_sources.is_some_and(|(_, _, inspect)| inspect) && facts.inspects_local_include();
     let includes = match include_sources {
-        Some((source, resources)) => {
-            graph.include_targets(source, resources, facts.inspects_local_include())?
-        }
+        Some((source, resources, _)) => graph.include_targets(source, resources, inspect_unused)?,
         None => Vec::new(),
     };
-    let (references, uncertain) = graph.finish(facts, trace_uncertain)?;
+    let (references, uncertain) = graph.finish(facts, trace_uncertain, inspect_unused)?;
     Some((references, uncertain, includes))
 }
 
@@ -517,6 +530,7 @@ impl Graph<'_> {
         mut self,
         facts: &DocumentFacts,
         trace_uncertain: Option<bool>,
+        inspect_unused: bool,
     ) -> Option<(References, Vec<String>)> {
         self.index.prepare();
         let mut targets = Vec::new();
@@ -561,7 +575,7 @@ impl Graph<'_> {
             }
         }
         // Обратному поиску нужны только адреса; инспекция работает один раз в прямом проходе.
-        if trace_uncertain.is_none() {
+        if inspect_unused {
             let previous = diagnostics.len();
             if self.inspect_unused(facts, &mut diagnostics).is_none() {
                 // У необязательной инспекции закончился бюджет; доказанные
