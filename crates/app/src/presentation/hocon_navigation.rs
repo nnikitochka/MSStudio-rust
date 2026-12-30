@@ -228,6 +228,24 @@ impl Presentation {
     fn open_reference_target(&mut self, pin: ReferenceRead) -> Effect {
         let origin = pin.origin;
         let destination = pin.destination();
+        if matches!(pin.source, OriginReference::Include(_))
+            && let Some(id) = self.workspace.open_files().iter().copied().find(|&id| {
+                self.workspace.has_preview(id)
+                    && self
+                        .workspace
+                        .file(id)
+                        .and_then(|meta| meta.source.as_ref())
+                        == Some(&destination)
+            })
+        {
+            // У include нет координаты назначения. Обычная активация той же
+            // открытой вкладки сохраняет её буфер и историю даже после автосохранения.
+            let effect = self.open_file(id);
+            if matches!(effect, Effect::Changed) {
+                self.session_changed();
+            }
+            return effect;
+        }
         match pin.version {
             HoconDependencyVersion::Open {
                 id,

@@ -277,6 +277,73 @@ mod tests {
     }
 
     #[test]
+    fn include_navigation_preserves_undo_after_autosave_of_an_open_tab() {
+        let mut f = EditingFixture::for_file("screen.conf", "include \"saved.conf\"\n");
+        let old = "# old\nkey=42\n";
+        let saved = "# xold\nkey=42\n";
+        let disk = f.root.join("saved.conf");
+        fs::write(&disk, old).unwrap();
+        resolve(&mut f);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::NavigateReference { range: 9..19 }];
+        let (_, effect) = f
+            .state
+            .apply_editor_batch_with_navigation(batch, Instant::now());
+        complete(&mut f.state, &f.repo, effect);
+        let target = f.state.model().editor.document.unwrap().id;
+        assert_ne!(target, f.file);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![
+            EditorInput::SetCaret {
+                byte: 2,
+                extend: false,
+            },
+            EditorInput::Insert("x".into()),
+        ];
+        assert!(
+            f.state
+                .apply_editor_batch(batch, Instant::now())
+                .text_changed
+        );
+        let (job, _) = f.state.next_save(Instant::now(), true);
+        f.save(job.expect("автосохранение целевой вкладки"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&disk).unwrap(), saved);
+        let before = f
+            .state
+            .model()
+            .editor
+            .document
+            .unwrap()
+            .editor_buffer
+            .unwrap();
+
+        let origin = f.file;
+        action(&mut f.state, &f.repo, Action::OpenFile(origin));
+        resolve(&mut f);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::NavigateReference { range: 9..19 }];
+        let (_, effect) = f
+            .state
+            .apply_editor_batch_with_navigation(batch, Instant::now());
+        assert!(matches!(effect, Effect::Changed));
+        let destination = f.state.model().editor.document.unwrap();
+        assert_eq!(destination.id, target);
+        assert_eq!(destination.editor_buffer.unwrap().primary, before.primary);
+        let (mut batch, _) = f.state.editor_input_target().unwrap();
+        batch.commands = vec![EditorInput::Undo];
+        assert!(
+            f.state
+                .apply_editor_batch(batch, Instant::now())
+                .text_changed
+        );
+        assert_eq!(
+            &*f.state.model().editor.document.unwrap().document.text,
+            old
+        );
+    }
+
+    #[test]
     fn include_navigation_does_not_open_a_changed_disk_target() {
         let mut f = EditingFixture::for_file("screen.conf", "include \"base.json\"\n");
         fs::write(f.root.join("base.json"), "{\"old\": 1}").unwrap();
