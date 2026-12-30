@@ -95,11 +95,10 @@ impl ObfuscationCache {
     pub(super) fn load(&self, bundle: &FontBundle) -> Option<Arc<ObfuscationCatalog>> {
         let mut state = self.0.lock().ok()?;
         let stale = state.invalid.load(Ordering::Acquire);
-        if !stale {
-            if let Some(catalog) = state.backing.upgrade() {
-                return Some(catalog);
-            }
+        if !stale && let Some(catalog) = state.backing.upgrade() {
+            return Some(catalog);
         }
+        let has_source = state.source.is_some();
         let invalid = Arc::new(AtomicBool::new(false));
         let backing = state.source.as_mut().and_then(|source| {
             if source.fingerprint.is_none() {
@@ -112,20 +111,18 @@ impl ObfuscationCache {
                 return None;
             }
             let name = format!("{PREFIX_NAME}{}.bin", bundle.version);
-            if !stale {
-                if let Some(backing) =
+            if !stale
+                && let Some(backing) =
                     read_sidecar(&directory, &name, fingerprint, Arc::clone(&invalid))
-                {
-                    return Some(backing);
-                }
+            {
+                return Some(backing);
             }
             let _lock = local_metadata::try_cache_lock(&directory, CACHE_LOCK, true).ok()??;
-            if !stale {
-                if let Some(backing) =
+            if !stale
+                && let Some(backing) =
                     read_sidecar(&directory, &name, fingerprint, Arc::clone(&invalid))
-                {
-                    return Some(backing);
-                }
+            {
+                return Some(backing);
             }
             let data = ObfuscationCatalog::build(bundle).ok()?;
             write_sidecar(&directory, &name, fingerprint, &data.backing)?;
@@ -136,15 +133,19 @@ impl ObfuscationCache {
                 Arc::new(backing),
                 super::FontRules::for_version(&bundle.version),
             )
-        } else {
-            // Малые локальные/синтетические наборы и старый ASCII не требуют
-            // диска; большой набор при сбое не закрепляем в памяти.
+        } else if !has_source {
+            // Синтетические наборы без репозитория не записывают ничего
+            // на диск. Большой каталог даже в этом режиме не удерживаем.
             let catalog = ObfuscationCatalog::build(bundle).ok()?;
             let Storage::Memory { entries, ink } = &catalog.backing.storage else {
                 return None;
             };
             (entries.len() * std::mem::size_of::<Entry>() + ink.len() <= SAMPLE_LIMIT)
                 .then_some(catalog)?
+        } else {
+            // Производственный кэш недоступен: не строить весь каталог ещё
+            // раз после ошибки записи и не удерживать его в RAM.
+            return None;
         };
         let catalog = Arc::new(catalog);
         state.backing = Arc::downgrade(&catalog);
