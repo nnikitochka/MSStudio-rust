@@ -19,25 +19,38 @@ struct CatalogPacks<'a> {
     index: &'a str,
 }
 
+type ProfileIdentity = (String, String, Vec<(String, String)>);
+
+fn profile_identity(facts: Option<&wire::InstalledProfile>) -> Option<ProfileIdentity> {
+    let facts = facts?;
+    let mut addons: Vec<_> = facts
+        .addons
+        .iter()
+        .map(|plugin| (plugin.name.clone(), plugin.version.clone()))
+        .collect();
+    addons.sort_unstable();
+    addons.dedup();
+    Some((
+        facts.primary.name.clone(),
+        facts.primary.version.clone(),
+        addons,
+    ))
+}
+
 impl CatalogPacks<'_> {
-    fn profile(
-        &self,
-        primary: &wire::InstalledPlugin,
-        addons: &[wire::InstalledPlugin],
-    ) -> Profile {
-        let sources: Vec<_> = std::iter::once(primary)
-            .chain(addons)
-            .filter_map(|plugin| CatalogSource::new(&plugin.name, &plugin.version))
+    fn profile(&self, identity: &ProfileIdentity) -> Profile {
+        let (name, version, addons) = identity;
+        let sources: Vec<_> = std::iter::once((name.as_str(), version.as_str()))
+            .chain(
+                addons
+                    .iter()
+                    .map(|(name, version)| (name.as_str(), version.as_str())),
+            )
+            .filter_map(|(name, version)| CatalogSource::new(name, version))
             .collect();
         let (catalog, _selection) =
             load_documentation_catalog(&self.directory, &sources, self.index);
-        Profile::from_installed(
-            &primary.version,
-            addons
-                .iter()
-                .map(|plugin| (plugin.name.clone(), plugin.version.clone())),
-        )
-        .with_catalog(catalog)
+        Profile::from_installed(version, addons.iter().cloned()).with_catalog(catalog)
     }
 }
 
@@ -69,36 +82,22 @@ fn serve(
     let mut context = None;
     let mut loaded = false;
     while let Some(request) = wire::Request::read_frame(&mut input)? {
-        let identity = request.profile.as_ref().map(|facts| {
-            (
-                facts.primary.name.clone(),
-                facts.primary.version.clone(),
-                facts
-                    .addons
-                    .iter()
-                    .map(|plugin| (plugin.name.clone(), plugin.version.clone()))
-                    .collect::<Vec<_>>(),
-            )
-        });
-        let key = (request.snapshot.context, identity);
-        if context.as_ref() != Some(&key) {
+        let identity = profile_identity(request.profile.as_ref());
+        if context.as_ref() != Some(&identity) {
             // Отпускаем старую сборку сразу, даже когда новый документ пуст.
+            // Номер UI-контекста не определяет неизменяемые языковые данные.
             profile = Profile::default();
             loaded = false;
-            context = Some(key);
+            context = Some(identity);
         }
         let needs_profile = !request.source.trim().is_empty()
             || matches!(request.operation, wire::Operation::Complete { .. });
         if needs_profile && !loaded {
-            profile = match (packages, request.profile.as_ref()) {
-                (Some(packs), Some(facts)) => packs.profile(&facts.primary, &facts.addons),
-                (_, Some(facts)) => Profile::from_installed(
-                    &facts.primary.version,
-                    facts
-                        .addons
-                        .iter()
-                        .map(|plugin| (plugin.name.clone(), plugin.version.clone())),
-                ),
+            profile = match (packages, context.as_ref().and_then(Option::as_ref)) {
+                (Some(packs), Some(identity)) => packs.profile(identity),
+                (_, Some((_, version, addons))) => {
+                    Profile::from_installed(version, addons.iter().cloned())
+                }
                 _ => Profile::default(),
             };
             loaded = true;
@@ -256,6 +255,30 @@ mod tests {
     use msstudio_extensions::language as wire;
 
     use super::serve;
+
+    #[test]
+    fn immutable_profile_identity_ignores_order_and_completeness_bookkeeping() {
+        let fact = |name: &str, version: &str| wire::InstalledPlugin {
+            name: name.into(),
+            version: version.into(),
+        };
+        let build = |addons, complete| wire::InstalledProfile {
+            primary: fact("Skript", "2.8.3"),
+            addons,
+            complete,
+        };
+        let a = build(vec![fact("A", "1"), fact("B", "2")], true);
+        let b = build(vec![fact("B", "2"), fact("A", "1")], false);
+        let c = build(vec![fact("A", "1"), fact("B", "3")], true);
+        assert_eq!(
+            super::profile_identity(Some(&a)),
+            super::profile_identity(Some(&b))
+        );
+        assert_ne!(
+            super::profile_identity(Some(&a)),
+            super::profile_identity(Some(&c))
+        );
+    }
 
     #[test]
     fn exact_pin_controls_suggestions_even_if_context_number_is_reused() {
