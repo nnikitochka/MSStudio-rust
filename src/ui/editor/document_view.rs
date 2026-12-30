@@ -919,6 +919,25 @@ impl Studio {
                 } else {
                     false
                 };
+                if !error
+                    && let Some(crate::workspace::SyntaxAnalysis::Provider(_, analysis)) =
+                        active.document.analysis()
+                    && let Some(pointer) = response.hover_pos()
+                    && response.hovered()
+                    && galley.rect.translate(origin.to_vec2()).contains(pointer)
+                    && let Some(hover) = analysis.hover_at(visual.hit(pointer, origin).0)
+                {
+                    response.clone().on_hover_ui(|ui| {
+                        ui.set_max_width(360.);
+                        ui.strong(&hover.title);
+                        if !hover.detail.is_empty() {
+                            ui.label(&hover.detail);
+                        }
+                        if !hover.documentation.is_empty() {
+                            ui.label(&hover.documentation);
+                        }
+                    });
+                }
                 if error {
                     gutter.diagnostic(row.center().y);
                 }

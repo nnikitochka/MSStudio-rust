@@ -106,9 +106,9 @@ impl IndentGuides {
                 }),
                 (!a.has_structure()).then_some((format, a.folds(), syntax_errors.as_slice())),
             )),
-            SyntaxAnalysis::Properties(_) | SyntaxAnalysis::Script(..) => {
-                (!syntax_error).then(Self::default)
-            }
+            SyntaxAnalysis::Properties(_)
+            | SyntaxAnalysis::Script(..)
+            | SyntaxAnalysis::Provider(..) => (!syntax_error).then(Self::default),
         }
     }
 

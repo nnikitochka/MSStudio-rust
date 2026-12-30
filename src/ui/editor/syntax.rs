@@ -177,6 +177,25 @@ fn script_text_format(
     }
 }
 
+fn provider_text_format(
+    kind: msstudio::provider::HighlightRole,
+    palette: &EditorPalette,
+) -> TextFormat {
+    use msstudio::provider::HighlightRole::*;
+    let rgb = match kind {
+        Keyword | Escape | Event => palette.keyword,
+        String => palette.string,
+        Number => palette.number,
+        Type | Option | Function => palette.script_command,
+        Comment => palette.comment,
+        Variable | Operator | Punctuation | Text => palette.text,
+    };
+    TextFormat {
+        color: color(rgb),
+        ..plain_format(palette)
+    }
+}
+
 fn plain_format(palette: &EditorPalette) -> TextFormat {
     TextFormat {
         font_id: eframe::egui::FontId::monospace(metrics::BODY_SIZE),
@@ -232,6 +251,14 @@ pub(super) fn layout_fragment(
             palette,
             |token| &token.range,
             |token| script_text_format(*kind, token.kind, palette),
+        ),
+        SyntaxAnalysis::Provider(_, analysis) => layout_spans(
+            &analysis.syntax.highlights,
+            source,
+            byte_start,
+            palette,
+            |token| &token.range,
+            |token| provider_text_format(token.kind, palette),
         ),
         SyntaxAnalysis::Snbt(analysis) => layout_spans(
             &analysis.highlights,
@@ -425,7 +452,7 @@ impl Studio {
                 SyntaxFormat::Json => Key::JsonErrorLocation,
                 SyntaxFormat::Hocon => Key::HoconErrorLocation,
                 SyntaxFormat::Snbt => Key::NbtSnbtErrorLocation,
-                SyntaxFormat::Script(_) => Key::ScriptErrorLocation,
+                SyntaxFormat::Script(_) | SyntaxFormat::Provider(_) => Key::ScriptErrorLocation,
             })
             .replace("{line}", &line.to_string())
             .replace("{column}", &column.to_string())

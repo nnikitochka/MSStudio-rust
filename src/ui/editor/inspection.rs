@@ -443,6 +443,15 @@ impl Studio {
                     Key::HoconResourceLimit,
                     Key::HoconUnavailable,
                 ),
+                SyntaxFormat::Provider(_) => (
+                    Key::ScriptStatusOk,
+                    Key::ScriptStatusErrors,
+                    Key::ScriptStatusPartial,
+                    Key::ScriptStatusPartialErrors,
+                    Key::LanguageProviderStatusExplanation,
+                    Key::ScriptResourceLimit,
+                    Key::LanguageProviderUnavailable,
+                ),
                 SyntaxFormat::Script(kind) => (
                     Key::ScriptStatusOk,
                     Key::ScriptStatusErrors,

@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 
 use msstudio_extensions::{DisabledExtensions, Manifest, Registry};
 
+pub(crate) mod languages;
+
 static INSTALLED: OnceLock<Registry> = OnceLock::new();
 
 pub(crate) fn installed() -> Option<&'static Registry> {
@@ -17,7 +19,7 @@ pub(crate) fn initialize(
 ) -> bool {
     let (registry, failed) = load(repository, preferences);
     let _ = INSTALLED.set(registry);
-    failed
+    failed | languages::initialize(preferences)
 }
 
 fn load(
@@ -56,6 +58,15 @@ pub(crate) fn catalog() -> Vec<InstalledExtension> {
             active: registry.is_active(manifest.id()),
         })
         .collect();
+    catalog.extend(
+        languages::installed()
+            .iter()
+            .map(|provider| InstalledExtension {
+                id: provider.id().to_owned(),
+                target: provider.target(),
+                active: provider.active(),
+            }),
+    );
     catalog.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     catalog
 }

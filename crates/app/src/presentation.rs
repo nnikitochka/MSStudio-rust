@@ -5,6 +5,7 @@ mod build_live;
 mod colors;
 pub use colors::ColorsModel;
 mod completion;
+pub(crate) mod language;
 pub use completion::{
     CatalogPin, CompletionCandidate, CompletionCase, CompletionItems, CompletionOutcome,
     CompletionRequest, CompletionTarget,

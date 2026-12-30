@@ -950,6 +950,54 @@ impl Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn invalidate_language_preview(&mut self, id: FileId) -> bool {
+        let Some(mut preview) = self.document(id) else {
+            return false;
+        };
+        let Some(super::AnalysisSnapshot::Authoritative(snapshot)) =
+            preview.metadata.analysis.as_ref()
+        else {
+            return false;
+        };
+        if !matches!(snapshot.analysis, super::SyntaxAnalysis::Provider(..)) {
+            return false;
+        }
+        // Предыдущий профиль не доказывает ошибки и подсказки для нового.
+        // Та же геометрия допустима только как визуальная проекция.
+        preview.metadata.analysis = preview.projected_analysis(&preview.text);
+        preview.metadata.first_error = None;
+        self.publish_language_preview(id, preview)
+    }
+
+    pub(crate) fn publish_language_preview(&mut self, id: FileId, preview: PreviewText) -> bool {
+        let Some(old) = self.editor_metadata(id) else {
+            return false;
+        };
+        let bytes = self
+            .preview_storage_bytes(id)
+            .unwrap_or_default()
+            .saturating_sub(old.bytes())
+            .saturating_add(preview.metadata.bytes());
+        if !self.reserve_preview(id, bytes) {
+            return false;
+        }
+        if let Some(editor) = self
+            .edits
+            .states
+            .get_mut(&id)
+            .and_then(|state| state.editor_buffer.as_mut())
+        {
+            editor.metadata = preview.metadata;
+            editor.refresh_folds();
+            true
+        } else if let Some(current) = self.previews.get_mut(&id) {
+            current.metadata = preview.metadata;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn editor_metadata(&self, id: FileId) -> Option<&super::PreviewMetadata> {
         self.edits
             .states

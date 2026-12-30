@@ -1410,7 +1410,10 @@ fn text_presentation(kind: DiskKind, relative: &Path) -> (FileKind, &'static str
             (FileKind::Markdown, "Markdown")
         }
         DiskKind::Text => (FileKind::Text, "TXT"),
-        DiskKind::Other => (FileKind::Other, ""),
+        DiskKind::Other => crate::extensions::languages::matching(relative)
+            .map_or((FileKind::Other, ""), |provider| {
+                (FileKind::Text, provider.name())
+            }),
     }
 }
 

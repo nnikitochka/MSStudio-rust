@@ -8,6 +8,7 @@ pub use msstudio_languages::hocon;
 pub use msstudio_languages::json;
 pub use msstudio_languages::markdown;
 pub use msstudio_languages::properties;
+pub use msstudio_languages::provider;
 pub use msstudio_languages::script;
 pub use msstudio_languages::snbt;
 pub use msstudio_languages::toml;

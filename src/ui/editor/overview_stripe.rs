@@ -66,6 +66,7 @@ impl Target {
         match self {
             Self::Occurrence { .. } => palette.selection_occurrence_stripe,
             Self::Todo { .. } => palette.todo_stripe,
+            Self::Diagnostic { kind, .. } if !kind.is_error() => palette.inspection_warning,
             Self::Diagnostic { .. } => palette.inspection_error,
         }
     }
@@ -247,11 +248,9 @@ impl Layout {
         // Неполная проверка/лимит — не ошибка в строке. Проекция старой
         // диагностики не является адресом новой ошибки после редактирования.
         if let Some(analysis) = active.document.analysis() {
-            for (index, diagnostic) in analysis
-                .diagnostics()
-                .enumerate()
-                .filter(|(_, d)| d.kind.is_error())
-            {
+            for (index, diagnostic) in analysis.diagnostics().enumerate().filter(|(_, d)| {
+                d.kind.is_error() || d.kind == SyntaxDiagnosticKind::ExtensionWarning
+            }) {
                 let start = diagnostic.range.start;
                 let end = diagnostic.range.end;
                 marks.push(stripe.mark(

@@ -363,8 +363,10 @@ pub(super) fn execute_save(
             }
         })
     });
-    let analysis =
-        (job.phase == SavePhase::Record && job.full_limit.is_none()).then(|| job.analyze());
+    let analysis = (job.phase == SavePhase::Record
+        && job.full_limit.is_none()
+        && crate::extensions::languages::matching(job.source.relative_path()).is_none())
+    .then(|| job.analyze());
     SaveResult {
         job,
         result,

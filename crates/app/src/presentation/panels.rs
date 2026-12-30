@@ -607,7 +607,9 @@ impl SyntaxStatus {
                 | SyntaxDiagnosticKind::InvalidUnicodeEscape
                 | SyntaxDiagnosticKind::InvalidEscape
                 | SyntaxDiagnosticKind::Extension => status.errors += 1,
-                SyntaxDiagnosticKind::UnusedInclude => status.warnings += 1,
+                SyntaxDiagnosticKind::UnusedInclude | SyntaxDiagnosticKind::ExtensionWarning => {
+                    status.warnings += 1
+                }
                 SyntaxDiagnosticKind::ResourceLimit => status.limited = true,
                 SyntaxDiagnosticKind::Unavailable => status.unavailable = true,
                 SyntaxDiagnosticKind::Uncertain | SyntaxDiagnosticKind::ExtensionPartial => {

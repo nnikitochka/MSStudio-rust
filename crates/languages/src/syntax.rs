@@ -296,6 +296,7 @@ pub enum DiagnosticReason {
     Properties(crate::properties::PropertiesDiagnosticReason),
     Hocon(crate::hocon::HoconDiagnosticReason),
     Script(crate::script::ScriptDiagnosticReason),
+    Provider(std::sync::Arc<crate::provider::ProviderDiagnostic>),
     Snbt(msstudio_codecs::nbt::NbtSnbtError),
 }
 

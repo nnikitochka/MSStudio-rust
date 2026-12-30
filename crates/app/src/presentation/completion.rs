@@ -39,6 +39,7 @@ pub struct CompletionTarget {
     binding: RootBinding,
     catalog_pin: Option<CatalogPin>,
     hocon_generation: Option<u64>,
+    language_provider: bool,
 }
 
 /// Доказательство конкретного опубликованного снимка, а не только версии
@@ -68,6 +69,10 @@ pub struct CompletionRequest {
     sound_catalog: Option<SoundCatalog>,
     sound_pending: bool,
     hocon: Option<HoconRequest>,
+    language: Option<(
+        &'static crate::extensions::languages::Provider,
+        crate::workspace::PreviewText,
+    )>,
 }
 
 /// Реестр неизменен в пределах запуска, поэтому запрос хранит ссылку на
@@ -314,6 +319,7 @@ enum CandidateInsertion {
     HoconPath {
         quoted: bool,
     },
+    LanguageProvider(Box<str>),
     Catalog {
         source: CatalogSource,
         value: bool,
@@ -388,10 +394,37 @@ pub enum CompletionOutcome {
     },
 }
 
+impl From<msstudio_extensions::language::Completion> for CompletionItems {
+    fn from(data: msstudio_extensions::language::Completion) -> Self {
+        Self {
+            range: data.range.bytes(),
+            needs_colon: false,
+            candidates: data
+                .candidates
+                .into_iter()
+                .map(|candidate| CompletionCandidate {
+                    name: candidate.label,
+                    right_text: (!candidate.detail.is_empty())
+                        .then(|| candidate.detail.into_boxed_str()),
+                    insertion: CandidateInsertion::LanguageProvider(
+                        candidate.insert.into_boxed_str(),
+                    ),
+                })
+                .collect(),
+            prefix: data.prefix,
+            case: CompletionCase::Preserve,
+        }
+    }
+}
+
 impl CompletionTarget {
     pub fn with_catalog_pin(mut self, pin: CatalogPin) -> Self {
         self.catalog_pin = Some(pin);
         self
+    }
+
+    pub(crate) fn language_artifacts(&self) -> Option<Arc<BuildArtifacts>> {
+        self.catalog_pin.as_ref().map(|pin| pin.0.clone())
     }
 
     pub fn edit(&self, range: Range<usize>, text: String) -> EditorBatch {
@@ -411,6 +444,15 @@ struct HoconRequest {
 }
 
 impl CompletionRequest {
+    pub(crate) fn language_document(
+        &self,
+    ) -> Option<(
+        &'static crate::extensions::languages::Provider,
+        crate::workspace::PreviewText,
+    )> {
+        self.language.clone()
+    }
+
     /// Вызывается только фоновым IO. Используем тот же проверяющий JAR
     /// сервис, что существующий справочник материалов, без запуска Java.
     pub(crate) fn resolve(
@@ -792,7 +834,8 @@ impl CompletionItems {
             return None;
         }
         match &candidate.insertion {
-            CandidateInsertion::Literal(literal) => {
+            CandidateInsertion::Literal(literal)
+            | CandidateInsertion::LanguageProvider(literal) => {
                 return Some((self.range.clone(), literal.to_string()));
             }
             CandidateInsertion::Catalog { .. } | CandidateInsertion::DeclaredKey => {
@@ -1083,18 +1126,23 @@ impl Presentation {
             return None;
         }
         let (project, root, source) = self.registered_file(target.id)?;
-        if !matches!(
-            FileKind::from_path(source.relative_path()),
-            FileKind::Yaml
-                | FileKind::Hocon
-                | FileKind::Json
-                | FileKind::Toml
-                | FileKind::Properties
-        ) {
+        let language_provider =
+            crate::extensions::languages::matching(source.relative_path()).is_some();
+        if !language_provider
+            && !matches!(
+                FileKind::from_path(source.relative_path()),
+                FileKind::Yaml
+                    | FileKind::Hocon
+                    | FileKind::Json
+                    | FileKind::Toml
+                    | FileKind::Properties
+            )
+        {
             return None;
         }
         Some(CompletionTarget {
             hocon_generation: None,
+            language_provider,
             id: target.id,
             epoch: target.epoch,
             generation: target.generation,
@@ -1102,7 +1150,11 @@ impl Presentation {
             caret: view.displayed_caret,
             project: project.id(),
             binding: root.binding(),
-            catalog_pin: None,
+            catalog_pin: if language_provider {
+                root.confirmed_artifacts_arc().map(CatalogPin)
+            } else {
+                None
+            },
         })
     }
 
@@ -1115,7 +1167,21 @@ impl Presentation {
         let mut target = self.completion_target()?;
         let (_, root, source) = self.registered_file(target.id)?;
         let file_kind = FileKind::from_path(source.relative_path());
-        let text = self.workspace.document(target.id)?.text;
+        let preview = self.workspace.document(target.id)?;
+        if let Some(provider) = crate::extensions::languages::matching(source.relative_path()) {
+            return Some(CompletionRequest {
+                target,
+                provider: None,
+                file_kind,
+                text: preview.text.clone(),
+                catalog_pin: None,
+                sound_catalog: None,
+                sound_pending: false,
+                hocon: None,
+                language: Some((provider, preview)),
+            });
+        }
+        let text = preview.text;
         let substitution =
             file_kind == FileKind::Hocon && hocon::substitution_trigger(&text, target.caret);
         let hocon = if substitution {
@@ -1171,6 +1237,7 @@ impl Presentation {
             sound_catalog,
             sound_pending,
             hocon,
+            language: None,
         })
     }
 
@@ -1213,6 +1280,17 @@ impl Presentation {
                 }
                 (range, prefix)
             }
+            Some(CandidateInsertion::LanguageProvider(_)) => {
+                let range = updated_range(before, &after, items.range.clone(), target.caret)?;
+                let raw = after.get(range.clone())?;
+                if raw.len() > 512 || raw.contains(['\n', '\r']) {
+                    return None;
+                }
+                (
+                    range.clone(),
+                    after.get(range.start..target.caret)?.to_owned(),
+                )
+            }
             Some(
                 CandidateInsertion::Literal(_)
                 | CandidateInsertion::Catalog { .. }
@@ -1251,6 +1329,13 @@ impl Presentation {
             .is_some_and(|generation| generation != self.hocon_lookup_generation)
         {
             return false;
+        }
+        if target.language_provider {
+            let current = self
+                .registered_file(target.id)
+                .and_then(|(_, root, _)| root.confirmed_artifacts_arc())
+                .map(CatalogPin);
+            return current == target.catalog_pin;
         }
         target.catalog_pin.as_ref().is_none_or(|pin| {
             self.registered_file(target.id)

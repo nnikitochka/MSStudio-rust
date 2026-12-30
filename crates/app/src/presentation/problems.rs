@@ -11,12 +11,16 @@ pub struct ProblemRow {
     pub warning: bool,
     pub message: Key,
     pub required_path: Option<Arc<str>>,
+    pub provider_message: Option<Arc<crate::domain::provider::ProviderDiagnostic>>,
     pub line: usize,
     pub action: Action,
 }
 
 impl ProblemRow {
     pub fn text(&self, localization: Localization) -> Cow<'static, str> {
+        if let Some(detail) = &self.provider_message {
+            return Cow::Owned(detail.message.clone());
+        }
         localized_diagnostic(localization, self.message, self.required_path.as_deref())
     }
 }
@@ -99,6 +103,12 @@ impl Presentation {
                                 diagnostic.reason,
                             ),
                             required_path: required_path(diagnostic.reason).cloned(),
+                            provider_message: match diagnostic.reason {
+                                Some(crate::domain::DiagnosticReason::Provider(detail)) => {
+                                    Some(detail.clone())
+                                }
+                                _ => None,
+                            },
                             line: document.line_index(byte) + 1,
                             action: Action::NavigateDiagnosticAt(id, generation, revision, byte),
                         });
@@ -164,6 +174,9 @@ pub fn diagnostic_error_text(
     kind: SyntaxDiagnosticKind,
     reason: Option<&crate::domain::DiagnosticReason>,
 ) -> Cow<'static, str> {
+    if let Some(crate::domain::DiagnosticReason::Provider(detail)) = reason {
+        return Cow::Owned(detail.message.clone());
+    }
     localized_diagnostic(
         localization,
         diagnostic_error_key(format, kind, reason),
@@ -208,6 +221,10 @@ pub fn diagnostic_error_key(
         (SyntaxFormat::Hocon, Syntax | DuplicateKey) => Key::HoconSyntaxError,
         (SyntaxFormat::Hocon, ResourceLimit) => Key::HoconResourceLimit,
         (SyntaxFormat::Hocon, Unavailable) => Key::HoconUnavailable,
+        (SyntaxFormat::Provider(_), Syntax | DuplicateKey) => Key::ExtensionError,
+        (SyntaxFormat::Provider(_), ResourceLimit) => Key::ScriptResourceLimit,
+        (SyntaxFormat::Provider(_), Unavailable) => Key::LanguageProviderUnavailable,
+        (_, ExtensionWarning) => Key::ExtensionPartial,
         (SyntaxFormat::Script(_), Syntax | DuplicateKey) => Key::ScriptSyntaxError,
         (SyntaxFormat::Script(_), ResourceLimit) => Key::ScriptResourceLimit,
         (SyntaxFormat::Script(_), Unavailable) => Key::ScriptUnavailable,

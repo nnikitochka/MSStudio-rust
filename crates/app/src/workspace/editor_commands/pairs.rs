@@ -283,7 +283,10 @@ pub(crate) fn trigger(text: &str, format: Option<SyntaxFormat>) -> bool {
 
 fn delimiter(text: &str, format: SyntaxFormat) -> Option<u8> {
     let [byte] = text.as_bytes() else { return None };
-    if matches!(format, SyntaxFormat::Properties | SyntaxFormat::Script(_)) {
+    if matches!(
+        format,
+        SyntaxFormat::Properties | SyntaxFormat::Script(_) | SyntaxFormat::Provider(_)
+    ) {
         return None;
     }
     (close_for(*byte, format).is_some() || matches!(byte, b']' | b'}')).then_some(*byte)

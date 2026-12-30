@@ -454,6 +454,8 @@ impl PreviewText {
                     crate::configuration::ConfigurationSnapshot::analyze(path, &self.text);
             }
             self.set_syntax_analysis(analysis);
+        } else if let Some(provider) = crate::extensions::languages::matching(path) {
+            self.metadata.syntax_format = Some(SyntaxFormat::Provider(provider.name()));
         }
         self
     }

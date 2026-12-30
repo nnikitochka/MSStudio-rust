@@ -1029,6 +1029,12 @@ impl eframe::App for Studio {
             {
                 context.request_repaint();
             }
+            if self
+                .project_io
+                .poll_language_provider(&self.io_host, &mut self.presentation)
+            {
+                context.request_repaint();
+            }
             self.pump_nbt(context);
             self.pump_autosave(context);
             self.file_drops.retain_current(&self.presentation);

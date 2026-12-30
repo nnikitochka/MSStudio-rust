@@ -1380,6 +1380,8 @@ keys! {
     HoconStatusPartialErrors => "workspace.editor.inspection.hocon.partial_errors",
     ScriptSyntaxError => "workspace.editor.script.error.syntax",
     ScriptResourceLimit => "workspace.editor.script.warning.resource_limit",
+    LanguageProviderStatusExplanation => "extensions.language.status.explanation",
+    LanguageProviderUnavailable => "extensions.language.unavailable",
     ScriptUnavailable => "workspace.editor.script.warning.unavailable",
     ScriptUncertain => "workspace.editor.script.warning.uncertain",
     ScriptErrorLocation => "workspace.editor.script.error.location",

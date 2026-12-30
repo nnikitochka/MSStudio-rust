@@ -56,6 +56,7 @@ mod hocon_index;
 pub(crate) mod hocon_load;
 mod hocon_usages;
 mod java_catalog;
+mod language;
 mod movement;
 mod naming;
 mod nbt;
@@ -91,6 +92,7 @@ pub struct ProjectIo {
     build_watch: DirectorySubscription,
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
     plugin_board_pending: Option<plugin_board::Job>,
+    language: language::LanguageIo,
     hocon_pending: Option<Box<hocon_graph::Pending>>,
     hocon_index: Option<Box<hocon_index::Pending>>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
@@ -174,6 +176,7 @@ impl ProjectIo {
             build_watch: DirectorySubscription::default(),
             build_pending: None,
             plugin_board_pending: None,
+            language: language::LanguageIo::default(),
             hocon_pending: None,
             hocon_index: None,
             opening_external: None,
@@ -415,7 +418,7 @@ impl ProjectIo {
     }
 
     pub fn completion_pending(&self) -> bool {
-        self.completion_pending.is_some()
+        self.completion_pending.is_some() || self.language_completion_pending()
     }
 
     pub fn submit_key_completion(
@@ -423,7 +426,11 @@ impl ProjectIo {
         context: &IoHost,
         request: crate::presentation::CompletionRequest,
     ) {
-        debug_assert!(self.completion_pending.is_none());
+        debug_assert!(!self.completion_pending());
+        if let Some((provider, preview)) = request.language_document() {
+            self.submit_language_completion(context, provider, preview, request.target);
+            return;
+        }
         let (sender, receiver) = mpsc::channel();
         let repo = self.repository.clone();
         self.completion_pending = Some((request.target.clone(), receiver));
@@ -453,6 +460,9 @@ impl ProjectIo {
         crate::presentation::CompletionOutcome,
     )> {
         use crate::presentation::CompletionOutcome;
+        if self.language_completion_pending() {
+            return self.take_language_completion();
+        }
         let result = match self.completion_pending.as_ref()?.1.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,

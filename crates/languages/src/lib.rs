@@ -7,6 +7,7 @@ mod material;
 pub use material::MaterialValueContext;
 pub mod markdown;
 pub mod properties;
+pub mod provider;
 pub mod script;
 pub mod snbt;
 mod syntax;

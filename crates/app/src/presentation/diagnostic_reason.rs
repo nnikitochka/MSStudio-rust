@@ -8,6 +8,7 @@ use crate::localization::Key;
 
 pub(super) fn reason_key(reason: &DiagnosticReason) -> Key {
     match reason {
+        DiagnosticReason::Provider(_) => Key::ExtensionError,
         DiagnosticReason::Snbt(error) => crate::workspace::nbt_snbt_notice(*error),
         DiagnosticReason::Extension(reason) => match reason {
             msstudio_extensions::Reason::Integer => Key::ExtensionInteger,
