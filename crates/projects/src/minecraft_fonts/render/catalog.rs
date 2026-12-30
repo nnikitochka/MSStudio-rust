@@ -2,6 +2,10 @@
 //! а случайная выборка выполняется по округлённому обычному продвижению.
 //! В кадре нет чтения ZIP/PNG, расширения всех масок в RGBA или поиска по Unicode.
 use std::collections::BTreeMap;
+use std::sync::Arc;
+mod disk;
+use disk::DiskCatalog;
+pub use disk::ObfuscationCache;
 use std::ops::Range;
 
 use super::{PIXELS_PER_UNIT, PreviewError, glyphs, legacy_unicode, unihex};
@@ -41,6 +45,15 @@ impl Entry {
         }
     }
 
+    fn ink_len(self) -> usize {
+        let width = usize::from(self.width);
+        let height = usize::from(self.height);
+        match self.encoding {
+            Coverage::Mono => width.div_ceil(8) * height,
+            Coverage::Rgba => width * height * 4,
+        }
+    }
+
     fn blank(advance: f32) -> Self {
         Self::new(0, 0, 0, 0, advance)
     }
@@ -73,17 +86,72 @@ impl FontRules {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Bucket {
     range: Range<usize>,
     extent: [usize; 2],
 }
 
 #[derive(Debug)]
-pub struct ObfuscationCatalog {
-    entries: Box<[Entry]>,
+enum Storage {
+    Memory {
+        entries: Box<[Entry]>,
+        ink: Box<[u8]>,
+    },
+    Disk(DiskCatalog),
+}
+
+#[derive(Debug)]
+struct Backing {
     groups: BTreeMap<i32, Bucket>,
-    ink: Box<[u8]>,
+    storage: Storage,
+}
+
+#[derive(Debug)]
+struct Sample {
+    entry: Entry,
+    bytes: Box<[u8]>,
+}
+
+#[derive(Debug)]
+pub struct GlyphSamples {
+    sprites: Vec<((i32, usize), Sample)>,
+}
+
+impl GlyphSamples {
+    pub fn sprite(&self, bucket: i32, index: usize) -> Option<ObfuscationSprite<'_>> {
+        let index = self
+            .sprites
+            .binary_search_by_key(&(bucket, index), |(key, _)| *key)
+            .ok()?;
+        let sample = &self.sprites[index].1;
+        Some(sprite(sample.entry, &sample.bytes))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.sprites.capacity() * std::mem::size_of::<((i32, usize), Sample)>()
+            + self
+                .sprites
+                .iter()
+                .map(|(_, sample)| sample.bytes.len())
+                .sum::<usize>()
+    }
+}
+
+fn sprite(entry: Entry, ink: &[u8]) -> ObfuscationSprite<'_> {
+    ObfuscationSprite {
+        width: usize::from(entry.width),
+        height: usize::from(entry.height),
+        ascent: i32::from(entry.ascent),
+        bold_offset: i32::from(entry.bold_offset),
+        ink,
+        encoding: entry.encoding,
+    }
+}
+
+#[derive(Debug)]
+pub struct ObfuscationCatalog {
+    backing: Arc<Backing>,
     rules: FontRules,
 }
 
@@ -93,12 +161,95 @@ impl ObfuscationCatalog {
     }
 
     pub(super) fn missing_only(bundle: &FontBundle) -> Self {
-        Self {
-            entries: Box::default(),
-            groups: BTreeMap::new(),
-            ink: Box::default(),
-            rules: FontRules::for_version(&bundle.version),
+        Self::new(
+            Arc::new(Backing {
+                groups: BTreeMap::new(),
+                storage: Storage::Memory {
+                    entries: Box::default(),
+                    ink: Box::default(),
+                },
+            }),
+            FontRules::for_version(&bundle.version),
+        )
+    }
+
+    fn new(backing: Arc<Backing>, rules: FontRules) -> Self {
+        Self { backing, rules }
+    }
+
+    pub(super) fn applies_in(bundle: &FontBundle, character: char) -> bool {
+        FontRules::for_version(&bundle.version).applies(character)
+    }
+
+    /// Маленький индекс, проверяемый один раз при первом видимом &k.
+    pub(super) fn open(bundle: &FontBundle) -> Result<Arc<Self>, PreviewError> {
+        bundle
+            .obfuscation
+            .load(bundle)
+            .ok_or(PreviewError::ResourceLimit)
+    }
+
+    /// Только файловый worker: полный случайный выбор по индексу и лимит
+    /// только фактически выбранных масок (включая память таблицы).
+    pub fn sample(
+        &self,
+        keys: &[(i32, usize)],
+        byte_limit: usize,
+    ) -> Result<GlyphSamples, PreviewError> {
+        if keys.len() > disk::MAX_SAMPLES {
+            return Err(PreviewError::ResourceLimit);
         }
+        let limit = byte_limit.min(disk::SAMPLE_LIMIT);
+        let mut keys = keys.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        let indices = keys
+            .into_iter()
+            .filter_map(|key| self.global_index(key.0, key.1).map(|index| (key, index)))
+            .collect::<Vec<_>>();
+        let mut budget = limit
+            .checked_sub(indices.len() * std::mem::size_of::<((i32, usize), Sample)>())
+            .ok_or(PreviewError::ResourceLimit)?;
+        let sprites = match &self.backing.storage {
+            Storage::Memory { entries, ink } => {
+                let mut out = Vec::with_capacity(indices.len());
+                for (key, index) in indices {
+                    let entry = entries[index];
+                    let start = entry.start as usize;
+                    let len = entry.ink_len();
+                    budget = budget.checked_sub(len).ok_or(PreviewError::ResourceLimit)?;
+                    out.push((
+                        key,
+                        Sample {
+                            entry,
+                            bytes: ink[start..start + len].into(),
+                        },
+                    ));
+                }
+                out
+            }
+            Storage::Disk(disk) => disk
+                .sample(indices, budget)
+                .ok_or(PreviewError::ResourceLimit)?,
+        };
+        let result = GlyphSamples { sprites };
+        if result.bytes() > limit {
+            return Err(PreviewError::ResourceLimit);
+        }
+        Ok(result)
+    }
+
+    fn global_index(&self, bucket: i32, index: usize) -> Option<usize> {
+        let group = self.backing.groups.get(&bucket)?;
+        if index < group.range.len() {
+            Some(group.range.start + index)
+        } else {
+            None
+        }
+    }
+
+    fn group(&self, bucket: i32) -> Option<&Bucket> {
+        self.backing.groups.get(&bucket)
     }
 
     fn from_providers(bundle: &FontBundle) -> Option<Self> {
@@ -226,35 +377,22 @@ impl ObfuscationCatalog {
     }
 
     pub fn bucket_len(&self, bucket: i32) -> usize {
-        self.groups
-            .get(&bucket)
-            .map_or(0, |group| group.range.len())
+        self.group(bucket).map_or(0, |group| group.range.len())
     }
 
     pub fn bucket_extent(&self, bucket: i32) -> [usize; 2] {
-        self.groups
-            .get(&bucket)
-            .map_or([10, 16], |group| group.extent)
+        self.group(bucket).map_or([10, 16], |group| group.extent)
     }
 
-    pub fn sprite(&self, bucket: i32, index: usize) -> Option<ObfuscationSprite<'_>> {
-        let group = self.groups.get(&bucket)?;
-        let entry = self.entries[group.range.clone()].get(index)?;
-        let width = usize::from(entry.width);
-        let height = usize::from(entry.height);
-        let bytes = match entry.encoding {
-            Coverage::Mono => width.div_ceil(8) * height,
-            Coverage::Rgba => width * height * 4,
+    #[cfg(test)]
+    pub(super) fn sprite(&self, bucket: i32, index: usize) -> Option<ObfuscationSprite<'_>> {
+        let index = self.global_index(bucket, index)?;
+        let Storage::Memory { entries, ink } = &self.backing.storage else {
+            return None;
         };
+        let entry = entries[index];
         let start = entry.start as usize;
-        Some(ObfuscationSprite {
-            width,
-            height,
-            ascent: i32::from(entry.ascent),
-            bold_offset: i32::from(entry.bold_offset),
-            ink: &self.ink[start..start + bytes],
-            encoding: entry.encoding,
-        })
+        Some(sprite(entry, &ink[start..start + entry.ink_len()]))
     }
 }
 
@@ -441,12 +579,16 @@ impl Builder {
             );
             start += group.len();
         }
-        ObfuscationCatalog {
-            entries: self.entries.into_boxed_slice(),
-            groups,
-            ink: self.ink.into_boxed_slice(),
+        ObfuscationCatalog::new(
+            Arc::new(Backing {
+                groups,
+                storage: Storage::Memory {
+                    entries: self.entries.into_boxed_slice(),
+                    ink: self.ink.into_boxed_slice(),
+                },
+            }),
             rules,
-        }
+        )
     }
 }
 

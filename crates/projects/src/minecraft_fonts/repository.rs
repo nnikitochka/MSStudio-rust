@@ -155,7 +155,7 @@ impl FontRepository {
         let file = publish(&directory, &filename, version, &selected, || {
             transfer.check().map_err(FontError::from)
         })?;
-        use_cache(&mut bundle, file);
+        use_cache(&mut bundle, file, &directory);
         Ok(bundle)
     }
 }
@@ -193,15 +193,11 @@ fn resolve_selected(
     Ok((bundle, selected))
 }
 
-fn use_cache(bundle: &mut FontBundle, file: fs::File) {
-    if !bundle
-        .providers
-        .iter()
-        .any(|provider| matches!(provider, FontProvider::LegacyUnicode { .. }))
-    {
-        return;
-    }
+fn use_cache(bundle: &mut FontBundle, file: fs::File, directory: &Path) {
     let file = Arc::new(Mutex::new(file));
+    bundle
+        .obfuscation
+        .attach_source(directory, Arc::clone(&file));
     for provider in &mut bundle.providers {
         if let FontProvider::LegacyUnicode { pages, .. } = provider {
             pages.use_cache(Arc::clone(&file));
@@ -227,6 +223,7 @@ pub(crate) fn owned_cache_name(name: &str) -> bool {
     name.strip_prefix(CACHE_FORMAT)
         .and_then(|name| name.strip_suffix(".zip"))
         .is_some_and(valid_version)
+        || super::render::ObfuscationCache::owns_file(name)
 }
 
 fn cache_filename(version: &str) -> Result<String, FontError> {
@@ -254,7 +251,7 @@ fn read_cache(
         check()?;
         Ok(entries.get(name).cloned())
     })?;
-    use_cache(&mut bundle, file);
+    use_cache(&mut bundle, file, directory);
     Ok(Some(bundle))
 }
 
@@ -270,8 +267,17 @@ fn open_cache(directory: &Path, filename: &str) -> Result<Option<fs::File>, Font
     Ok(Some(file))
 }
 
-fn check_quota(directory: &Path, replaces: &str, new_size: u64) -> Result<(), FontError> {
-    if new_size > CACHE_FILE_LIMIT {
+pub(super) fn check_quota(
+    directory: &Path,
+    replaces: &str,
+    new_size: u64,
+) -> Result<(), FontError> {
+    let max = if super::render::ObfuscationCache::owns_file(replaces) {
+        super::render::ObfuscationCache::FILE_LIMIT
+    } else {
+        CACHE_FILE_LIMIT
+    };
+    if new_size > max {
         return Err(FontError::Limit);
     }
     let mut total = new_size;
@@ -282,9 +288,10 @@ fn check_quota(directory: &Path, replaces: &str, new_size: u64) -> Result<(), Fo
         }
         let entry = entry.map_err(|_| FontError::Storage)?;
         let name = entry.file_name();
-        if !name.to_str().is_some_and(|name| {
-            name != replaces && name.starts_with(CACHE_FORMAT) && name.ends_with(".zip")
-        }) {
+        if !name
+            .to_str()
+            .is_some_and(|name| name != replaces && owned_cache_name(name))
+        {
             continue;
         }
         let metadata = entry.metadata().map_err(|_| FontError::Storage)?;
@@ -490,7 +497,7 @@ mod tests {
         let (mut downloaded, selected) =
             resolve_selected(version, |name, _| Ok(files.remove(name))).unwrap();
         let file = publish(area.path(), &filename, version, &selected, || Ok(())).unwrap();
-        use_cache(&mut downloaded, file);
+        use_cache(&mut downloaded, file, area.path());
         let result = draw_legacy(&downloaded);
         assert_eq!(result.caret_x, [0., 16.]);
         assert_eq!(
@@ -601,7 +608,7 @@ mod tests {
             );
             let filename = cache_filename(version).unwrap();
             let file = publish(area.path(), &filename, version, &files, || Ok(())).unwrap();
-            use_cache(&mut prepared, file);
+            use_cache(&mut prepared, file, area.path());
             let cached = repository.load(version).unwrap().unwrap();
             assert!(!cached.needs_legacy_upgrade, "{version}");
             assert_eq!(

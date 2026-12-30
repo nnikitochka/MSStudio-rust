@@ -23,7 +23,7 @@ pub struct FontBundle {
     pub needs_legacy_upgrade: bool,
     /// Индекс замен нужен лишь для видимой обфускации. Впервые вычисляется
     /// в том же worker, что готовит предпросмотр; разделяется обеими панелями.
-    pub obfuscation: std::sync::OnceLock<render::LoadedObfuscation>,
+    pub obfuscation: render::ObfuscationCache,
 }
 
 #[derive(Clone, Debug)]
