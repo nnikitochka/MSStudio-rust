@@ -438,7 +438,7 @@ fn signature_hover(analysis: &mut SkriptAnalysis, range: Range<usize>, signature
     let availability = signature.source_description();
     let mut documentation = String::new();
     if !signature.documentation.is_empty() {
-        documentation.push_str(&signature.documentation);
+        append_plain_description(&mut documentation, &signature.documentation);
         documentation.push_str("\n\n");
     }
     documentation.push_str(&signature.pattern);
@@ -480,7 +480,17 @@ fn signature_hover(analysis: &mut SkriptAnalysis, range: Range<usize>, signature
 
 fn statement_kind(kind: DefinitionKind, row: &Row, doc: &Document) -> bool {
     if row.parent.is_none() {
-        matches!(kind, DefinitionKind::Event | DefinitionKind::Structure)
+        match row.block {
+            Some(Block::Event) => kind == DefinitionKind::Event,
+            Some(
+                Block::Command
+                | Block::Function
+                | Block::Options
+                | Block::Variables
+                | Block::Aliases,
+            ) => kind == DefinitionKind::Structure,
+            _ => matches!(kind, DefinitionKind::Event | DefinitionKind::Structure),
+        }
     } else if doc.parent_kind(row) == Some(Block::Command) || row.line.section() {
         kind == DefinitionKind::Section
     } else {
@@ -488,11 +498,101 @@ fn statement_kind(kind: DefinitionKind, row: &Row, doc: &Document) -> bool {
     }
 }
 
+/// Справка показывается как обычный текст, не HTML. Убираем только
+/// обёртку законченной документированной ссылки, сохраняя её название.
+/// Шаблоны и примеры не проходят этот преобразователь.
+fn append_plain_description(output: &mut String, mut text: &str) {
+    while let Some(open) = text.find("<a ") {
+        let candidate = &text[open..];
+        let mut quote = None;
+        let mut tag_end = None;
+        for (index, ch) in candidate.char_indices() {
+            if let Some(active) = quote {
+                if active == ch {
+                    quote = None;
+                }
+            } else if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+            } else if ch == '>' {
+                tag_end = Some(index + 1);
+                break;
+            }
+        }
+        let Some(end) = tag_end else {
+            output.push_str(text);
+            return;
+        };
+        let tag = &candidate[..end];
+        let label = &candidate[end..];
+        if tag
+            .split_ascii_whitespace()
+            .any(|part| part.starts_with("href="))
+            && let Some(close) = label.find("</a>")
+        {
+            output.push_str(&text[..open]);
+            output.push_str(&label[..close]);
+            text = &label[close + "</a>".len()..];
+        } else {
+            output.push_str(&text[..open + end]);
+            text = label;
+        }
+    }
+    output.push_str(text);
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{DiagnosticReason, HighlightKind, Profile};
 
     use super::analyze;
+
+    #[test]
+    fn command_declaration_does_not_get_event_documentation() {
+        use crate::{CatalogBuilder, CatalogSource};
+        let source = CatalogSource::new("Example", "3").unwrap();
+        let mut builder = CatalogBuilder::default();
+        builder
+            .add_documentation_json(
+                &source,
+                "fixture",
+                br#"{
+            "version":{"major":2},
+            "source":{"name":"Example","version":"3"},
+            "events":[{"name":"Command event","patterns":["command [%strings%]"]}]
+        }"#,
+            )
+            .unwrap();
+        let profile = Profile::default().with_catalog(builder.finish());
+        let text = concat!(
+            "command /sample:\n  trigger:\n    stop\n",
+            "command sample:\n  trigger:\n    stop\n",
+            "on command:\n  stop\n",
+            "command:\n  stop\n",
+            "command \"sample\":\n  stop"
+        );
+        let report = analyze(text, &profile);
+        for declared in ["command /sample", "command sample"] {
+            let at = text.find(declared).unwrap();
+            assert_eq!(report.hover_at(at).unwrap().title, "Команда");
+        }
+        for event in ["on command:", "\ncommand:", "command \"sample\""] {
+            let at = text.find(event).unwrap() + usize::from(event.starts_with('\n'));
+            assert_eq!(report.hover_at(at).unwrap().title, "Command event");
+        }
+    }
+
+    #[test]
+    fn plain_description_preserves_link_text_and_literal_angle_brackets() {
+        let mut text = String::new();
+        super::append_plain_description(
+            &mut text,
+            "See <a href=\"https://example.invalid?a=>\">the description</a> for <player>.",
+        );
+        assert_eq!(text, "See the description for <player>.");
+        let mut literal = String::new();
+        super::append_plain_description(&mut literal, "Unpaired <a href=\"test\">...");
+        assert_eq!(literal, "Unpaired <a href=\"test\">...");
+    }
 
     #[test]
     fn unknown_addon_is_not_an_error_and_known_folding_survives() {

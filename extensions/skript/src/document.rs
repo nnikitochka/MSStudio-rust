@@ -485,7 +485,14 @@ fn block_kind(source: &str, line: &Line, parent: Option<usize>, rows: &[Row]) ->
             Block::Event
         } else if head.eq_ignore_ascii_case("function") {
             Block::Function
-        } else if head.eq_ignore_ascii_case("command") {
+        } else if head.eq_ignore_ascii_case("command")
+            && line
+                .tokens
+                .get(1)
+                .is_some_and(|name| name.kind == TokenKind::Word)
+        {
+            // Объявление принимает незаключённое в кавычки имя с / или
+            // без него. Само событие command: и фильтр в кавычках — не объявление.
             Block::Command
         } else if count == 2 && head.eq_ignore_ascii_case("options") {
             Block::Options
