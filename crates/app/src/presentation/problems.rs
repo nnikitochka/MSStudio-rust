@@ -114,7 +114,13 @@ impl Presentation {
                         ));
                     }
                 }
-                if !current && !rows.is_empty() {
+                if !current && document.published_counts().is_some_and(|s| s.unavailable) {
+                    notice = Some(diagnostic_error_key(
+                        format,
+                        SyntaxDiagnosticKind::Unavailable,
+                        None,
+                    ));
+                } else if !current && !rows.is_empty() {
                     notice = Some(Key::ProblemsChecking);
                 }
                 if rows.is_empty() && notice.is_none() {

@@ -34,7 +34,9 @@ impl Indicator {
         let pending = status.pending || !current;
         let errors = status.errors;
         let warnings = status.warnings;
-        if errors > 0 || warnings > 0 {
+        if pending && status.checked && status.unavailable {
+            Self::Incomplete
+        } else if errors > 0 || warnings > 0 {
             Self::Findings {
                 warnings_only: errors == 0,
                 count: if errors == 0 { warnings } else { errors },
@@ -456,7 +458,7 @@ impl Studio {
                     Key::ScriptUnavailable,
                 ),
             };
-        let pending = status.pending || !current;
+        let pending = (status.pending || !current) && !(status.checked && status.unavailable);
         let count = if status.errors == 0 {
             status.warnings
         } else {
@@ -687,6 +689,10 @@ mod tests {
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("3"));
         assert!(!Indicator::new(&status, true).navigable());
         assert_eq!(Indicator::new(&status, false).count().as_deref(), Some("3"));
+        status.unavailable = true;
+        assert_eq!(Indicator::new(&status, true), Indicator::Incomplete);
+        assert!(!Indicator::new(&status, false).navigable());
+        status.unavailable = false;
         status.pending = false;
         status.limited = true;
         assert_eq!(Indicator::new(&status, true).count().as_deref(), Some("≥3"));

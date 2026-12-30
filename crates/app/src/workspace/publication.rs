@@ -151,6 +151,9 @@ impl PreviewText {
         let Some(mut projected) = display.project_visuals(&self.text, &self.text) else {
             self.metadata.published_counts = None;
             self.metadata.paint_override = None;
+            if matches!(self.metadata.analysis, Some(AnalysisSnapshot::Projected(_))) {
+                self.metadata.analysis = None;
+            }
             return;
         };
         projected.revoke_graph_visuals();
@@ -184,6 +187,16 @@ impl PreviewText {
         let gap =
             msstudio_languages::UnchangedRanges::between(&completed.text, &self.text).new_region();
         visual.compose_intervening_visuals(self.highlight_analysis(), source, gap, map);
+        let previous = self.published_counts().unwrap_or_default();
+        let counts = completed.published_counts().map(|mut total| {
+            // Новый счётчик нельзя поднять из-за ошибки, которую уже исправили
+            // после снимка worker. Старое подтверждённое число не теряем лишь
+            // из-за невозможности перенести всю геометрию в текущий текст.
+            let evidence = analysis::DiagnosticCounts::from_analysis(&visual);
+            total.errors = total.errors.min(previous.errors.max(evidence.errors));
+            total.warnings = total.warnings.min(previous.warnings.max(evidence.warnings));
+            total
+        });
         let paint = SyntaxSnapshot::new(visual, &self.text);
         if self.hocon_candidate_pin().is_some() {
             // Точный local новой версии всё ещё нужен следующему graph worker.
@@ -194,7 +207,7 @@ impl PreviewText {
             self.metadata.awaiting_graph = false;
             self.metadata.analysis = Some(AnalysisSnapshot::Projected(paint));
         }
-        self.metadata.published_counts = completed.published_counts();
+        self.metadata.published_counts = counts;
         self.metadata.first_error = None;
     }
 }
