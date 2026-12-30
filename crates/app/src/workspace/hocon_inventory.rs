@@ -32,19 +32,28 @@ impl Inventory {
             HoconChanges::None => return false,
             HoconChanges::Rescan if self.files.is_empty() => return false,
             HoconChanges::Rescan => self.dirty = Some(Changes::Inventory),
-            HoconChanges::Paths(paths) if !paths.is_empty() => {
+            HoconChanges::Paths(paths) | HoconChanges::GraphRescan(paths) => {
+                let mut filtered = paths
+                    .iter()
+                    .filter(|p| {
+                        crate::domain::project_files::FileKind::from_path(p)
+                            == crate::domain::project_files::FileKind::Hocon
+                    })
+                    .peekable();
+                if filtered.peek().is_none() {
+                    return false;
+                }
                 if let Changes::Paths(known) = self
                     .dirty
                     .get_or_insert_with(|| Changes::Paths(BTreeSet::new()))
                 {
-                    known.extend(paths.iter().cloned());
+                    known.extend(filtered.cloned());
                     // Не накапливать очередь при шквале изменений одного каталога.
                     if known.len() > 512 {
                         self.dirty = Some(Changes::Inventory);
                     }
                 }
             }
-            HoconChanges::Paths(_) => return false,
         }
         self.generation = self.generation.wrapping_add(1);
         true

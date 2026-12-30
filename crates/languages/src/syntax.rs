@@ -6,6 +6,7 @@ mod numeric;
 pub use numeric::decimal_integer_range;
 pub(crate) use numeric::is_decimal_literal;
 mod projection;
+pub use projection::Change as UnchangedRanges;
 use projection::VisualEvidence;
 mod folds;
 pub(crate) use folds::FoldLanguage;
@@ -207,11 +208,15 @@ impl<H, D> Analysis<H, D> {
     /// Только визуальные ошибки; данные проекции не становятся результатом
     /// нового анализа и не должны использоваться для семантических действий.
     pub fn display_diagnostics(&self) -> &[Diagnostic<D>] {
-        if self.visual_evidence.certified {
+        if self.diagnostics.is_empty() {
             &self.visual_evidence.errors
         } else {
             &self.diagnostics
         }
+    }
+
+    pub(crate) fn retain_visual_diagnostics(&mut self, keep: impl FnMut(&Diagnostic<D>) -> bool) {
+        self.visual_evidence.errors.retain(keep);
     }
 
     /// Объём выделенной памяти результатов без исходного текста.

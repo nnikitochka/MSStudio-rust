@@ -17,7 +17,11 @@ use crate::{
     localization::Key,
 };
 
-use super::{FileId, FileKind, PreviewText, SyntaxAnalysis, Workspace, edit::buffer::BufferState};
+use super::{
+    FileId, FileKind, PreviewText, SyntaxAnalysis, TextSource, Workspace,
+    edit::{buffer::BufferState, elapsed_map},
+    publication::bounded_due,
+};
 
 const _: () = {
     assert!(crate::domain::nbt::MAX_SNBT_LINES == super::MAX_EDITOR_LINES);
@@ -72,6 +76,8 @@ impl NbtState {
             generation: 0,
             dirty: false,
             due: None,
+            since: None,
+            analysis_job: None,
             validated_nodes: Some(node_count),
             saving: false,
             save_reserve: 0,
@@ -87,6 +93,8 @@ pub struct NbtEditSession {
     pub(crate) generation: u64,
     dirty: bool,
     due: Option<Instant>,
+    since: Option<Instant>,
+    analysis_job: Option<Revision>,
     validated_nodes: Option<usize>,
     pub(crate) saving: bool,
     save_reserve: usize,
@@ -104,7 +112,7 @@ impl NbtEditSession {
 
     pub(super) fn changed(&mut self, now: Instant) {
         self.dirty = self.editor.buffer.text() != self.saved.text();
-        self.due = Some(now + ANALYSIS_DELAY);
+        self.due = Some(bounded_due(now, &mut self.since, ANALYSIS_DELAY));
         self.validated_nodes = None;
         self.notice = None;
     }
@@ -251,6 +259,8 @@ impl Workspace {
             return true;
         }
         edit.due = None;
+        edit.since = None;
+        edit.analysis_job = None;
         edit.saving = true;
         edit.save_reserve = reserve;
         edit.notice = None;
@@ -275,12 +285,17 @@ impl Workspace {
             return (None, None);
         };
         if !edit.saving {
+            if edit.analysis_job.is_some() {
+                return (None, None);
+            }
             match edit.due {
                 Some(due) if now < due => return (None, Some(due)),
                 None => return (None, None),
                 _ => {}
             }
             edit.due = None;
+            edit.since = None;
+            edit.analysis_job = Some(edit.editor.buffer.revision());
         }
         (
             Some(NbtJob {
@@ -298,17 +313,39 @@ impl Workspace {
         )
     }
 
+    pub(crate) fn nbt_job_is_current(&self, job: NbtJobId) -> bool {
+        self.epoch == job.epoch
+            && self.nbt_edit(job.file).is_some_and(|edit| {
+                edit.generation == job.generation
+                    && edit.editor.buffer.revision() == job.revision
+                    && edit.saving == job.save
+                    && (job.save || edit.analysis_job == Some(job.revision))
+            })
+    }
+
     pub fn finish_nbt_job(&mut self, job: NbtJobId, outcome: NbtOutcome) -> bool {
         if self.epoch != job.epoch {
             return false;
         }
-        let Some(edit) = self.nbt_edit(job.file).filter(|edit| {
+        let Some(edit) = self.nbt_edit_mut(job.file).filter(|edit| {
             edit.generation == job.generation
-                && edit.editor.buffer.revision() == job.revision
                 && edit.saving == job.save
+                && (job.save || edit.analysis_job == Some(job.revision))
         }) else {
             return false;
         };
+        let latest = edit.editor.buffer.revision() == job.revision;
+        if !job.save {
+            // Ровно один ответ на взятый снимок. Ctrl+S отзывает этот
+            // идентификатор; устаревшие и повторные ответы не меняют запись.
+            edit.analysis_job = None;
+        }
+        if !latest {
+            return !job.save && self.publish_elapsed_nbt(job, outcome);
+        }
+        let edit = self
+            .nbt_edit(job.file)
+            .expect("состояние только что проверено");
         let outcome = match outcome {
             NbtOutcome::Analyzed(analysis, mut preview) => {
                 preview.metadata.full_edit_limit = Some(MAX_SNBT_BYTES);
@@ -365,6 +402,36 @@ impl Workspace {
             self.nbts.remove(&job.file);
             self.defer_tab(job.file, false);
         }
+        true
+    }
+
+    fn publish_elapsed_nbt(&mut self, job: NbtJobId, outcome: NbtOutcome) -> bool {
+        if self.active_file != Some(job.file) {
+            return false;
+        }
+        let NbtOutcome::Analyzed(_, completed) = outcome else {
+            return false;
+        };
+        if !matches!(&completed.text, TextSource::Buffer(source) if source.revision() == job.revision)
+        {
+            return false;
+        }
+        let Some(edit) = self.nbt_edit(job.file) else {
+            return false;
+        };
+        let mut projected = edit.editor.preview();
+        let map = elapsed_map(&edit.editor, &completed);
+        projected.publish_elapsed_analysis(&completed, map.as_ref());
+        let bytes = edit.editor.retained_with_metadata(&projected.metadata) + edit.extra_bytes();
+        if !self.reserve_preview(job.file, bytes) {
+            return false;
+        }
+        let edit = self
+            .nbt_edit_mut(job.file)
+            .expect("активное состояние защищено от вытеснения");
+        // Только рисунок и счётчики: не переносим notice/validated_nodes
+        // и не снимаем блокировку сохранения по предыдущему тексту.
+        edit.editor.metadata = projected.metadata;
         true
     }
 

@@ -24,6 +24,9 @@ pub enum HoconChanges {
     #[default]
     None,
     Paths(Vec<std::path::PathBuf>),
+    /// Потеряна точность только у JSON/properties. Для индекса все известные
+    /// изменения *.conf сохранены; поток JSON не запускает пересчёт каталога.
+    GraphRescan(Vec<std::path::PathBuf>),
     Rescan,
 }
 
@@ -31,11 +34,24 @@ impl HoconChanges {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn add(&mut self, path: std::path::PathBuf) {
         const MAX_HINTS: usize = 128;
+        let indexed = |p: &std::path::Path| {
+            crate::project_files::FileKind::from_path(p) == crate::project_files::FileKind::Hocon
+        };
         match self {
             Self::None => *self = Self::Paths(vec![path]),
             Self::Paths(paths) if !paths.contains(&path) => {
                 if paths.len() < MAX_HINTS {
                     paths.push(path);
+                } else {
+                    let mut known = std::mem::take(paths);
+                    known.retain(|p| indexed(p));
+                    *self = Self::GraphRescan(known);
+                    self.add(path);
+                }
+            }
+            Self::GraphRescan(known) if indexed(&path) && !known.contains(&path) => {
+                if known.len() < MAX_HINTS {
+                    known.push(path);
                 } else {
                     *self = Self::Rescan;
                 }
@@ -48,6 +64,19 @@ impl HoconChanges {
     fn merge(&mut self, other: Self) {
         match other {
             Self::None => {}
+            Self::GraphRescan(paths) => {
+                if !matches!(self, Self::Rescan) {
+                    let prior = std::mem::replace(self, Self::GraphRescan(Vec::new()));
+                    if let Self::Paths(known) | Self::GraphRescan(known) = prior {
+                        for path in known {
+                            self.add(path);
+                        }
+                    }
+                    for path in paths {
+                        self.add(path);
+                    }
+                }
+            }
             Self::Rescan => *self = Self::Rescan,
             Self::Paths(paths) if matches!(self, Self::None) => *self = Self::Paths(paths),
             Self::Paths(paths) => {
@@ -96,6 +125,7 @@ impl DirectoryWatcher {
     ) -> std::io::Result<Self> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    pub fn set_hocon_inputs(&self, _enabled: bool) {}
     pub fn sync(&mut self, _scope: Option<WatchScope>) {}
     pub fn take(&self) -> Option<WatchEvent> {
         None

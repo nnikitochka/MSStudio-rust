@@ -131,6 +131,7 @@ impl Presentation {
         job: crate::workspace::NbtJobId,
         outcome: crate::workspace::NbtOutcome,
     ) -> bool {
+        let current = self.workspace.nbt_job_is_current(job);
         let notice = match &outcome {
             crate::workspace::NbtOutcome::Failed(key) if job.is_save() => Some(*key),
             crate::workspace::NbtOutcome::Analyzed(Err(error), _) if job.is_save() => {
@@ -139,7 +140,7 @@ impl Presentation {
             _ => None,
         };
         let changed = self.workspace.finish_nbt_job(job, outcome);
-        if changed {
+        if changed && current {
             if let Some(key) = notice {
                 self.session_notice(key);
             } else if !job.is_save()
@@ -272,7 +273,24 @@ impl Presentation {
         let file = result.job.file;
         let can_fail = result.result.is_err() || result.encoded.is_none();
         let before = can_fail.then(|| self.workspace.edit_status(file));
+        let stage = result
+            .analysis
+            .as_ref()
+            .filter(|preview| {
+                self.workspace.active_file() == Some(file)
+                    && preview.hocon_candidate_pin().is_some()
+            })
+            .map(|preview| {
+                let stale = self.workspace.hocon_edit_sequence(file) != result.job.revision;
+                (result.job.clone(), stale.then(|| preview.clone()))
+            });
         let accepted = self.workspace.finish_save(result);
+        if accepted
+            && let Some((job, staged)) = stage
+            && let Some(preview) = staged.or_else(|| self.workspace.document(file))
+        {
+            self.stage_hocon_save(&job, &preview);
+        }
         // Поздний результат может обновить базу, но не публикует ошибку
         // старой ревизии. Источник истины — принятый статус документа.
         if accepted

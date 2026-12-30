@@ -129,6 +129,23 @@ impl Presentation {
         needed.then_some(root)
     }
 
+    pub(crate) fn watches_hocon_inputs(&self) -> bool {
+        !self.virtual_editor_active()
+            && self
+                .workspace
+                .active_file()
+                .and_then(|id| self.workspace.file(id)?.source.as_ref())
+                .is_some_and(|source| {
+                    crate::domain::project_files::FileKind::from_path(source.relative_path())
+                        == crate::domain::project_files::FileKind::Hocon
+                        && self
+                            .build_live
+                            .scope
+                            .as_ref()
+                            .is_some_and(|(_, scope)| scope.binding.id() == source.root_id())
+                })
+    }
+
     pub(super) fn observes_hocon_root(&self, root: ServerRootId) -> bool {
         self.build_watch_root() == Some(root)
             && self.workspace.root_health(root) != Some(RootHealth::Pending)
@@ -172,10 +189,18 @@ impl Presentation {
             .is_some_and(|(_, scope)| *scope == event.scope)
         {
             use crate::domain::projects::HoconChanges;
+            let previous = self
+                .workspace
+                .hocon_inventory_revision(event.scope.binding.id());
             self.workspace.hocon_cache_watch(&event.scope, &event.hocon);
+            if let HoconChanges::Paths(paths) = &event.hocon {
+                self.acknowledge_hocon_owner_watch(&event.scope, paths, previous);
+            }
             match &event.hocon {
                 HoconChanges::Paths(paths) => self.hocon_files_changed(&event.scope, Some(paths)),
-                HoconChanges::Rescan => self.hocon_files_changed(&event.scope, None),
+                HoconChanges::Rescan | HoconChanges::GraphRescan(_) => {
+                    self.hocon_files_changed(&event.scope, None)
+                }
                 HoconChanges::None => {}
             }
         }

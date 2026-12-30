@@ -254,7 +254,7 @@ impl Studio {
                             ("problem", index, problem.action),
                             hit,
                             message.as_ref(),
-                            true,
+                            problem.action.is_some(),
                         );
                         if response.hovered() || response.is_pointer_button_down_on() {
                             let rgb = if response.is_pointer_button_down_on() {
@@ -305,8 +305,10 @@ impl Studio {
                             metrics::BODY_SIZE,
                             self.palette.secondary,
                         );
-                        if response.clicked() {
-                            actions.push(problem.action);
+                        if response.clicked()
+                            && let Some(action) = problem.action
+                        {
+                            actions.push(action);
                         }
                     } else if let Some(notice) = notice {
                         text(
@@ -339,7 +341,7 @@ mod tests {
         let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         studio.presentation = fixture_with_problem();
         let model = studio.presentation.model().problems.unwrap();
-        let target = model.file.as_ref().unwrap().rows[0].action;
+        let target = model.file.as_ref().unwrap().rows[0].action.unwrap();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(640., 240.));
         let point = pos2(
             140.,

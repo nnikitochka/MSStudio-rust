@@ -178,6 +178,19 @@ impl EditingFixture {
     }
 
     #[cfg(test)]
+    pub(super) fn finish_hocon_analysis(&mut self) {
+        self.state.sync_hocon_graph();
+        let request = self
+            .state
+            .take_hocon_request()
+            .expect("ожидается полный HOCON-снимок");
+        let token = request.cancel.clone();
+        let result =
+            super::hocon_graph::execute(self.repo.clone(), request).expect("корень привязан");
+        assert!(self.state.finish_hocon_graph(&token, result));
+    }
+
+    #[cfg(test)]
     pub(super) fn fresh(&self) -> Workspace {
         let completion = execute_fixture(
             Ok(self.repo.clone()),

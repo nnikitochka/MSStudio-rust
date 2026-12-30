@@ -29,6 +29,9 @@ impl Presentation {
         let Some(document) = self.workspace.document(file) else {
             return false;
         };
+        if !document.diagnostics_current() {
+            return false;
+        }
         let Some(analysis) = document.analysis() else {
             return false;
         };
@@ -87,6 +90,9 @@ pub(crate) fn target_byte(
     caret: usize,
     direction: DiagnosticDirection,
 ) -> Option<usize> {
+    if !document.diagnostics_current() {
+        return None;
+    }
     crate::workspace::editor_commands::diagnostic::target_byte(
         &document.text,
         document.analysis(),
