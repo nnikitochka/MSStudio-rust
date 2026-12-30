@@ -1,0 +1,86 @@
+"""Синтетические проверки, без скачивания и исполнения Java."""
+
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location("source_pack", Path(__file__).with_name("source-pack.py"))
+PACK = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PACK)
+
+LEGACY = r'''
+package illustrative;
+import ch.njol.skript.Skript;
+@Name("Synthetic effect")
+@Description({"Synthetic example", "Proven documentation"})
+@Since("6.2")
+@Example(value = "sample effect")
+class Example {
+    static {
+        Skript.registerEffect(Example.class, "demo [a] %text%" + " quietly",
+            "choose [:tag] mode %*string%");
+        Other.registerEffect(Example.class, "not a Skript registration");
+        Skript.registerEffect(Example.class, dynamic());
+        Skript.registerEvent("*Synthetic event", Example.class, Other.class,
+                "demonstrate <.*>")
+            .description("A synthetic event.").since("6.9");
+    }
+}
+'''
+MODERN = '''
+package example;
+import org.skriptlang.skript.registration.SyntaxInfo;
+import org.skriptlang.skript.registration.SyntaxRegistry;
+class Modern {
+    void register(SyntaxRegistry registry) {
+        registry.register(SyntaxRegistry.CONDITION, SyntaxInfo.builder(Modern.class)
+            .addPatterns("%objects% contain[1:s] %objects%", "nothing [:unused]")
+            .supplier(Modern::new).build());
+    }
+}
+'''
+
+
+class Sources(unittest.TestCase):
+    def test_exact_legacy_calls_preserve_marks_and_official_annotations(self):
+        emitted = list(PACK.entries(Path("Example.java"), LEGACY.encode()))
+        self.assertEqual(len(emitted), 2)
+        kind, entry = emitted[0]
+        self.assertEqual(kind, "effects")
+        self.assertEqual(entry["patterns"], ["demo [a] %text% quietly", "choose [:tag] mode %*string%"])
+        self.assertEqual(entry["name"], "Synthetic effect")
+        self.assertEqual(entry["since"], ["6.2"])
+        self.assertEqual(entry["examples"], ["sample effect"])
+        self.assertEqual(emitted[1][1]["name"], "Synthetic event")
+        self.assertEqual(emitted[1][1]["description"], "A synthetic event.")
+
+    def test_modern_key_and_free_text_are_not_combined(self):
+        emitted = list(PACK.entries(Path("Modern.java"), MODERN.encode()))
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], "conditions")
+        self.assertIn("%objects% contain[1:s] %objects%", emitted[0][1]["patterns"])
+        broken = MODERN.replace(".build()", "")
+        self.assertEqual(list(PACK.entries(Path("Modern.java"), broken.encode())), [])
+
+    def test_source_pack_tags_and_hashes_survive_extraction(self):
+        class Args:
+            name = "Synthetic"
+            version = "6.2"
+            tag = "example tag"
+            license = "MIT"
+            artifact_sha256 = None
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            (path / "Example.java").write_text(LEGACY, encoding="utf-8")
+            first, count, _ = PACK.build(path, Args)
+            second, _, _ = PACK.build(path, Args)
+        self.assertEqual(first, second)
+        self.assertEqual(count, 1)
+        self.assertEqual(first["source"]["version"], "6.2")
+        self.assertEqual(len(first["source"]["source_tree_sha256"]), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()
