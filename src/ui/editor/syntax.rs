@@ -847,8 +847,11 @@ mod tests {
         let job = layout_fragment(&analysis, source, 0, &ISLAND_DARK.editor);
         assert_eq!(job.text, source);
         let end = source.find(')').unwrap() + 1;
-        for section in job.sections.iter().filter(|s| s.byte_range.start < end) {
-            if source[section.byte_range.clone()].trim().is_empty() {
+        for section in job.sections.iter().filter(|s| s.byte_range.start.0 < end) {
+            if source[section.byte_range.start.0..section.byte_range.end.0]
+                .trim()
+                .is_empty()
+            {
                 continue;
             }
             assert_eq!(section.format.color, color(0x6f737a));
@@ -861,7 +864,10 @@ mod tests {
         let comment = job
             .sections
             .iter()
-            .find(|s| s.byte_range.contains(&source.find('#').unwrap()))
+            .find(|s| {
+                s.byte_range
+                    .contains(&eframe::egui::text::ByteIndex(source.find('#').unwrap()))
+            })
             .unwrap();
         assert_eq!(comment.format.color, color(ISLAND_DARK.editor.comment));
     }
