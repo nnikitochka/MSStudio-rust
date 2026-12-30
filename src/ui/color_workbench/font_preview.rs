@@ -434,6 +434,7 @@ mod tests {
             version: "fixture".into(),
             providers: Vec::new(),
             partial: true,
+            needs_legacy_upgrade: false,
         })
     }
 

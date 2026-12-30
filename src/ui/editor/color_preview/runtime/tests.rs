@@ -67,6 +67,7 @@ fn ready_bundle_status_survives_late_local_check() {
         bundle: Some(Arc::new(FontBundle {
             version: "26.2".into(),
             partial: false,
+            needs_legacy_upgrade: false,
             providers: Vec::new(),
         })),
         status: Status::Loading,

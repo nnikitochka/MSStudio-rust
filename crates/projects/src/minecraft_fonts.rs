@@ -1,12 +1,14 @@
 //! Версионные шрифты Minecraft для предпросмотра, не тема редактора.
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
+mod legacy;
 pub mod render;
 mod repository;
 mod resources;
 
-pub use repository::FontRepository;
+pub use legacy::LegacyPages;
 pub(crate) use repository::{CACHE_ENTRY_LIMIT, CACHE_LOCK, CACHE_TOTAL_LIMIT, owned_cache_name};
+pub use repository::{FontCacheStatus, FontRepository};
 
 pub use crate::minecraft_resources::{DownloadProgress, DownloadStage};
 
@@ -17,6 +19,8 @@ pub struct FontBundle {
     pub providers: Vec<FontProvider>,
     /// Некоторые провайдеры не поддерживаются; недостающие глифы рисует IDE.
     pub partial: bool,
+    /// В прежнем кэше нет Unicode-страниц; доступна явная дозагрузка.
+    pub needs_legacy_upgrade: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +33,12 @@ pub enum FontProvider {
         height: u16,
         ascent: i16,
         chars: Vec<String>,
+    },
+    LegacyUnicode {
+        sizes: Arc<[u8]>,
+        pages: LegacyPages,
+        /// Старый FontRenderer смещает жирный глиф на целый игровой пиксель.
+        classic: bool,
     },
     Unihex {
         zip: Arc<[u8]>,

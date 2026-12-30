@@ -11,12 +11,17 @@ use zip::{
     unstable::read::ZipIterable,
 };
 
-use crate::minecraft_resources::policy::{FONT_JSON_LIMIT as JSON_LIMIT, safe_path};
+use crate::minecraft_resources::policy::{
+    FONT_JSON_LIMIT as JSON_LIMIT, LEGACY_SIZES, LEGACY_SIZES_LEN, MAX_TOTAL_FONT_ENTRIES,
+    legacy_page, legacy_resource, safe_path,
+};
 pub(super) use crate::minecraft_resources::policy::{
     MAX_FONT_ENTRIES, font_resource_limit as resource_limit,
 };
 
-use super::{FontBundle, FontError, FontProvider, GlyphSizeOverride};
+use super::{
+    FontBundle, FontCacheStatus, FontError, FontProvider, GlyphSizeOverride, LegacyPages, legacy,
+};
 
 pub(super) const VERSION_MARKER: &str = "msstudio-minecraft-font-version";
 pub(super) const BUNDLE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -28,22 +33,63 @@ const CLASSIC_ASCII: &str = "minecraft/textures/font/ascii.png";
 
 pub(super) type Resources = BTreeMap<String, Arc<[u8]>>;
 
-pub(super) fn probe_cache_version(file: impl Read + Seek, version: &str) -> Result<(), FontError> {
+/// Проверка доступности без чтения PNG/Unihex: для старого пакета
+/// смотрим только описание, таблицу размеров и имена страниц.
+pub(super) fn probe_cache_version(
+    file: impl Read + Seek,
+    version: &str,
+) -> Result<FontCacheStatus, FontError> {
     let mut archive =
         ZipIterable::try_new(file, Config::default()).map_err(|_| FontError::Format)?;
-    if archive.len() > MAX_FONT_ENTRIES + 1 {
+    if archive.len() > MAX_TOTAL_FONT_ENTRIES + 1 {
         return Err(FontError::Limit);
     }
     let entries = archive.files().map_err(|_| FontError::Format)?;
     let mut found = false;
+    let mut uses_legacy = classic_version(version);
+    let mut sizes = None;
+    let mut pages = BTreeSet::new();
+    let mut json_bytes = 0;
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|_| FontError::Format)?;
-        if entry.name_raw() != VERSION_MARKER.as_bytes() {
+        let Ok(name) = std::str::from_utf8(entry.name_raw()) else {
+            return Err(FontError::Format);
+        };
+        if let Some(page) = legacy_page(name) {
+            if !entry.is_file()
+                || !pages.insert(page)
+                || entry.size() == 0
+                || !resource_limit(name)
+                    .is_some_and(|max| entry.size() <= max && entry.compressed_size() <= max)
+            {
+                return Err(FontError::Integrity);
+            }
             continue;
         }
-        let size = version.len() as u64;
-        if found || !entry.is_file() || entry.size() != size || entry.compressed_size() > 64 {
-            return Err(FontError::Integrity);
+        let is_marker = name == VERSION_MARKER;
+        let is_sizes = name == LEGACY_SIZES;
+        let max = if is_marker {
+            if found || !entry.is_file() || entry.size() != version.len() as u64 {
+                return Err(FontError::Integrity);
+            }
+            64
+        } else if is_sizes {
+            if sizes.is_some() || !entry.is_file() || entry.size() != LEGACY_SIZES_LEN as u64 {
+                return Err(FontError::Integrity);
+            }
+            LEGACY_SIZES_LEN as u64
+        } else if name.starts_with("minecraft/font/") && name.ends_with(".json") {
+            json_bytes += entry.size().min(JSON_LIMIT + 1);
+            if json_bytes > BUNDLE_LIMIT {
+                return Err(FontError::Limit);
+            }
+            JSON_LIMIT
+        } else {
+            continue;
+        };
+        let size = entry.size();
+        if size == 0 || size > max || entry.compressed_size() > max {
+            return Err(FontError::Limit);
         }
         let mut bytes = Vec::new();
         entry
@@ -55,15 +101,34 @@ pub(super) fn probe_cache_version(file: impl Read + Seek, version: &str) -> Resu
             .take(size + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| FontError::Format)?;
-        if bytes != version.as_bytes() {
+        if bytes.len() as u64 != size {
             return Err(FontError::Integrity);
         }
-        found = true;
+        if is_marker {
+            if bytes != version.as_bytes() {
+                return Err(FontError::Integrity);
+            }
+            found = true;
+        } else if is_sizes {
+            sizes = Some(bytes);
+        } else if let Ok(definition) = descriptor(&bytes) {
+            uses_legacy |= definition.providers.iter().any(|entry| {
+                default_filter(&entry.filter) == Some(true)
+                    && matches!(&entry.provider, ProviderSpec::LegacyUnicode { sizes, template }
+                        if supported_legacy(sizes, template))
+            });
+        }
     }
-    if found {
-        Ok(())
+    if !found {
+        return Err(FontError::Integrity);
+    }
+    if uses_legacy
+        && !sizes
+            .is_some_and(|sizes| legacy::needed_pages(&sizes).all(|page| pages.contains(&page)))
+    {
+        Ok(FontCacheStatus::NeedsUpgrade)
     } else {
-        Err(FontError::Integrity)
+        Ok(FontCacheStatus::Cached)
     }
 }
 
@@ -78,7 +143,7 @@ pub(super) fn read_archive(
     let mut archive =
         ZipIterable::try_new(file, Config::default()).map_err(|_| FontError::Format)?;
     let limit = if cache {
-        MAX_FONT_ENTRIES + 1
+        MAX_TOTAL_FONT_ENTRIES + 1
     } else {
         MAX_ARCHIVE_ENTRIES
     };
@@ -88,6 +153,7 @@ pub(super) fn read_archive(
     let entries = archive.files().map_err(|_| FontError::Format)?;
     let mut resources = Resources::new();
     let mut total = 0;
+    let mut ordinary = 0;
     while let Some(entry) = entries.next() {
         check()?;
         let entry = entry.map_err(|_| FontError::Format)?;
@@ -118,29 +184,47 @@ pub(super) fn read_archive(
         if !entry.is_file() || resources.contains_key(name) {
             return Err(FontError::Format);
         }
+        if name != VERSION_MARKER && !legacy_resource(name) {
+            ordinary += 1;
+            if ordinary > MAX_FONT_ENTRIES {
+                return Err(FontError::Limit);
+            }
+        }
         let size = entry.size();
         if size == 0
             || size > max
             || entry.compressed_size() > max
             || total + size > BUNDLE_LIMIT
-            || resources.len() >= MAX_FONT_ENTRIES + usize::from(cache)
+            || resources.len() >= MAX_TOTAL_FONT_ENTRIES + usize::from(cache)
         {
             return Err(FontError::Limit);
         }
         let name = name.to_owned();
-        let mut bytes = Vec::new();
-        entry
+        let mut reader = entry
             .with_reader(
                 entries.reader_mut(),
                 ZipReadOptions::new().enforce_header_consistency(true),
             )
-            .map_err(|_| FontError::Format)?
-            .take(size + 1)
-            .read_to_end(&mut bytes)
             .map_err(|_| FontError::Format)?;
-        if bytes.len() as u64 != size {
-            return Err(FontError::Format);
-        }
+        let bytes = if cache && legacy_page(&name).is_some() {
+            // До первого использования проверяем только IHDR. Полные PNG
+            // не проходят через память при чтении готового кэша.
+            let mut header = vec![0; 24];
+            reader
+                .read_exact(&mut header)
+                .map_err(|_| FontError::Format)?;
+            header
+        } else {
+            let mut bytes = Vec::new();
+            reader
+                .take(size + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| FontError::Format)?;
+            if bytes.len() as u64 != size {
+                return Err(FontError::Format);
+            }
+            bytes
+        };
         total += size;
         resources.insert(name, Arc::from(bytes));
     }
@@ -176,6 +260,10 @@ enum ProviderSpec {
         ascent: i16,
         chars: Vec<String>,
     },
+    LegacyUnicode {
+        sizes: String,
+        template: String,
+    },
     Unihex {
         hex_file: String,
         #[serde(default)]
@@ -200,6 +288,11 @@ fn default_height() -> u16 {
 fn location(id: &str) -> Result<&str, FontError> {
     let path = id.strip_prefix("minecraft:").unwrap_or(id);
     safe_path(path).then_some(path).ok_or(FontError::Format)
+}
+
+fn supported_legacy(sizes: &str, template: &str) -> bool {
+    sizes.strip_prefix("minecraft:").unwrap_or(sizes) == "font/glyph_sizes.bin"
+        && template.strip_prefix("minecraft:").unwrap_or(template) == "font/unicode_page_%s.png"
 }
 
 fn default_filter(filter: &BTreeMap<String, bool>) -> Option<bool> {
@@ -260,6 +353,7 @@ struct Resolver<F> {
     visits: usize,
     providers: Vec<FontProvider>,
     partial: bool,
+    needs_legacy_upgrade: bool,
 }
 
 impl<F: FnMut(&str) -> Result<Option<Arc<[u8]>>, FontError>> Resolver<F> {
@@ -326,6 +420,13 @@ impl<F: FnMut(&str) -> Result<Option<Arc<[u8]>>, FontError>> Resolver<F> {
                         chars,
                     });
                 }
+                ProviderSpec::LegacyUnicode { sizes, template } => {
+                    if supported_legacy(&sizes, &template) {
+                        self.legacy(false)?;
+                    } else {
+                        self.partial = true;
+                    }
+                }
                 ProviderSpec::Unihex {
                     hex_file,
                     size_overrides,
@@ -362,6 +463,43 @@ impl<F: FnMut(&str) -> Result<Option<Arc<[u8]>>, FontError>> Resolver<F> {
             }
         }
         self.active.remove(&path);
+        Ok(())
+    }
+
+    fn legacy(&mut self, classic: bool) -> Result<(), FontError> {
+        let Some(mut sizes) = (self.get)(LEGACY_SIZES)? else {
+            // Старый собственный кэш содержал только bitmap-провайдеры.
+            self.partial = true;
+            self.needs_legacy_upgrade = true;
+            return Ok(());
+        };
+        if sizes.len() != LEGACY_SIZES_LEN {
+            return Err(FontError::Format);
+        }
+        let needed = legacy::needed_pages(&sizes).collect::<Vec<_>>();
+        let mut pages = BTreeMap::new();
+        for number in needed {
+            let name = legacy::page_name(number);
+            match (self.get)(&name)? {
+                Some(page) if legacy::valid_page_header(&page) => {
+                    pages.insert(number, page);
+                }
+                Some(_) | None => {
+                    // Так же, как клиент, исключаем только недоступную страницу.
+                    let start = usize::from(number) * 256;
+                    Arc::make_mut(&mut sizes)[start..start + 256].fill(0);
+                    self.partial = true;
+                    self.needs_legacy_upgrade = true;
+                }
+            }
+        }
+        if !pages.is_empty() {
+            self.providers.push(FontProvider::LegacyUnicode {
+                sizes,
+                pages: LegacyPages::memory(pages),
+                classic,
+            });
+        }
         Ok(())
     }
 
@@ -402,25 +540,37 @@ pub(super) fn resolve(
         visits: 0,
         providers: Vec::new(),
         partial: false,
+        needs_legacy_upgrade: false,
     };
     if let Some(data) = (resolver.get)(DEFAULT_JSON)? {
         resolver.definition(DEFAULT_JSON.to_owned(), &data, 0)?;
     } else if classic_version(version) {
-        // У старых версий нет font/default.json. Берём только подтверждённый
-        // ASCII-лист 16×16; страницы legacy Unicode не грузим пакетом.
+        // Старый клиент не имеет JSON-провайдеров: сначала ASCII-атлас,
+        // затем таблица размеров и Unicode-страницы.
         let png = resolver.require(CLASSIC_ASCII)?;
         if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(FontError::Format);
         }
-        let chars = (0..256)
-            .map(|cell| {
-                if (32..127).contains(&cell) {
-                    char::from(cell as u8)
-                } else {
-                    '\0'
-                }
-            })
-            .collect::<Vec<_>>()
+        let chars = if version == "1.12.2" {
+            // Таблица FontRenderer (bip.a(char, boolean)) из 1.12.2.
+            concat!(
+                "ÀÁÂÈÊËÍÓÔÕÚßãõğİıŒœŞşŴŵžȇ\0\0\0\0\0\0\0",
+                " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\0",
+                "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αβΓπΣσμτΦΘΩδ∞∅∈∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\0"
+            ).chars().collect::<Vec<_>>()
+        } else {
+            resolver.partial = true;
+            (0..256)
+                .map(|cell| {
+                    if (32..127).contains(&cell) {
+                        char::from(cell as u8)
+                    } else {
+                        '\0'
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let chars = chars
             .as_chunks::<16>()
             .0
             .iter()
@@ -435,14 +585,16 @@ pub(super) fn resolve(
                 chars,
             },
         ]);
-        resolver.partial = true;
+        resolver.legacy(true)?;
     } else {
         return Err(FontError::Unsupported);
     }
     if resolver.providers.iter().all(|provider| {
         !matches!(
             provider,
-            FontProvider::Bitmap { .. } | FontProvider::Unihex { .. }
+            FontProvider::Bitmap { .. }
+                | FontProvider::Unihex { .. }
+                | FontProvider::LegacyUnicode { .. }
         )
     }) {
         return Err(FontError::Unsupported);
@@ -456,6 +608,7 @@ pub(super) fn resolve(
         version: version.to_owned(),
         providers: resolver.providers,
         partial: resolver.partial,
+        needs_legacy_upgrade: resolver.needs_legacy_upgrade,
     })
 }
 
@@ -513,7 +666,7 @@ mod tests {
         assert!(descriptor(br#"{"providers":[{"type":"space","advances":{",":4}},]}"#).is_ok());
         assert_eq!(resource_limit("minecraft/textures/font/../bad.png"), None);
         assert_eq!(
-            resource_limit("minecraft/textures/font/unicode_page_00.png"),
+            resource_limit("minecraft/textures/font/unicode_page_000.png"),
             None
         );
         assert_eq!(resource_limit("minecraft/sounds/never.ogg"), None);

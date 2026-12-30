@@ -16,7 +16,7 @@ use eframe::egui::{self, Context, FontData, FontFamily, TextureOptions};
 use msstudio::{
     appearance::ColorPreviewFont,
     minecraft_fonts::{
-        FontBundle, FontError, FontRepository,
+        FontBundle, FontCacheStatus, FontError, FontRepository,
         render::{PreviewGlyphs, RasterPreview},
     },
     text_colors::{FormatPolicy, parse_with_map},
@@ -63,6 +63,16 @@ fn poll<T>(rx: &Receiver<T>) -> Option<Option<T>> {
     }
 }
 
+fn bundle_status(bundle: &FontBundle) -> Status {
+    if bundle.needs_legacy_upgrade {
+        Status::NeedsUpgrade
+    } else if bundle.partial {
+        Status::Partial
+    } else {
+        Status::Ready
+    }
+}
+
 struct ResourceJob {
     version: String,
     cancel: Arc<AtomicBool>,
@@ -76,7 +86,7 @@ impl Drop for ResourceJob {
 
 struct CacheProbe {
     revision: u64,
-    rx: Receiver<Result<bool, FontError>>,
+    rx: Receiver<Result<FontCacheStatus, FontError>>,
 }
 
 struct SettingsResource {
@@ -290,11 +300,7 @@ impl Runtime {
             if self.status == Status::Missing {
                 return Status::Missing;
             }
-            if bundle.partial {
-                Status::Partial
-            } else {
-                Status::Ready
-            }
+            bundle_status(bundle)
         } else if self.resource.as_ref().is_some_and(current) {
             Status::Loading
         } else {
@@ -329,8 +335,9 @@ impl Runtime {
                 && resource.status.is_none()
             {
                 let status = match result {
-                    Some(Ok(true)) => Status::Cached,
-                    Some(Ok(false)) => Status::Missing,
+                    Some(Ok(FontCacheStatus::Cached)) => Status::Cached,
+                    Some(Ok(FontCacheStatus::NeedsUpgrade)) => Status::NeedsUpgrade,
+                    Some(Ok(FontCacheStatus::Missing)) => Status::Missing,
                     _ => Status::Failed,
                 };
                 if status == Status::Failed {
@@ -454,8 +461,7 @@ impl Runtime {
                 continue;
             }
             let status = match &outcome {
-                Ok(Some(bundle)) if bundle.partial => Status::Partial,
-                Ok(Some(_)) => Status::Ready,
+                Ok(Some(bundle)) => bundle_status(bundle),
                 Ok(None) => Status::Missing,
                 Err(FontError::Cancelled) => continue,
                 Err(_) => Status::Failed,

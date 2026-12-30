@@ -633,6 +633,7 @@ keys! {
     SettingsColorFontReady => "settings.color_preview.minecraft.ready",
     SettingsColorFontFailed => "settings.color_preview.minecraft.failed",
     SettingsColorFontPartial => "settings.color_preview.minecraft.partial",
+    SettingsColorFontNeedsUpgrade => "settings.color_preview.minecraft.needs_upgrade",
     SettingsColorFontReadyPartial => "settings.color_preview.minecraft.ready_partial",
     SettingsColorPreviewTruncated => "settings.color_preview.truncated",
     SettingsColorFontPickerTitle => "settings.color_preview.font.picker_title",

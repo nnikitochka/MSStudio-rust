@@ -50,6 +50,7 @@ fn bundle(providers: Vec<FontProvider>) -> FontBundle {
         version: "fixture".into(),
         providers,
         partial: false,
+        needs_legacy_upgrade: false,
     }
 }
 

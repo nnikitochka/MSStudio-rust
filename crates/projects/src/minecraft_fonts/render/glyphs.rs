@@ -9,7 +9,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::minecraft_fonts::{FontBundle, FontProvider};
 
-use super::{PIXELS_PER_UNIT, PreviewError, unihex};
+use super::{PIXELS_PER_UNIT, PreviewError, legacy_unicode, unihex};
 
 const MAX_PROVIDERS: usize = 64;
 const MAX_BITMAP_BYTES: usize = 2 * 1024 * 1024;
@@ -66,6 +66,7 @@ pub(super) fn resolve(
     let mut atlas_budget = MAX_ATLAS_PIXELS;
     let mut pixel_budget = MAX_RETAINED_PIXELS;
     let mut hex_budget = unihex::MAX_HEX_STREAM;
+    let mut legacy_page_budget = 256;
     for provider in &bundle.providers {
         if wanted.is_empty() {
             break;
@@ -93,6 +94,19 @@ pub(super) fn resolve(
                 chars,
                 wanted,
                 &mut atlas_budget,
+                &mut pixel_budget,
+            )
+            .unwrap_or_default(),
+            FontProvider::LegacyUnicode {
+                sizes,
+                pages,
+                classic,
+            } => legacy_unicode::decode(
+                sizes,
+                pages,
+                *classic,
+                wanted,
+                &mut legacy_page_budget,
                 &mut pixel_budget,
             )
             .unwrap_or_default(),

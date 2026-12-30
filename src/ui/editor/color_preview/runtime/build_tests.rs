@@ -221,6 +221,7 @@ fn ready_plugins_and_font_replacement_keep_the_same_rendered_editor() {
         .send(Ok(Some(FontBundle {
             version: "26.2".into(),
             partial: false,
+            needs_legacy_upgrade: false,
             providers: Vec::new(),
         })))
         .unwrap();

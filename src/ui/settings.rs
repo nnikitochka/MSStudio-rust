@@ -366,6 +366,9 @@ fn color_preview_page(
                     ColorPreviewResourceStatus::Missing => (Key::SettingsColorFontMissing, true),
                     ColorPreviewResourceStatus::Loading => (Key::SettingsColorFontLoading, false),
                     ColorPreviewResourceStatus::Cached => (Key::SettingsColorFontCached, true),
+                    ColorPreviewResourceStatus::NeedsUpgrade => {
+                        (Key::SettingsColorFontNeedsUpgrade, true)
+                    }
                     ColorPreviewResourceStatus::Ready => (Key::SettingsColorFontReady, false),
                     ColorPreviewResourceStatus::Partial => {
                         (Key::SettingsColorFontReadyPartial, false)
