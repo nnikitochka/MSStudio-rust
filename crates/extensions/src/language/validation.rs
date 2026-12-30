@@ -51,6 +51,13 @@ impl Request {
         {
             return Err(ProtocolError::InvalidSpan);
         }
+        if let Some(profile) = &self.profile {
+            limited_len(profile.addons.len(), 64)?;
+            for item in std::iter::once(&profile.primary).chain(&profile.addons) {
+                text(&item.name, 256, false, false)?;
+                text(&item.version, 256, false, false)?;
+            }
+        }
         Ok(())
     }
 }

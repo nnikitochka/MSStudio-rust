@@ -16,6 +16,8 @@ pub struct ProviderDescriptor {
     pub id: String,
     pub name: String,
     pub sha256: String,
+    #[serde(default)]
+    pub artifact_owner: Option<String>,
     pub extensions: Vec<String>,
     #[serde(default)]
     pub exclusions: Vec<PathExclusion>,
@@ -78,7 +80,9 @@ impl ProviderDescriptor {
     }
 
     fn valid(&self) -> bool {
-        !self.id.is_empty()
+        self.artifact_owner.as_ref().is_none_or(|name| {
+            !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+        }) && !self.id.is_empty()
             && self.id.len() <= 64
             && self
                 .id

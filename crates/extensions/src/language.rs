@@ -44,7 +44,25 @@ pub struct Request {
     pub api_version: u16,
     pub snapshot: Snapshot,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<InstalledProfile>,
     pub operation: Operation,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledProfile {
+    pub primary: InstalledPlugin,
+    pub addons: Vec<InstalledPlugin>,
+    /// Полнота именно перечня метаданных, не зарегистрированного синтаксиса.
+    pub complete: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledPlugin {
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
