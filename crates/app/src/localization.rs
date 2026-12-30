@@ -598,6 +598,7 @@ keys! {
     SettingsColorPreview => "settings.color_preview.title",
     SettingsColorPreviewEnable => "settings.color_preview.enable",
     SettingsColorPreviewPlainValues => "settings.color_preview.plain_values",
+    SettingsColorPreviewGroupListRows => "settings.color_preview.group_list_rows",
     SettingsColorPreviewHint => "settings.color_preview.hint",
     SettingsColorPreviewFont => "settings.color_preview.font",
     SettingsColorFontIde => "settings.color_preview.font.ide",

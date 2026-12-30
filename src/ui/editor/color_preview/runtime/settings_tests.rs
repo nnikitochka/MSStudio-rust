@@ -162,6 +162,19 @@ fn settings_routes_and_other_build_results_keep_the_live_preview() {
         );
         let projection = super::super::row(&ctx, &document, 0).unwrap().0;
 
+        for group in [false, true] {
+            state.dispatch(Action::OpenSettings);
+            state.dispatch_settings(SettingsAction::ColorPreviewGroupListRows(group));
+            state.dispatch_settings(SettingsAction::Ok);
+            runtime.sync(&ctx, &mut state);
+            assert_eq!(super::super::group_list_rows(&ctx), group);
+            assert_eq!(runtime.revision, generation);
+            assert!(Arc::ptr_eq(
+                &projection,
+                &super::super::row(&ctx, &document, 0).unwrap().0
+            ));
+        }
+
         state.dispatch(Action::OpenSettings);
         runtime.sync(&ctx, &mut state);
         let (probe_tx, probe_rx) = mpsc::channel();

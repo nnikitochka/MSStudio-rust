@@ -123,6 +123,7 @@ pub enum SettingsAction {
     Page(SettingsPage),
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
+    ColorPreviewGroupListRows(bool),
     ExtensionEnabled {
         id: String,
         enabled: bool,
@@ -179,6 +180,7 @@ const COLOR_PREVIEW_KEYS: &[Key] = &[
     Key::SettingsColorPreview,
     Key::SettingsColorPreviewEnable,
     Key::SettingsColorPreviewPlainValues,
+    Key::SettingsColorPreviewGroupListRows,
     Key::SettingsColorPreviewFont,
     Key::SettingsColorFontIde,
     Key::SettingsColorFontMinecraft,
@@ -607,6 +609,13 @@ impl Presentation {
                 dialog.color_draft.plain_values = enabled;
                 Effect::Changed
             }
+            SettingsAction::ColorPreviewGroupListRows(enabled) => {
+                if dialog.color_draft.group_list_rows == enabled {
+                    return Effect::None;
+                }
+                dialog.color_draft.group_list_rows = enabled;
+                Effect::Changed
+            }
             SettingsAction::ColorPreviewFont(font) => {
                 // Свой файл появляется только после ответа worker на выбор.
                 if matches!(font, ColorPreviewFont::Custom(_))
@@ -864,7 +873,7 @@ mod tests {
             state.settings_model().unwrap().page,
             Some(SettingsPage::Appearance)
         );
-        state.dispatch_settings(SettingsAction::Search("ПАРСЕР цветов".into()));
+        state.dispatch_settings(SettingsAction::Search("подложки строк списка".into()));
         let model = state.settings_model().unwrap();
         assert_eq!(model.page, Some(SettingsPage::ColorPreview));
         assert!(model.matches_color_preview && !model.matches_appearance);
@@ -873,6 +882,7 @@ mod tests {
             ColorPreviewFont::Minecraft,
         ));
         state.dispatch_settings(SettingsAction::ColorPreviewPlainValues(true));
+        state.dispatch_settings(SettingsAction::ColorPreviewGroupListRows(false));
         assert!(state.settings_model().unwrap().dirty);
         assert_eq!(
             *state.color_preview_settings(),
@@ -892,6 +902,7 @@ mod tests {
             ColorPreviewFont::Minecraft,
         ));
         state.dispatch_settings(SettingsAction::ColorPreviewPlainValues(true));
+        state.dispatch_settings(SettingsAction::ColorPreviewGroupListRows(false));
         assert_eq!(
             state.dispatch_settings(SettingsAction::Apply),
             Effect::AppearanceChanged
@@ -904,6 +915,7 @@ mod tests {
         let expected = ColorPreviewSettings {
             enabled: true,
             plain_values: true,
+            group_list_rows: false,
             font: ColorPreviewFont::Minecraft,
         };
         assert_eq!(state.color_preview_settings(), &expected);

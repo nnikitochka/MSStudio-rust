@@ -136,12 +136,24 @@ impl ColorPreviewFont {
 
 /// Глобальное предпочтение отображения; версия Minecraft определяется по
 /// открытой сборке, а не сохраняется вместе с настройкой интерфейса.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColorPreviewSettings {
     pub enabled: bool,
     pub font: ColorPreviewFont,
     pub plain_values: bool,
+    pub group_list_rows: bool,
+}
+
+impl Default for ColorPreviewSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            font: ColorPreviewFont::default(),
+            plain_values: false,
+            group_list_rows: true,
+        }
+    }
 }
 
 impl ColorPreviewSettings {

@@ -179,6 +179,9 @@ fn list_stamp(
     active: &EditorDocument,
 ) -> Option<super::super::color_preview::list_backdrop::Stamp> {
     use super::super::color_preview::{self, list_backdrop::Stamp};
+    if !color_preview::group_list_rows(painter.ctx()) {
+        return None;
+    }
     let revision = active.editor_buffer.as_ref()?.revision;
     let typography = Typography::from_context(painter.ctx());
     Some(Stamp {
@@ -430,6 +433,9 @@ fn compose_row(
         mode == ComposeMode::Displayed && value.revealed(active, line_start, focused)
     };
     let list_member = cached.as_ref().and_then(|(row, focused)| {
+        if !super::super::color_preview::group_list_rows(painter.ctx()) {
+            return None;
+        }
         let key = row.list?;
         let [value] = row.values() else {
             return None;
