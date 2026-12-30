@@ -453,7 +453,7 @@ pub(super) fn floating_popup_chrome(
     }
     // TitlePanel centers a 16px icon in integral layout coordinates.
     glyph(
-        p,
+        ui.painter(),
         Icon::HideToolWindow,
         egui::pos2(center.x, header.top() + (header.height() / 2.).floor()),
         16.,
