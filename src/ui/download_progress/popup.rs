@@ -175,29 +175,7 @@ impl Studio {
             self.hide_download_progress(ui.ctx());
             return;
         }
-        // egui планирует перенос фокуса ещё при begin_pass. Снимаем его
-        // до регистрации кнопок, иначе соседний элемент рабочего окна
-        // перехватит Tab даже после явного request_focus в конце кадра.
-        let tab = if keyboard {
-            ctx.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::SHIFT, EKey::Tab) {
-                    Some(false)
-                } else if i.consume_key(egui::Modifiers::NONE, EKey::Tab) {
-                    Some(true)
-                } else {
-                    None
-                }
-            })
-            .map(|forward| {
-                ctx.memory_mut(|m| {
-                    let old = m.focused();
-                    m.move_focus(egui::FocusDirection::None);
-                    (forward, old)
-                })
-            })
-        } else {
-            None
-        };
+        let tab = crate::ui::widgets::PopupTab::take(ctx, keyboard);
         let result = g.popup_area(id()).show(ctx, |ui| {
             ui.set_min_size(rect.size());
             let outer = Rect::from_min_size(ui.min_rect().min, rect.size());
@@ -331,22 +309,11 @@ impl Studio {
         if just_opened {
             ctx.memory_mut(|m| m.request_focus(id()));
         }
-        if let Some((forward, old)) = tab {
-            let mut available = ordered_controls.into_iter().flatten().collect::<Vec<_>>();
-            if available.is_empty() {
-                available.extend(hide_id);
+        if let Some(tab) = tab {
+            if ordered_controls.iter().all(Option::is_none) {
+                ordered_controls[0] = hide_id;
             }
-            if !available.is_empty() {
-                let at = available.iter().position(|v| Some(*v) == old);
-                let next = if forward {
-                    at.map_or(0, |i| (i + 1) % available.len())
-                } else {
-                    at.map_or(available.len() - 1, |i| {
-                        (i + available.len() - 1) % available.len()
-                    })
-                };
-                ctx.memory_mut(|m| m.request_focus(available[next]));
-            }
+            tab.apply(ctx, ordered_controls.into_iter().flatten());
         }
         if let Some(state) = g.window_commit() {
             let effect = self.presentation.set_dialog_window_geometry(kind, state);

@@ -5,7 +5,9 @@ use super::{
     dialog_geometry::Geometry,
     icons::{Icon, glyph},
     scroll::IslandScrollArea,
-    widgets::{action_focus, color, control_response, floating_popup_chrome, single_line},
+    widgets::{
+        PopupTab, action_focus, color, control_response, floating_popup_chrome, single_line,
+    },
 };
 use crate::presentation::{ResourceAction, ResourcePart, ResourceReadiness};
 use crate::theme::metrics;
@@ -78,6 +80,19 @@ impl Studio {
         b.on_hover_text(title).clicked()
     }
 
+    fn resources_own_keyboard(&self, ctx: &egui::Context) -> bool {
+        self.resource_readiness.keyboard
+            && self.pending_edit_exit.is_none()
+            && self.terminal.confirm.is_none()
+            && !self.terminal.closing_window
+            && !self.color_preview.progress.opened()
+            && matches!(
+                self.presentation.visible_dialog_window_kind(),
+                None | Some(DialogWindowKind::Settings)
+            )
+            && ctx.memory(|m| m.top_modal_layer().is_none_or(|layer| layer.id == id()))
+    }
+
     pub(super) fn workbench_with_resources(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.presentation.resource_readiness_open() {
@@ -94,7 +109,7 @@ impl Studio {
                     .is_some_and(|r| r.contains(at))
                     && ctx.layer_id_at(at).is_some_and(|layer| layer.id == id());
             }
-            if self.resource_readiness.keyboard
+            if self.resources_own_keyboard(&ctx)
                 && ctx.input(|i| i.events.iter().any(super::widgets::is_keyboard_event))
             {
                 self.resource_window(ui);
@@ -143,7 +158,10 @@ impl Studio {
         if first {
             self.resource_readiness.keyboard = true;
         }
-        let close = self.resource_readiness.keyboard
+        let keyboard = self.resources_own_keyboard(ctx);
+        let tab = PopupTab::take(ctx, keyboard);
+        let mut controls = [None; 4];
+        let close = keyboard
             && !g.dragging
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut draw = |ui: &mut Ui| {
@@ -156,6 +174,7 @@ impl Studio {
                 t.text(Key::DownloadProgressHide),
                 self.palette,
             );
+            controls[0] = Some(chrome.hide.id);
             if chrome.hide.clicked() || close {
                 action = Some(ResourceAction::CloseReadiness);
             }
@@ -172,7 +191,7 @@ impl Studio {
                 .auto_shrink([false, false])
                 .show_island_reserved(&mut list, 14., |ui| {
                     ui.add_space(6.);
-                    for (part, status, enabled) in model.rows {
+                    for (index, (part, status, enabled)) in model.rows.into_iter().enumerate() {
                         let font_busy =
                             part == ResourcePart::Font && self.color_preview.progress.active();
                         let status = if font_busy
@@ -208,6 +227,7 @@ impl Studio {
                                 vec2(width, 25.),
                             );
                             let b = ui.place(button, super::modal_action::dialog_button(name));
+                            controls[index + 1] = Some(b.id);
                             if b.clicked() {
                                 action =
                                     Some(ResourceAction::ManageReadiness(model.revision, part));
@@ -257,6 +277,12 @@ impl Studio {
             g.popup_area(id()).show(ctx, &mut draw).inner
         };
         self.resource_readiness.bounds = Some(outer);
+        if first && keyboard {
+            ctx.memory_mut(|m| m.request_focus(id()));
+        }
+        if let Some(tab) = tab {
+            tab.apply(ctx, controls.into_iter().flatten());
+        }
         if let Some(state) = g.window_commit() {
             let edit = self
                 .presentation

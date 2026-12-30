@@ -400,6 +400,55 @@ pub(super) fn is_keyboard_event(e: &egui::Event) -> bool {
     )
 }
 
+/// Tab в немодальном окне не должен отдавать ввод соседнему редактору.
+/// Забираем направление до регистрации кнопок: egui иначе заранее
+/// передаст фокус следующему виджету, даже после явного request_focus.
+pub(super) struct PopupTab {
+    forward: bool,
+    old: Option<egui::Id>,
+}
+
+impl PopupTab {
+    pub fn take(ctx: &egui::Context, keyboard: bool) -> Option<Self> {
+        if !keyboard {
+            return None;
+        }
+        let forward = ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+                Some(false)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                Some(true)
+            } else {
+                None
+            }
+        })?;
+        let old = ctx.memory_mut(|m| {
+            let old = m.focused();
+            m.move_focus(egui::FocusDirection::None);
+            old
+        });
+        Some(Self { forward, old })
+    }
+
+    /// Обход строится из реально нарисованных кнопок в логическом порядке.
+    /// Малые массивы вызывающей стороны не требуют выделения памяти.
+    pub fn apply(self, ctx: &egui::Context, mut ids: impl Iterator<Item = egui::Id> + Clone) {
+        let count = ids.clone().count();
+        if count == 0 {
+            return;
+        }
+        let at = ids.clone().position(|v| Some(v) == self.old);
+        let next = if self.forward {
+            at.map_or(0, |i| (i + 1) % count)
+        } else {
+            at.map_or(count - 1, |i| (i + count - 1) % count)
+        };
+        if let Some(id) = ids.nth(next) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+}
+
 pub(super) const FLOATING_POPUP_HEADER: f32 = 39.;
 
 pub(super) struct FloatingPopupChrome {
