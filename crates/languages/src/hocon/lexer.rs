@@ -351,7 +351,7 @@ fn reserved(c: char) -> bool {
 
 // HOCON считает разделителем полей только LF; CR, BOM и остальные
 // символы здесь являются пробелами, как в спецификации Lightbend.
-fn whitespace(c: char) -> bool {
+pub(super) fn whitespace(c: char) -> bool {
     matches!(c, '\t'..='\r' | '\u{1c}'..='\u{20}' | '\u{a0}' | '\u{1680}' |
         '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
         '\u{205f}' | '\u{3000}' | '\u{feff}')

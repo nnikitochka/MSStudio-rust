@@ -12,7 +12,7 @@ use super::{
     Builder, Definition, Field, IncludeTarget, Node, ReferenceTarget, Resource, narrow, path, widen,
 };
 use crate::{
-    hocon::{HoconAnalysis, HoconDiagnostic, lexer::Token},
+    hocon::{HoconAnalysis, HoconDiagnostic, completion, lexer::Token},
     syntax::{MAX_HIGHLIGHTS, MAX_SOURCE_BYTES},
 };
 #[path = "resolver/facts.rs"]
@@ -143,24 +143,7 @@ fn resolve_facts(
     trace_uncertain: Option<bool>,
     include_sources: Option<IncludeSources<'_>>,
 ) -> Option<(References, Vec<String>, Vec<IncludeTarget>)> {
-    let mut graph = Graph {
-        load,
-        root,
-        deadline,
-        dependencies,
-        sources: Vec::new(),
-        stack: vec![0],
-        occurrences: 0,
-        expanded_bytes: 0,
-        inspected_bytes: facts.source_bytes(),
-        index: Builder::default(),
-        addresses: Vec::new(),
-        root_fields: facts
-            .queries()
-            .iter()
-            .filter_map(|q| q.owner_at.map(|at| (at, None)))
-            .collect(),
-    };
+    let mut graph = Graph::new(root, facts, load, deadline, dependencies);
     if include_sources.is_none() || !facts.queries().is_empty() {
         graph.expand(facts, 0, 0)?;
     }
@@ -170,6 +153,61 @@ fn resolve_facts(
     };
     let (references, uncertain) = graph.finish(facts, trace_uncertain)?;
     Some((references, uncertain, includes))
+}
+
+pub struct SubstitutionCompletion {
+    pub range: Range<usize>,
+    pub prefix: String,
+    pub candidates: Vec<String>,
+}
+
+/// Подстановка должна находиться в грамматической позиции значения. Для
+/// незавершённого сегмента строим один временный проверочный снимок; его
+/// объявление/владелец и развёрнутые include разбираются штатным графом.
+pub fn complete_substitution(
+    root: &Path,
+    source: &str,
+    caret: usize,
+    mut load: impl FnMut(&Path, usize) -> Load,
+) -> Option<SubstitutionCompletion> {
+    if !root_path_ok(root) {
+        return None;
+    }
+    let deadline = Instant::now() + crate::syntax::PHASE_BUDGET;
+    let context = completion::context(source, caret, deadline)?;
+    let (mut probe, marker) = context.probe(source)?;
+    let facts = if let Some(facts) = facts::parse_before(&probe, deadline) {
+        facts
+    } else {
+        completion::close_unfinished_containers(&mut probe, deadline)?;
+        facts::parse_before(&probe, deadline)?
+    };
+    let (query, active) = facts.queries().iter().find_map(|query| {
+        query
+            .parts
+            .iter()
+            .position(|part| widen(&part.range) == marker)
+            .map(|active| (query, active))
+    })?;
+    // Родительский путь берём прямо из подтверждённого запроса грамматики,
+    // включая пробельные и экранированные части. Не декодируем его повторно.
+    let parents = query.parts[..active]
+        .iter()
+        .map(|part| part.name.clone())
+        .collect();
+    let mut dependencies = Vec::new();
+    let mut graph = Graph::new(root, &facts, &mut load, deadline, &mut dependencies);
+    graph.expand(&facts, 0, 0)?;
+    graph.index.prepare();
+    let owner = query
+        .owner_at
+        .and_then(|at| graph.root_fields.get(&at).copied().flatten());
+    let candidates = graph.index.completion_keys(parents, owner, deadline)?;
+    Some(SubstitutionCompletion {
+        range: context.range,
+        prefix: context.prefix,
+        candidates,
+    })
 }
 
 #[derive(Clone)]
@@ -201,6 +239,33 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    fn new<'a>(
+        root: &'a Path,
+        facts: &DocumentFacts,
+        load: &'a mut Loader<'a>,
+        deadline: Instant,
+        dependencies: &'a mut Vec<PathBuf>,
+    ) -> Graph<'a> {
+        Graph {
+            load,
+            root,
+            deadline,
+            dependencies,
+            sources: Vec::new(),
+            stack: vec![0],
+            occurrences: 0,
+            expanded_bytes: 0,
+            inspected_bytes: facts.source_bytes(),
+            index: Builder::default(),
+            addresses: Vec::new(),
+            root_fields: facts
+                .queries()
+                .iter()
+                .filter_map(|q| q.owner_at.map(|at| (at, None)))
+                .collect(),
+        }
+    }
+
     fn expand(&mut self, facts: &DocumentFacts, document: u16, scope: usize) -> Option<()> {
         self.expanded_bytes = self.expanded_bytes.checked_add(facts.source_bytes())?;
         if self.expanded_bytes > MAX_EXPANDED_BYTES || Instant::now() >= self.deadline {

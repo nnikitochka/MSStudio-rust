@@ -463,3 +463,202 @@ fn declaration_only_documents_request_lenses_but_array_entries_and_invalid_docum
     assert!(!crate::hocon::analyze("broken = }").has_declarations());
     assert!(!crate::hocon::analyze("# nothing").has_declarations());
 }
+
+fn completion(marked: &str, files: &[(&str, &str)]) -> Option<(SubstitutionCompletion, String)> {
+    let caret = marked.find('|').unwrap();
+    let text = marked.replacen('|', "", 1);
+    let suggestions = complete_substitution(
+        Path::new("plugins/demo/root.conf"),
+        &text,
+        caret,
+        |path, _| {
+            files
+                .iter()
+                .find(|(name, _)| Path::new(name) == path)
+                .map_or(Load::Missing, |(_, source)| Load::Text(Arc::from(*source)))
+        },
+    )?;
+    Some((suggestions, text))
+}
+
+#[test]
+fn completion_uses_root_paths_and_active_segment_even_during_typing() {
+    for (marked, prefix, range, names) in [
+        (
+            "alpha=1\nserver { port=2, pool=3 }\nref=${|}",
+            "",
+            "",
+            vec!["alpha", "server"],
+        ),
+        (
+            "alpha=1\nserver { port=2, pool=3 }\nref=${?se|}",
+            "se",
+            "se",
+            vec!["alpha", "server"],
+        ),
+        (
+            "alpha=1\nserver { port=2, pool=3 }\nref=${server.po|rt}",
+            "po",
+            "port",
+            vec!["pool", "port"],
+        ),
+        (
+            "server { ports { first=2 } }\nref=${ser|ver.ports.first}",
+            "ser",
+            "server",
+            vec!["server"],
+        ),
+        (
+            "server { port=2, pool=3 }\nref=${server.|",
+            "",
+            "",
+            vec!["pool", "port"],
+        ),
+        (
+            "server { port=2, pool=3 }\nref=${server.po|[]}",
+            "po",
+            "po",
+            vec!["pool", "port"],
+        ),
+        (
+            "server { port=2, pool=3 }\nref=${server.po|[]",
+            "po",
+            "po",
+            vec!["pool", "port"],
+        ),
+        (
+            "alpha=1\nnested { inner=2, ref=${al|}",
+            "al",
+            "al",
+            vec!["alpha", "nested"],
+        ),
+        (
+            "alpha=1\nnested { inner=2, ref=${|",
+            "",
+            "",
+            vec!["alpha", "nested"],
+        ),
+        ("alpha=1\narr=[${al|}]", "al", "al", vec!["alpha"]),
+    ] {
+        let (result, text) = completion(marked, &[]).unwrap_or_else(|| panic!("{marked}"));
+        assert_eq!(result.prefix, prefix, "{marked}");
+        assert_eq!(&text[result.range], range, "{marked}");
+        // В некоторых вложенных присваиваниях родитель является прямой
+        // самоссылкой при выборе целого объекта; это проверяет resolve.
+        assert_eq!(result.candidates, names, "{marked}");
+    }
+}
+
+#[test]
+fn completion_resolves_quoted_keys_and_preserves_outer_path() {
+    let (result, text) = completion("\"path.name\" { \"foo.bar\"=1, \"путь с пробелами\"=2, field=3 }\nref=${\"path.name\".\"foo|\".tail}", &[]).unwrap();
+    assert_eq!(result.prefix, "foo");
+    assert_eq!(&text[result.range], "\"foo\"");
+    assert_eq!(result.candidates, ["field", "foo.bar", "путь с пробелами"]);
+    let (result, text) = completion("\"foo.bar\"=1\nref=${\"fo|}", &[]).unwrap();
+    assert_eq!(&text[result.range], "\"fo");
+    assert_eq!(result.prefix, "fo");
+    assert_eq!(result.candidates, ["foo.bar"]);
+    let (result, _) = completion("\"foo.bar\"=1\nref=${\"foo.|", &[]).unwrap();
+    assert_eq!(result.prefix, "foo.");
+    assert_eq!(result.candidates, ["foo.bar"]);
+    assert_eq!(
+        crate::hocon::substitution_literal("foo.bar", false),
+        "\"foo.bar\""
+    );
+    assert_eq!(
+        crate::hocon::substitution_literal("a\"b", false),
+        "\"a\\\"b\""
+    );
+    assert_eq!(crate::hocon::substitution_literal("поле", false), "поле");
+    assert_eq!(
+        crate::hocon::substitution_literal("field", true),
+        "\"field\""
+    );
+}
+
+#[test]
+fn completion_rejects_non_reference_and_non_value_positions() {
+    for marked in [
+        "alpha=1\n# ${al|}",
+        "alpha=1\n// ${al|}",
+        "alpha=1\nref=\"${al|}\"",
+        "alpha=1\nref=\"\"\"line\n${al|}\n\"\"\"",
+        "alpha=1\n${al|}=2",
+        "alpha=1\ninclude \"${al|}\"",
+        "alpha=1\nref=${alpha}, after=foo|",
+        "alpha=1\nref=${alpha} # ${al|}",
+        "alpha=1\nref=\"bad\\q\"\nother=${al|}",
+    ] {
+        assert!(completion(marked, &[]).is_none(), "{marked}");
+    }
+}
+
+#[test]
+fn completion_applies_includes_scopes_replacements_and_self_reference() {
+    let files = [
+        (
+            "plugins/demo/shared.conf",
+            "fromImport=1\nserver { port=2 }\ninclude \"next.conf\"",
+        ),
+        ("plugins/demo/next.conf", "late=2"),
+        ("plugins/demo/unrelated.conf", "hidden=1"),
+    ];
+    let (result, _) =
+        completion("outer { include \"shared.conf\" }\nref=${outer.|}", &files).unwrap();
+    assert_eq!(result.candidates, ["fromImport", "late", "server"]);
+    let (result, _) =
+        completion("include \"shared.conf\"\nserver=5\nref=${server.|}", &files).unwrap();
+    assert!(result.candidates.is_empty());
+    let (result, _) = completion("include \"shared.conf\"\nlocal=1\nref=${|}", &files).unwrap();
+    assert_eq!(result.candidates, ["fromImport", "late", "local", "server"]);
+    let (result, _) = completion(
+        "before=1\ninclude url(\"https://example.invalid/a\")\nafter=2\nref=${|}",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(result.candidates, ["after"]);
+    let (result, _) = completion("old=7\nold=${|}\nnew=1", &[]).unwrap();
+    assert_eq!(result.candidates, ["new", "old"]);
+    let (result, _) = completion(
+        "server { retained=1 }\nserver=${opaque}\nserver { current=2 }\nref=${server.|}",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(result.candidates, ["current"]);
+}
+
+#[test]
+fn completion_prefix_reuses_only_one_lexical_segment() {
+    use crate::hocon::substitution_segment_prefix as prefix;
+    assert_eq!(prefix("поле", "по".len()).as_deref(), Some("по"));
+    assert_eq!(prefix("\"some.key\"", 6).as_deref(), Some("some."));
+    assert_eq!(prefix("\"some.", 6).as_deref(), Some("some."));
+    for invalid in [
+        "foo.",
+        "foo.bar",
+        "foo}",
+        "?foo",
+        "foo # comment",
+        "foo\nbar",
+    ] {
+        assert!(prefix(invalid, invalid.len()).is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn completion_never_materializes_an_oversized_interactive_path() {
+    let source = format!("{}=1\nsmall=2\nref=${{|}}", "a".repeat(4097));
+    let (result, _) = completion(&source, &[]).unwrap();
+    assert_eq!(result.candidates, ["small"]);
+}
+
+#[test]
+fn completion_uses_the_proven_parent_path_including_significant_whitespace() {
+    let (result, _) =
+        completion("one { wrong=1 }\n\"one \" { right=2 }\nref=${one .|}", &[]).unwrap();
+    assert_eq!(result.candidates, ["right"]);
+    let (result, text) = completion("one { b=1, \" b\"=2 }\nref=${one. b|}", &[]).unwrap();
+    assert_eq!(&text[result.range], " b");
+    assert_eq!(result.candidates, [" b", "b"]);
+}

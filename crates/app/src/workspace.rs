@@ -21,7 +21,7 @@ pub use edit::buffer::{
 pub mod guides;
 mod hocon_graph;
 mod hocon_inventory;
-pub(crate) use hocon_graph::{HoconDocumentPin, HoconVersions};
+pub(crate) use hocon_graph::{HoconDocumentPin, HoconOverlays, HoconVersions};
 pub use hocon_graph::{HoconUsageDeclaration, HoconUsageLabel, HoconUsageLenses, HoconUsageSite};
 pub(crate) use hocon_inventory::IndexRequest;
 mod image;

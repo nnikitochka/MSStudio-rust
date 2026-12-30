@@ -1,24 +1,21 @@
 //! Фоновая проекция для выбранного HOCON. Канал и поток создаются лишь
 //! по новому запросу; отменённый поток заканчивается до старта следующего.
-use std::{
-    io::ErrorKind,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
 };
 
+use super::hocon_load::HoconLoader;
 use super::{IoHost, ProjectIo};
 use crate::{
     domain::{
         hocon::resolver::{self, Load},
-        projects::{ProjectError, ProjectFileId, ProjectRepository},
+        projects::ProjectRepository,
     },
     presentation::{Presentation, hocon_graph::Request},
-    workspace::{HoconDependencyVersion, HoconVersions, PreviewText, TextEncoding},
+    workspace::PreviewText,
 };
-use sha2::{Digest, Sha256};
 
 pub(super) struct Pending {
     token: Arc<AtomicBool>,
@@ -105,9 +102,6 @@ fn execute_with_forward(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut versions = HoconVersions::new();
-    // Отказ в UTF-8/ограничении размера тоже мог прочитать байты.
-    let mut disk_left = 4 * 1024 * 1024;
     // Короткая блокировка каталога только для получения актуальной привязки;
     // длительный обратный проход не задерживает сохранение других документов.
     let project = repository
@@ -116,44 +110,17 @@ fn execute_with_forward(
             Ok(project.clone())
         })
         .ok()?;
+    let mut loader = HoconLoader::new(&scope.binding, overlays);
     let analysis = document.needs_hocon_forward_graph().then(|| {
         resolver::analyze(source.relative_path(), &document.text, |path, remaining| {
             if cancel.load(Ordering::Relaxed) {
-                return Load::Unknown;
-            }
-            if let Some((version, text)) = overlays.get(path) {
-                if text.len() > remaining {
-                    return Load::Unknown;
-                }
-                versions.insert(path.to_owned(), *version);
-                return Load::Text(Arc::from(text.as_ref()));
-            }
-            if let Some((hash, facts)) = super::hocon_index::load(scope.binding.path(), path) {
-                if facts.source_bytes() > remaining {
-                    return Load::Unknown;
-                }
-                versions.insert(path.to_owned(), HoconDependencyVersion::Disk(hash));
-                return Load::Facts(Arc::new(facts));
-            }
-            let dep = ProjectFileId::new(source.root_id(), path.to_owned());
-            if disk_left == 0 {
-                return Load::Unknown;
-            }
-            let (result, consumed) =
-                project.read_text_limited_metered(&dep, remaining.min(disk_left));
-            disk_left = disk_left.saturating_sub(consumed);
-            match result {
-                Ok(raw) => {
-                    let text = TextEncoding::detect(&raw).decode(raw.into());
-                    let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-                    versions.insert(path.to_owned(), HoconDependencyVersion::Disk(digest));
-                    Load::Text(text)
-                }
-                Err(ProjectError::Io(ErrorKind::NotFound)) => Load::Missing,
-                Err(_) => Load::Unknown,
+                Load::Unknown
+            } else {
+                loader.load(&project, path, remaining)
             }
         })
     });
+    let versions = loader.versions;
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -173,10 +140,12 @@ fn execute_with_forward(
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
+    use crate::workspace::HoconDependencyVersion;
     use crate::{
         presentation::{Action, EditorInput, Effect},
         project_io::fixtures::{EditingFixture, action, complete},
     };
+    use sha2::{Digest, Sha256};
     use std::{fs, time::Instant};
 
     const SOURCE: &str = "include required(file(\"./packs/names.conf\"))\nlabel = ${supply}\n";

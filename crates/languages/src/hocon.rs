@@ -1,11 +1,13 @@
 //! Локальный анализ HOCON без чтения include и вычисления подстановок.
 
+mod completion;
 mod grammar;
 mod lexer;
 mod material;
 mod path;
 mod references;
 
+pub use completion::{substitution_literal, substitution_segment_prefix, substitution_trigger};
 pub use material::material_value_context;
 pub use references::{IncludeTarget, ReferenceTarget, resolver};
 

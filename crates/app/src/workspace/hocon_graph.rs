@@ -11,6 +11,7 @@ use super::*;
 use crate::domain::editor_engine::{EditorBuffer, Revision};
 
 pub(crate) type HoconVersions = BTreeMap<PathBuf, HoconDependencyVersion>;
+pub(crate) type HoconOverlays = BTreeMap<PathBuf, (HoconDependencyVersion, TextSource)>;
 
 /// Подтверждённые в одном фоновом проходе обратные ссылки. Диапазоны
 /// задаются в координатах нормализованных снимков документов.

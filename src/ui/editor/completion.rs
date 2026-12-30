@@ -27,6 +27,8 @@ pub(in crate::ui) struct CompletionUi {
     requested: Option<CompletionTarget>,
     popup: Option<Popup>,
     sort_by_name: bool,
+    automatic: bool,
+    queued_automatic: bool,
 }
 
 struct Popup {
@@ -219,6 +221,8 @@ impl CompletionUi {
     pub(in crate::ui) fn close(&mut self) {
         self.requested = None;
         self.popup = None;
+        self.automatic = false;
+        self.queued_automatic = false;
     }
 
     pub(super) fn anchor_start(&self, owner: Id) -> Option<usize> {
@@ -231,7 +235,13 @@ impl CompletionUi {
     }
 
     pub(super) fn bounds(&self, owner: Id) -> [Option<Rect>; 2] {
-        if self.anchor_start(owner).is_none() {
+        if self.anchor_start(owner).is_none()
+            || self.automatic
+                && self
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.matches.is_empty())
+        {
             return [None, None];
         }
         self.popup
@@ -316,10 +326,46 @@ impl Studio {
         self.completion.requested = Some(target);
     }
 
+    /// Новый lookup запрашиваем только после принятого ввода HOCON. Если
+    /// предыдущий запрос ещё работает, его результат не публикуется для
+    /// другой ревизии; хранится только один актуальный адресат.
+    pub(in crate::ui) fn automatic_completion_after_edit(&mut self) {
+        if self.completion.popup.is_some() {
+            return;
+        }
+        if self.project_io.completion_pending() {
+            let Some(target) = self.presentation.automatic_completion_target() else {
+                return;
+            };
+            self.completion.requested = Some(target);
+            self.completion.automatic = true;
+            self.completion.queued_automatic = true;
+        } else if let Some(request) = self.presentation.automatic_completion_request() {
+            self.completion.requested = Some(request.target.clone());
+            self.completion.automatic = true;
+            self.completion.queued_automatic = false;
+            self.project_io
+                .submit_key_completion(&self.io_host, request);
+        }
+    }
+
     pub(in crate::ui) fn poll_completion(&mut self, ctx: &Context) {
         let Some((target, outcome)) = self.project_io.take_key_completion() else {
             return;
         };
+        if std::mem::take(&mut self.completion.queued_automatic) {
+            if self
+                .completion
+                .requested
+                .as_ref()
+                .is_some_and(|target| self.presentation.completion_current(target))
+            {
+                self.automatic_completion_after_edit();
+            } else {
+                self.completion.close();
+            }
+            return;
+        }
         if self.completion.requested.as_ref() != Some(&target)
             || !self.presentation.completion_current(&target)
         {
@@ -350,6 +396,11 @@ impl Studio {
             }
             CompletionOutcome::Ready(items) => {
                 let mut popup = Popup::new(items);
+                if self.completion.automatic {
+                    // При любом префиксе сохраняем тот же локальный список
+                    // до выхода из сегмента; ноль совпадений ничего не рисует.
+                    popup.empty_hint = false;
+                }
                 popup.sort_by_name = self.completion.sort_by_name;
                 if popup.sort_by_name {
                     popup.refilter();
@@ -424,7 +475,16 @@ impl Studio {
         }
         let bindings = keymap::active(ctx);
         let trigger = ctx.input_mut(|input| bindings.consume(ActionId::Complete, input));
-        if trigger && self.completion.popup.is_none() && !self.project_io.completion_pending() {
+        if trigger
+            && (self.completion.popup.is_none()
+                || self.completion.automatic
+                    && self
+                        .completion
+                        .popup
+                        .as_ref()
+                        .is_some_and(|popup| popup.matches.is_empty()))
+            && !self.project_io.completion_pending()
+        {
             self.completion.close();
             if let Some(request) = self
                 .presentation
@@ -440,11 +500,9 @@ impl Studio {
     fn handle_lookup_keys(&mut self, ctx: &Context) {
         let mut clicked_candidate = None;
         while self.completion.requested.is_some() {
-            let list_open = self
-                .completion
-                .popup
-                .as_ref()
-                .is_some_and(|popup| !popup.empty_hint);
+            let list_open = self.completion.popup.as_ref().is_some_and(|popup| {
+                !popup.empty_hint && !(self.completion.automatic && popup.matches.is_empty())
+            });
             let options_open = self
                 .completion
                 .popup

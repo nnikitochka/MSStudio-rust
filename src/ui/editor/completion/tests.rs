@@ -694,3 +694,80 @@ fn lookup_navigation_preserves_viewport_and_wraps_with_two_row_padding() {
     popup.navigate(Navigation::Down);
     assert_eq!((popup.selected, popup.scroll_to), (0, Some(0.)));
 }
+
+#[test]
+fn hocon_automatic_lookup_keeps_latest_revision_and_recovers_hidden_prefix_without_io() {
+    let source = "alpha=1\nserver { port=2 }\nref=${}\n";
+    let mut fixture = EditingFixture::for_file("root.conf", source);
+    fixture.state.dispatch(Action::SetCaret(fixture.file, 3, 7));
+    let ctx = Context::default();
+    let mut studio = Studio::with_state(
+        &ctx,
+        Localization::russian(),
+        false,
+        false,
+        false,
+        fixture.state,
+        ProjectIo::new(Ok(fixture.repo.clone())),
+    );
+    let frame = |studio: &mut Studio, events| {
+        ctx.run_headless_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180., 760.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| studio.workbench(ui),
+        )
+        .drop_without_applying_deltas();
+    };
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..4 {
+        frame(&mut studio, vec![]);
+    }
+    frame(&mut studio, vec![Event::Text("s".into())]);
+    assert!(studio.project_io.completion_pending());
+    // Не выдаём результат прошлого запроса до второго ввода; даже если
+    // работник успел закончиться, UI ещё не получил его из канала.
+    frame(&mut studio, vec![Event::Text("e".into())]);
+    assert!(studio.completion.queued_automatic);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while studio.completion.popup.is_none() {
+        studio.poll_completion(&ctx);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lookup нового префикса не опубликован"
+        );
+        std::thread::yield_now();
+    }
+    frame(&mut studio, vec![]);
+    let popup = studio.completion.popup.as_ref().unwrap();
+    assert_eq!(popup.items.prefix, "se");
+    assert_eq!(popup.matches.len(), 1);
+    assert_eq!(popup.items.candidates[popup.matches[0]].name, "server");
+    assert!(popup.rect.is_some());
+    frame(&mut studio, vec![Event::Text("z".into())]);
+    let popup = studio.completion.popup.as_ref().unwrap();
+    assert_eq!(popup.items.prefix, "sez");
+    assert!(popup.matches.is_empty() && popup.rect.is_none());
+    assert!(!studio.project_io.completion_pending());
+    frame(&mut studio, vec![key(Key::Backspace)]);
+    let popup = studio.completion.popup.as_ref().unwrap();
+    assert_eq!(popup.items.prefix, "se");
+    assert_eq!(popup.matches.len(), 1);
+    assert!(popup.rect.is_some());
+    assert!(!studio.project_io.completion_pending());
+    frame(&mut studio, vec![key(Key::Escape)]);
+    frame(&mut studio, vec![]);
+    assert!(studio.completion.popup.is_none());
+    assert!(studio.completion.requested.is_none());
+}
