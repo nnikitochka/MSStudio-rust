@@ -209,6 +209,16 @@ impl Layer {
         if tile_w == 0 || tile_h == 0 || updates.is_empty() {
             return false;
         }
+        // Обновление атомарно: при несогласованных метриках не отправляем
+        // частичную текстуру, а оставляем предыдущий корректный кадр.
+        if updates.iter().any(|&(slot, bucket, index)| {
+            slot >= self.metrics.len()
+                || samples
+                    .sprite(bucket, index)
+                    .is_some_and(|s| !ink.atlas.fits(ink.catalog.bucket_extent(bucket), s))
+        }) {
+            return false;
+        }
         let texture = self.texture.as_mut().expect("атлас уже загружен");
         let mut changed = false;
         while let Some(&(first, _, _)) = updates.first() {

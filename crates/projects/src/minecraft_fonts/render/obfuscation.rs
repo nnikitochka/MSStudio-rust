@@ -123,6 +123,9 @@ impl InkAtlas {
         self.tile
     }
 
+    pub fn fits(&self, extent: [usize; 2], s: ObfuscationSprite<'_>) -> bool {
+        s.width <= extent[0].min(self.tile[0]) && s.height <= extent[1].min(self.tile[1])
+    }
     /// Преобразуем только выбранный компактный спрайт, не распаковывая всю строку.
     pub fn write(
         &self,
@@ -132,6 +135,8 @@ impl InkAtlas {
         extent: [usize; 2],
         sprite: Option<ObfuscationSprite<'_>>,
     ) -> InkMetrics {
+        let extent = [extent[0].min(self.tile[0]), extent[1].min(self.tile[1])];
+        let sprite = sprite.filter(|&s| self.fits(extent, s));
         let metrics = sprite.map_or_else(
             || InkMetrics {
                 width: extent[0].min(10) as u8,
@@ -148,6 +153,20 @@ impl InkAtlas {
         );
         let w = usize::from(metrics.width);
         let h = usize::from(metrics.height);
+        if w == 0 || h == 0 {
+            return metrics;
+        }
+        let Some(right) = at[0].checked_add(w).filter(|right| *right <= stride) else {
+            return InkMetrics::default();
+        };
+        let end = at[1]
+            .checked_add(h - 1)
+            .and_then(|row| row.checked_mul(stride))
+            .and_then(|start| start.checked_add(right))
+            .and_then(|n| n.checked_mul(4));
+        if !end.is_some_and(|end| end <= image.len()) {
+            return InkMetrics::default();
+        }
         for y in 0..h {
             let offset = ((at[1] + y) * stride + at[0]) * 4;
             let row = &mut image[offset..offset + w * 4];

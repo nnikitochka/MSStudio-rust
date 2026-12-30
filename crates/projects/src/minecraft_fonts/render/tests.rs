@@ -377,3 +377,23 @@ fn unavailable_replacement_catalog_does_not_expose_mask_or_lose_normal_font() {
     assert_eq!(ink.cells.len(), 1);
     assert_eq!(ink.catalog.bucket_len(ink.cells[0].bucket), 0);
 }
+
+#[test]
+fn atlas_writer_preserves_neighbouring_ink_and_rejects_small_target() {
+    let font = bundle(vec![bitmap()]);
+    let style = parse("&kЖ", FormatPolicy::LOGS);
+    let render = rasterize_preview(&font, &style, [255; 3]).unwrap();
+    let ink = render.obfuscation.as_ref().unwrap();
+    let c = ink.cells[0];
+    let sample = ink.catalog.sample(&[(c.bucket, 0)], 2048).unwrap();
+    let sprite = sample.sprite(c.bucket, 0).unwrap();
+    assert!(ink.atlas.fits(ink.catalog.bucket_extent(c.bucket), sprite));
+    assert!(!ink.atlas.fits([0, 0], sprite));
+    let mut buffer = [207u8; 32];
+    assert_eq!(
+        ink.atlas
+            .write(&mut buffer, 1, [0, 0], [4, 16], Some(sprite)),
+        InkMetrics::default()
+    );
+    assert_eq!(buffer, [207u8; 32]);
+}
