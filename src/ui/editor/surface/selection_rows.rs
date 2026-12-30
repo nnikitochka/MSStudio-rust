@@ -252,26 +252,36 @@ next = true"#
 
         // Даже на дробном масштабе шов обычной и проецируемой строк
         // делит одну непрерывную непрозрачную полосу.
-        let at_y = |i: usize, y: f32| {
-            meshes[i]
-                .vertices
+        let scale = 1.25;
+        let snap = |y: f32| (y * scale).round() / scale;
+        let seam = snap(placed[1].top());
+        let y0 = seam - 0.5 / scale;
+        let y1 = seam + 0.5 / scale;
+        let opaque_bounds = |i: usize, y: f32| {
+            let (quads, tail) = meshes[i].vertices.as_chunks::<4>();
+            assert!(tail.is_empty());
+            quads
                 .iter()
-                .filter(|v| v.pos.y == y && v.color == Color32::BLUE)
-                .map(|v| v.pos.x)
-                .collect::<Vec<_>>()
+                .filter_map(|quad| {
+                    let r = quad.iter().fold(Rect::NOTHING, |mut out, v| {
+                        out.extend_with(v.pos);
+                        out
+                    });
+                    (quad[0].color == Color32::BLUE && r.y_range().contains(y)).then_some(r)
+                })
+                .reduce(Rect::union)
+                .expect("непрозрачная полоса")
         };
-        let above = at_y(0, placed[1].top());
-        let below = at_y(1, placed[1].top());
-        assert_eq!(above.len(), 2);
-        assert_eq!(below.len(), 2);
-        assert_eq!(above[0], below[0]);
-        assert!(above[1].min(below[1]) > above[0]);
+        let above = opaque_bounds(0, y0);
+        let below = opaque_bounds(1, y1);
+        assert_eq!(above.left(), below.left());
+        assert!(above.right().min(below.right()) > above.left());
 
         // Виртуальная подсказка между вторым и третьим рядами не
         // становится выделенной строкой, даже когда выбор продолжается.
-        assert_eq!(meshes[1].calc_bounds().bottom(), placed[1].bottom());
-        assert_eq!(meshes[2].calc_bounds().top(), placed[2].top());
-        assert!(at_y(1, placed[1].bottom())[0] > below[0]);
+        assert_eq!(meshes[1].calc_bounds().bottom(), snap(placed[1].bottom()));
+        assert_eq!(meshes[2].calc_bounds().top(), snap(placed[2].top()));
+        assert!(opaque_bounds(1, snap(placed[1].bottom()) - 0.5 / scale).left() > below.left());
         output.drop_without_applying_deltas();
     }
 
