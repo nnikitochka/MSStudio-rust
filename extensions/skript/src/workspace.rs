@@ -9,26 +9,29 @@ use crate::{
 };
 use msstudio_extensions::language as wire;
 
-pub(crate) fn policy(profile: &Profile) -> wire::FunctionPolicy {
-    let Some((major, minor)) = profile.version().and_then(|v| {
-        let mut parts = v.split(['.', '-', '+']);
-        Some((
-            parts.next()?.parse::<u16>().ok()?,
-            parts.next()?.parse::<u16>().ok()?,
-        ))
-    }) else {
-        return wire::FunctionPolicy::default();
-    };
-    wire::FunctionPolicy {
+fn known_policy(profile: &Profile) -> Option<wire::FunctionPolicy> {
+    let (major, remainder) = profile.version()?.split_once('.')?;
+    let major = major.parse::<u16>().ok()?;
+    let minor = remainder
+        .split(['.', '-', '+'])
+        .next()?
+        .parse::<u16>()
+        .ok()?;
+    Some(wire::FunctionPolicy {
         local: (major, minor) >= (2, 7),
         overloads: (major, minor) >= (2, 12),
-    }
+    })
+}
+
+pub(crate) fn policy(profile: &Profile) -> wire::FunctionPolicy {
+    known_policy(profile).unwrap_or_default()
 }
 
 pub fn document_symbols(source: &str, profile: &Profile) -> wire::DocumentSymbols {
     let doc = Document::for_profile(source, profile);
+    let known = known_policy(profile);
     let mut facts = wire::DocumentSymbols {
-        policy: policy(profile),
+        policy: known.unwrap_or_default(),
         declarations_complete: !doc.limited && !doc.uncertain_block_comments,
         complete: !doc.limited && !doc.uncertain_block_comments && doc.diagnostics.is_empty(),
         ..Default::default()
@@ -38,7 +41,12 @@ pub fn document_symbols(source: &str, profile: &Profile) -> wire::DocumentSymbol
         let root = row.parent.is_none() && line.indent.is_empty();
         let header = root && function_head(source, line, facts.policy.local).is_some();
         let dynamic_root = root && line.first().is_some_and(|t| t.kind == TokenKind::Option);
-        if dynamic_root || header && (!row.structural || row.continuation) {
+        // Неподтверждённая версия не означает старую: возможно, декларация
+        // local затеняет одноимённую глобальную функцию. Не объявляем её
+        // доступной или недоступной до уточнения версии.
+        let uncertain_local =
+            root && known.is_none() && function_head(source, line, true) == Some(1);
+        if dynamic_root || uncertain_local || header && (!row.structural || row.continuation) {
             facts.declarations_complete = false;
             facts.complete = false;
         }
@@ -455,6 +463,41 @@ mod tests {
             resolve_function(&a.calls[0], &defs[..1], "C", a.policy),
             None
         );
+    }
+
+    #[test]
+    fn unknown_version_does_not_invent_global_target_when_local_may_exist() {
+        let source = "local function pick():\n  stop\non join:\n  pick()";
+        let global = "function pick():\n  stop";
+        for version in ["", "unknown", "custom-build", "2-6"] {
+            let facts = indexed(source, version);
+            let other = indexed(global, version);
+            assert!(facts.declarations.is_empty());
+            assert!(!facts.complete);
+            assert!(!facts.declarations_complete);
+            assert_eq!(facts.calls.len(), 1);
+            assert!(other.declarations_complete);
+            // Без неподтверждённой локальной декларации обычная глобальная
+            // ссылка остаётся разрешимой и в проекте с неизвестной версией.
+            let ordinary = indexed("on join:\n  pick()", version);
+            assert!(ordinary.declarations_complete);
+            let defs = [("global", &other.declarations[0])];
+            assert_eq!(
+                resolve_function(&ordinary.calls[0], &defs, "caller", ordinary.policy),
+                Some(0)
+            );
+            let duplicates = [("A", &other.declarations[0]), ("B", &other.declarations[0])];
+            assert_eq!(
+                resolve_function(&ordinary.calls[0], &duplicates, "caller", ordinary.policy),
+                None
+            );
+        }
+        // В установленной версии до 2.7 local действительно не поддержан.
+        assert!(indexed(source, "2.6.4").declarations_complete);
+        // В подтверждённой современной версии локальная цель доступна только здесь.
+        let local = indexed(source, "2.8.3");
+        assert!(local.declarations_complete);
+        assert!(local.declarations[0].local);
     }
 
     #[test]
