@@ -36,6 +36,7 @@ impl HoconChanges {
         const MAX_HINTS: usize = 128;
         let indexed = |p: &std::path::Path| {
             crate::project_files::FileKind::from_path(p) == crate::project_files::FileKind::Hocon
+                || super::document_index::is_enabled_skript(p)
         };
         match self {
             Self::None => *self = Self::Paths(vec![path]),
@@ -126,6 +127,7 @@ impl DirectoryWatcher {
         Err(std::io::ErrorKind::Unsupported.into())
     }
     pub fn set_hocon_inputs(&self, _enabled: bool) {}
+    pub fn enable_script_inputs(&mut self) {}
     pub fn sync(&mut self, _scope: Option<WatchScope>) {}
     pub fn take(&self) -> Option<WatchEvent> {
         None

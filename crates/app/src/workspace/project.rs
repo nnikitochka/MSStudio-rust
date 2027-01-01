@@ -16,6 +16,7 @@ struct TreeIndex {
     files: HashMap<ProjectFileId, FileId>,
     folders: HashMap<ProjectFileId, FolderId>,
     hocon: Vec<FileId>,
+    scripts: Vec<FileId>,
 }
 
 impl Workspace {
@@ -804,6 +805,7 @@ impl Workspace {
             name: root.name().into(),
             nodes: Vec::new(),
             hocon: Default::default(),
+            scripts: None,
             configuration_files: [None; crate::configuration::ConfigurationFile::ALL.len()],
             health: RootHealth::Pending,
             binding: root.binding(),
@@ -866,6 +868,7 @@ impl Workspace {
             name: root.name().into(),
             nodes: children,
             hocon,
+            scripts: language_inventory::from_files(index.scripts),
             configuration_files,
             health: if partial && health == RootHealth::Ready {
                 RootHealth::Partial
@@ -1071,10 +1074,12 @@ impl Workspace {
             files: files_by_source,
             folders: folders_by_source,
             hocon: Vec::new(),
+            scripts: Vec::new(),
         };
         let nodes = self.convert_nodes(root_id, entries, &[root_name], partial, &mut index);
         if let Some(tree) = self.server_trees.iter_mut().find(|tree| tree.id == root_id) {
             self.hocon_index_pending |= tree.hocon.set(index.hocon);
+            language_inventory::replace(&mut tree.scripts, index.scripts);
         }
         let unavailable: HashSet<_> = index.files.into_values().collect();
         for &id in &unavailable {
@@ -1231,6 +1236,12 @@ impl Workspace {
                             .unwrap_or_else(|| FileId::Live(self.allocate_id()));
                         if *disk_kind == DiskKind::Hocon {
                             index.hocon.push(id);
+                        } else if crate::domain::projects::document_index::is_enabled_skript(
+                            node.relative_path(),
+                        ) && crate::extensions::languages::matching(node.relative_path())
+                            .is_some_and(|provider| provider.supports_workspace())
+                        {
+                            index.scripts.push(id);
                         }
                         self.retained_files.remove(&id);
                         let (kind, language) = if self.nbts.contains_key(&id) {

@@ -480,3 +480,41 @@ fn json_burst_invalidates_graph_without_reindexing_all_hocon_files() {
         HoconChanges::GraphRescan(vec!["changed.conf".into()])
     );
 }
+
+#[test]
+fn enabled_script_write_is_incremental_and_does_not_reload_the_tree() {
+    use super::HoconChanges;
+    let area = crate::projects::tests::TestArea::new();
+    let repo = area.repo();
+    let root = area.dir("script-watch");
+    let relative = std::path::PathBuf::from("plugins/Skript/scripts/nested/Active.SK");
+    let disabled = relative.with_file_name("-disabled.sk");
+    std::fs::create_dir_all(root.join(relative.parent().unwrap())).unwrap();
+    std::fs::write(root.join(&relative), "one").unwrap();
+    std::fs::write(root.join(&disabled), "old").unwrap();
+    let project = repo.create("Script watch").unwrap();
+    let project = repo.add_root(&project.id(), "Game", &root).unwrap();
+    let (wake, events) = std::sync::mpsc::channel();
+    let mut watch = DirectoryWatcher::new(WatchDirectory::Build, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    watch.enable_script_inputs();
+    watch.sync(Some(WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    }));
+    let take = || {
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        watch.take().unwrap()
+    };
+    assert!(take().available);
+    std::fs::write(root.join(disabled), "ignored").unwrap();
+    std::fs::write(root.join(&relative), "two").unwrap();
+    let event = take();
+    assert!(
+        event.available && event.hocon_only && !event.artifacts,
+        "{event:?}"
+    );
+    assert_eq!(event.hocon, HoconChanges::Paths(vec![relative]));
+}

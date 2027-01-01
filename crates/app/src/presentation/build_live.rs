@@ -118,15 +118,34 @@ impl Presentation {
         let file = self.workspace.active_file()?;
         let source = self.workspace.file(file)?.source.as_ref()?;
         let root = source.root_id();
-        let needed = self.workspace.hocon_include_watch(file).unwrap_or_else(|| {
-            self.build_live
-                .scope
-                .as_ref()
-                .is_some_and(|(epoch, scope)| {
-                    *epoch == self.workspace.epoch() && scope.binding.id() == root
-                })
-        });
+        let skript =
+            crate::domain::projects::document_index::is_enabled_skript(source.relative_path())
+                && crate::extensions::languages::matching(source.relative_path())
+                    .is_some_and(|p| p.supports_workspace());
+        let needed = skript
+            || self.workspace.hocon_include_watch(file).unwrap_or_else(|| {
+                self.build_live
+                    .scope
+                    .as_ref()
+                    .is_some_and(|(epoch, scope)| {
+                        *epoch == self.workspace.epoch() && scope.binding.id() == root
+                    })
+            });
         needed.then_some(root)
+    }
+
+    pub(crate) fn script_inputs(&mut self) -> &mut crate::workspace::Workspace {
+        &mut self.workspace
+    }
+
+    pub(crate) fn script_observed(&self, root: ServerRootId) -> bool {
+        self.build_live
+            .scope
+            .as_ref()
+            .is_some_and(|(epoch, scope)| {
+                *epoch == self.workspace.epoch() && scope.binding.id() == root
+            })
+            && self.build_live.available != Some(false)
     }
 
     pub(crate) fn watches_hocon_inputs(&self) -> bool {
@@ -193,11 +212,20 @@ impl Presentation {
                 .workspace
                 .hocon_inventory_revision(event.scope.binding.id());
             self.workspace.hocon_cache_watch(&event.scope, &event.hocon);
-            if let HoconChanges::Paths(paths) = &event.hocon {
-                self.acknowledge_hocon_owner_watch(&event.scope, paths, previous);
-            }
             match &event.hocon {
-                HoconChanges::Paths(paths) => self.hocon_files_changed(&event.scope, Some(paths)),
+                HoconChanges::Paths(paths) => {
+                    // Один watcher обслуживает оба индекса. Запись соседнего
+                    // скрипта не должна мигать диагностикой открытого HOCON.
+                    let hocon: Vec<_> = paths
+                        .iter()
+                        .filter(|p| !crate::domain::projects::document_index::is_enabled_skript(p))
+                        .cloned()
+                        .collect();
+                    if !hocon.is_empty() {
+                        self.acknowledge_hocon_owner_watch(&event.scope, &hocon, previous);
+                        self.hocon_files_changed(&event.scope, Some(&hocon));
+                    }
+                }
                 HoconChanges::Rescan | HoconChanges::GraphRescan(_) => {
                     self.hocon_files_changed(&event.scope, None)
                 }

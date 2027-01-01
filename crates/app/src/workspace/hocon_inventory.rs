@@ -6,12 +6,12 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Default)]
 pub(super) struct Inventory {
-    files: Vec<FileId>,
-    generation: u64,
-    dirty: Option<Changes>,
+    pub(super) files: Vec<FileId>,
+    pub(super) generation: u64,
+    pub(super) dirty: Option<Changes>,
 }
 
-enum Changes {
+pub(super) enum Changes {
     Inventory,
     Paths(BTreeSet<PathBuf>),
 }
@@ -27,19 +27,17 @@ impl Inventory {
         true
     }
 
-    fn watch(&mut self, changes: &HoconChanges) -> bool {
+    pub(super) fn watch(
+        &mut self,
+        changes: &HoconChanges,
+        accepts: impl Fn(&std::path::Path) -> bool,
+    ) -> bool {
         match changes {
             HoconChanges::None => return false,
             HoconChanges::Rescan if self.files.is_empty() => return false,
             HoconChanges::Rescan => self.dirty = Some(Changes::Inventory),
             HoconChanges::Paths(paths) | HoconChanges::GraphRescan(paths) => {
-                let mut filtered = paths
-                    .iter()
-                    .filter(|p| {
-                        crate::domain::project_files::FileKind::from_path(p)
-                            == crate::domain::project_files::FileKind::Hocon
-                    })
-                    .peekable();
+                let mut filtered = paths.iter().filter(|p| accepts(p)).peekable();
                 if filtered.peek().is_none() {
                     return false;
                 }
@@ -103,7 +101,16 @@ impl Workspace {
                 .iter_mut()
                 .find(|tree| tree.binding == scope.binding)
         {
-            self.hocon_index_pending |= root.hocon.watch(changes);
+            self.hocon_index_pending |= root.hocon.watch(changes, |p| {
+                crate::domain::project_files::FileKind::from_path(p)
+                    == crate::domain::project_files::FileKind::Hocon
+            });
+            if let Some(scripts) = &mut root.scripts {
+                scripts.watch(
+                    changes,
+                    crate::domain::projects::document_index::is_enabled_skript,
+                );
+            }
         }
     }
 

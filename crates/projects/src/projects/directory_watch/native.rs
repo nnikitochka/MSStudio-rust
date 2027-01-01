@@ -64,6 +64,7 @@ impl State {
 }
 pub(super) struct Shared {
     hocon_inputs: AtomicBool,
+    script_inputs: AtomicBool,
     state: Mutex<State>,
     signal: SyncSender<()>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -106,6 +107,10 @@ pub(super) struct Signal {
     id: u64,
 }
 impl Signal {
+    pub fn script_inputs(&self) -> bool {
+        self.shared.script_inputs.load(Ordering::Acquire)
+    }
+
     pub fn hocon_inputs(&self) -> bool {
         self.shared.hocon_inputs.load(Ordering::Relaxed)
     }
@@ -202,6 +207,7 @@ impl DirectoryWatcher {
         let (signal, receiver) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared {
             hocon_inputs: AtomicBool::new(false),
+            script_inputs: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             signal,
             wake: Box::new(wake),
@@ -225,6 +231,12 @@ impl DirectoryWatcher {
         let (sender, receiver) = mpsc::channel();
         *self.shared.idle.lock().unwrap() = Some(sender);
         receiver
+    }
+
+    /// Перед первым sync: разрешение observe-каталогов только для установленного
+    /// поколения с поддержкой межфайловых скриптов, а не для любого .sk.
+    pub fn enable_script_inputs(&mut self) {
+        self.shared.script_inputs.store(true, Ordering::Release);
     }
 
     /// Это только фильтр существующих событий, а не новая подписка.

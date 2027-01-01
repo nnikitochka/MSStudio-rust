@@ -2,7 +2,7 @@
 use super::{
     WatchDirectory,
     native::Signal,
-    source::{CLOSE_WRITE, NAMES, Role, Source, hocon_path},
+    source::{CLOSE_WRITE, NAMES, Role, Source, indexed_path},
 };
 use crate::project_files::{file_identity::FileIdentity, safe_open};
 use crate::projects::BUILD_CACHE_DIR;
@@ -138,6 +138,7 @@ impl Structure {
     ) -> io::Result<()> {
         let mut reader = Dir::read_from(dir)?;
         // В корне и plugins уже наблюдаем содержимое для архивов.
+        let scripts = self.source.script_inputs();
         let mut parent_registered =
             relative.as_os_str().is_empty() || relative == Path::new("plugins");
         while let Some(entry) = reader.read() {
@@ -165,7 +166,11 @@ impl Structure {
             };
             if kind == FileType::RegularFile
                 && !parent_registered
-                && hocon_path(Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())))
+                && indexed_path(
+                    relative,
+                    Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())),
+                    scripts,
+                )
             {
                 if self.aliases.count + self.hocon_parents.len() >= MAX_STRUCTURE_WATCHES {
                     return Err(io::ErrorKind::FileTooLarge.into());

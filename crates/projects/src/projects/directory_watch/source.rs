@@ -236,6 +236,7 @@ struct Registration {
 #[derive(Default)]
 struct Registry {
     hocon_inputs: bool,
+    script_inputs: bool,
     records: Vec<Registration>,
     by_path: HashMap<PathBuf, usize>,
     known_directories: HashSet<Arc<PathBuf>>,
@@ -303,7 +304,7 @@ impl Registry {
         {
             return;
         }
-        if !definitely_folder(kind) && hocon_path(relative) {
+        if !definitely_folder(kind) && indexed_path(base, relative, self.script_inputs) {
             changes.add(base.join(relative));
             #[cfg(target_os = "linux")]
             if matches!(registration.role, Role::Nested) && namespace(kind) {
@@ -413,9 +414,14 @@ impl Registry {
     }
 }
 
-pub(super) fn hocon_path(path: &Path) -> bool {
+pub(super) fn indexed_path(base: &Path, path: &Path, scripts: bool) -> bool {
     use crate::project_files::FileKind;
     FileKind::from_path(path) == FileKind::Hocon
+        || scripts
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sk"))
+            && crate::projects::document_index::is_enabled_skript(&base.join(path))
 }
 
 pub(super) struct Source {
@@ -425,7 +431,10 @@ pub(super) struct Source {
 }
 impl Source {
     pub fn new(signal: Signal, mask: EventKindMask) -> io::Result<Self> {
-        let registry = Arc::new(Mutex::new(Registry::default()));
+        let registry = Arc::new(Mutex::new(Registry {
+            script_inputs: signal.script_inputs(),
+            ..Registry::default()
+        }));
         let callbacks = registry.clone();
         let callback_signal = signal.clone();
         let config = Config::default()
@@ -466,6 +475,10 @@ impl Source {
             .unwrap()
             .hocon_parents
             .insert(relative.to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    pub fn script_inputs(&self) -> bool {
+        self.signal.script_inputs()
     }
     #[cfg(target_os = "linux")]
     pub fn current(&self) -> bool {
