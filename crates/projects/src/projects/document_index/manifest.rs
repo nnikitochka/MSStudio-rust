@@ -93,12 +93,14 @@ impl Bucket {
         root: &Path,
         paths: &[(Key, &Path)],
         cancel: &impl Fn() -> bool,
+        cache: super::FactCache,
     ) -> io::Result<bool> {
         let mut hash = Fingerprint::new();
         for (key, path) in paths {
             super::cancelled(cancel)?;
-            let Ok(stamp) =
-                safe_open::open_regular_file(root, path).and_then(|f| FileStamp::for_file(&f))
+            let Ok(stamp) = cache
+                .open_document(root, path)
+                .and_then(|f| FileStamp::for_file(&f))
             else {
                 return Ok(false);
             };

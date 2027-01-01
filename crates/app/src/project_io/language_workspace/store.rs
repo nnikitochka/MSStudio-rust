@@ -149,17 +149,49 @@ impl Store {
                     }
                 }
             };
-            let stats = if let Some(complete) = changes.inventory {
+            // Невидимые файлы не делают каталог неполным. Проверка DOS-бита
+            // производится только здесь (первый инвентарь/дельта), не на вводе.
+            let mut eligible = Vec::new();
+            if let Some(complete) = changes.inventory {
                 self.inventory_complete = complete;
                 self.disk.clear();
                 self.unknown.clear();
-                self.cache
-                    .refresh_paths(root, &changes.paths, complete, &mut parse, cancelled)
             } else {
                 for path in &changes.paths {
                     self.disk.remove(path.as_path());
                     self.unknown.remove(path.as_path());
                 }
+            }
+            if cfg!(windows) {
+                for path in &changes.paths {
+                    if cancelled() {
+                        return Err(gone());
+                    }
+                    match crate::domain::projects::document_index::skript_disk_visible(root, path) {
+                        Ok(true) => eligible.push(path.clone()),
+                        Ok(false) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            if self.unknown.len() < MAX_FILES {
+                                self.unknown.insert(Arc::from(path.as_path()));
+                            } else {
+                                self.inventory_complete = false;
+                            }
+                        }
+                    }
+                }
+            }
+            let eligible = if cfg!(windows) {
+                eligible.as_slice()
+            } else {
+                changes.paths.as_slice()
+            };
+            let stats = if let Some(complete) = changes.inventory {
+                // На полном инвентаре удаляем старые записи скрытых скриптов.
+                self.cache
+                    .refresh_paths(root, eligible, complete, &mut parse, cancelled)
+            } else {
+                // Дельта разрешает кэшу удалить запись, если скрипт стал скрытым.
                 self.cache
                     .update_paths(root, &changes.paths, &mut parse, cancelled)
             }
@@ -172,7 +204,7 @@ impl Store {
                 retained.add(entry.cost);
             }
             self.cache
-                .visit_loaded(root, &changes.paths, |path, record: Option<Record>| {
+                .visit_loaded(root, eligible, |path, record: Option<Record>| {
                     if cancelled() {
                         return false;
                     }
@@ -222,6 +254,12 @@ impl Store {
         for (path, pin, text) in entries {
             if cancelled() {
                 return Err(gone());
+            }
+            if cfg!(windows) && !self.disk.contains_key(&path) {
+                // Атрибут живого файла доказан только актуальной записью DOS-
+                // видимости из фонового инвентаря. Скрытый/исчезнувший файл,
+                // даже открытый и изменённый, не экспортирует свои функции.
+                continue;
             }
             // Никакое сохранённое определение не остаётся под непроверенным
             // или слишком большим открытым документом.

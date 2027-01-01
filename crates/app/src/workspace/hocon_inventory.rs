@@ -106,10 +106,7 @@ impl Workspace {
                     == crate::domain::project_files::FileKind::Hocon
             });
             if let Some(scripts) = &mut root.scripts {
-                scripts.watch(
-                    changes,
-                    crate::domain::projects::document_index::is_enabled_skript,
-                );
+                crate::workspace::language_inventory::watch(scripts, changes, &self.files);
             }
         }
     }

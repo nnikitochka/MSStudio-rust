@@ -218,7 +218,18 @@ impl Presentation {
                     // скрипта не должна мигать диагностикой открытого HOCON.
                     let hocon: Vec<_> = paths
                         .iter()
-                        .filter(|p| !crate::domain::projects::document_index::is_enabled_skript(p))
+                        .filter(|p| {
+                            use crate::domain::{
+                                project_files::FileKind as DiskKind, projects::document_index,
+                            };
+                            !document_index::is_enabled_skript(p)
+                                && (!cfg!(windows)
+                                    || !document_index::is_skript_tree_hint(p)
+                                    || matches!(
+                                        DiskKind::from_path(p),
+                                        DiskKind::Hocon | DiskKind::Json | DiskKind::Properties
+                                    ))
+                        })
                         .cloned()
                         .collect();
                     if !hocon.is_empty() {

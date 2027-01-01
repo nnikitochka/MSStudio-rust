@@ -37,6 +37,7 @@ impl HoconChanges {
         let indexed = |p: &std::path::Path| {
             crate::project_files::FileKind::from_path(p) == crate::project_files::FileKind::Hocon
                 || super::document_index::is_enabled_skript(p)
+                || cfg!(windows) && super::document_index::is_skript_tree_hint(p)
         };
         match self {
             Self::None => *self = Self::Paths(vec![path]),

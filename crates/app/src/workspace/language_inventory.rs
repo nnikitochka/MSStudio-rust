@@ -28,6 +28,50 @@ pub(super) fn replace(current: &mut Option<Box<Inventory>>, files: Vec<FileId>) 
     }
 }
 
+pub(super) fn watch(
+    scripts: &mut Inventory,
+    changes: &crate::domain::projects::HoconChanges,
+    files: &HashMap<FileId, FileMetadata>,
+) {
+    #[cfg(windows)]
+    use crate::domain::projects::HoconChanges;
+    #[cfg(windows)]
+    if let HoconChanges::Paths(paths) | HoconChanges::GraphRescan(paths) = changes {
+        // Modify::Any в Notify не отличает изменение атрибутов директории
+        // от записи в обычный файл. Разворачиваем лишь известные потомки;
+        // соседний служебный файл не меняет поколение индекса.
+        let mut expanded = Vec::new();
+        for id in scripts.files.iter().take(MAX_FILES) {
+            let Some(file) = files
+                .get(id)
+                .and_then(|f| f.source.as_ref())
+                .map(|s| s.relative_path())
+            else {
+                continue;
+            };
+            if paths.iter().any(|prefix| {
+                let mut file_parts = file.iter();
+                prefix.iter().all(|part| {
+                    file_parts
+                        .next()
+                        .is_some_and(|p| crate::domain::projects::same_entry_name(p, part))
+                })
+            }) {
+                if expanded.len() == 512 {
+                    scripts.watch(&HoconChanges::Rescan, is_enabled_skript);
+                    return;
+                }
+                expanded.push(file.to_owned());
+            }
+        }
+        scripts.watch(&HoconChanges::Paths(expanded), is_enabled_skript);
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = files;
+    scripts.watch(changes, is_enabled_skript);
+}
+
 pub(crate) struct DiskChanges {
     pub paths: Vec<PathBuf>,
     /// Some: пересверить инвентарь; true: допустима очистка отсутствующих.

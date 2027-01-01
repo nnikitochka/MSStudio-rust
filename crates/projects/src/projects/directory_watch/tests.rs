@@ -518,3 +518,52 @@ fn enabled_script_write_is_incremental_and_does_not_reload_the_tree() {
     );
     assert_eq!(event.hocon, HoconChanges::Paths(vec![relative]));
 }
+
+#[cfg(windows)]
+#[test]
+fn hidden_script_directory_attribute_event_is_a_scoped_prefix_hint() {
+    use super::HoconChanges;
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    let area = crate::projects::tests::TestArea::new();
+    let repo = area.repo();
+    let root = area.dir("skript_hidden_watch");
+    let prefix = std::path::PathBuf::from("plugins/Skript/scripts/Group");
+    let folder = root.join(&prefix);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("test.sk"), "test").unwrap();
+    let project = repo.create("Script visibility").unwrap();
+    let project = repo.add_root(&project.id(), "Game", &root).unwrap();
+    let (wake, events) = std::sync::mpsc::channel();
+    let mut watch = DirectoryWatcher::new(WatchDirectory::Build, move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    watch.enable_script_inputs();
+    watch.sync(Some(WatchScope {
+        project: project.id(),
+        binding: project.roots()[0].binding(),
+    }));
+    let take = || {
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        watch.take().unwrap()
+    };
+    assert!(take().available);
+    let attrs = std::fs::metadata(&folder).unwrap().file_attributes();
+    let filename: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: filename is the synthetic directory, NUL-terminated and live.
+    assert_ne!(
+        unsafe { SetFileAttributesW(filename.as_ptr(), attrs | FILE_ATTRIBUTE_HIDDEN) },
+        0
+    );
+    let event = take();
+    assert!(
+        event.available && event.hocon_only && !event.artifacts,
+        "{event:?}"
+    );
+    let HoconChanges::Paths(paths) = event.hocon else {
+        panic!("expected a scoped attribute hint")
+    };
+    assert!(paths.iter().any(|path| path == &prefix));
+    assert_ne!(unsafe { SetFileAttributesW(filename.as_ptr(), attrs) }, 0);
+}

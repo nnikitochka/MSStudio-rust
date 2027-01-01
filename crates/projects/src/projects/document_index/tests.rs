@@ -10,6 +10,10 @@ fn workspace_is_not_the_entire_build_or_all_sk_files() {
     ] {
         assert!(is_enabled_skript(Path::new(p)), "{p}");
     }
+    assert_eq!(
+        is_enabled_skript(Path::new("plugins/Skript/scripts/.ordinary.sk")),
+        cfg!(windows),
+    );
     for p in [
         "foo.sk",
         "plugins/Skript/config.sk",
@@ -111,4 +115,83 @@ fn reuses_only_matching_provider_profile_file_and_retries_provider_failure() {
             .removed,
         1
     );
+}
+
+#[cfg(windows)]
+fn set_hidden(path: &Path, hidden: bool) {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    let filename: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut attrs = fs::metadata(path).unwrap().file_attributes();
+    if hidden {
+        attrs |= FILE_ATTRIBUTE_HIDDEN;
+    } else {
+        attrs &= !FILE_ATTRIBUTE_HIDDEN;
+    }
+    // SAFETY: the UTF-16 pathname remains live and NUL-terminated; edits the
+    // attribute of a unique synthetic fixture, not a real server.
+    assert_ne!(unsafe { SetFileAttributesW(filename.as_ptr(), attrs) }, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn hiding_script_or_parent_revokes_cached_symbols_and_unhiding_restores_only_that_script() {
+    let area = TestArea::new();
+    let root = area.dir("hidden_scripts");
+    let a = PathBuf::from("plugins/Skript/scripts/.ordinary.sk");
+    let b = PathBuf::from("plugins/Skript/scripts/nested/visible.sk");
+    for path in [&a, &b] {
+        let p = root.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "symbol").unwrap();
+    }
+    let cache = FactCache::for_workspace("signed-fixture", "2.12");
+    let paths = [a.clone(), b.clone()];
+    let parse = |_: &Path, s: &str| Some(s.to_owned());
+    assert_eq!(
+        cache
+            .refresh_paths(&root, &paths, true, parse, || false)
+            .unwrap()
+            .parsed,
+        2
+    );
+    set_hidden(&root.join(&a), true);
+    set_hidden(&root.join(b.parent().unwrap()), true);
+    for path in &paths {
+        assert!(!skript_disk_visible(&root, path).unwrap());
+        assert_eq!(cache.load::<String>(&root, path).unwrap(), None);
+    }
+    cache
+        .visit_loaded::<String>(&root, &paths, |_, record| {
+            assert!(record.is_none());
+            true
+        })
+        .unwrap();
+    cache
+        .update_paths::<String>(&root, &paths, |_, _| panic!("hidden source read"), || false)
+        .unwrap();
+    set_hidden(&root.join(&a), false);
+    assert!(skript_disk_visible(&root, &a).unwrap());
+    assert!(!skript_disk_visible(&root, &b).unwrap());
+    assert_eq!(
+        cache
+            .update_paths(
+                &root,
+                &paths,
+                |path, s| {
+                    assert_eq!(path, &a);
+                    parse(path, s)
+                },
+                || false
+            )
+            .unwrap()
+            .parsed,
+        1
+    );
+    assert_eq!(
+        cache.load::<String>(&root, &a).unwrap().as_deref(),
+        Some("symbol")
+    );
+    assert_eq!(cache.load::<String>(&root, &b).unwrap(), None);
+    set_hidden(&root.join(b.parent().unwrap()), false);
 }

@@ -304,6 +304,16 @@ impl Registry {
         {
             return;
         }
+        #[cfg(windows)]
+        if self.script_inputs
+            && modified(kind)
+            && crate::projects::document_index::is_skript_tree_hint(&base.join(relative))
+        {
+            // Extended Notify reports FILE_ACTION_MODIFIED as Modify::Any.
+            // This may hide/unhide a whole directory. Forward the prefix;
+            // inventory, not this event, decides which script paths exist.
+            changes.add(base.join(relative));
+        }
         if !definitely_folder(kind) && indexed_path(base, relative, self.script_inputs) {
             changes.add(base.join(relative));
             #[cfg(target_os = "linux")]

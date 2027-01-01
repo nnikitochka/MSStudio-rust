@@ -24,7 +24,7 @@ mod shard;
 mod tests;
 
 mod skript;
-pub use skript::is_enabled_skript;
+pub use skript::{is_enabled_skript, is_skript_tree_hint, skript_disk_visible};
 
 const SHARDS: usize = 32;
 const MAX_SHARD_BYTES: usize = 2 * 1024 * 1024;
@@ -90,6 +90,14 @@ impl FactCache {
             Domain::Hocon => format!("hocon-index-v1-{num:02x}.dat"),
             Domain::Skript(_) => format!("skript-index-v1-{num:02x}.dat"),
         }
+    }
+
+    fn open_document(self, root: &Path, path: &Path) -> io::Result<File> {
+        #[cfg(windows)]
+        if matches!(self.domain, Domain::Skript(_)) {
+            return skript::open_visible_file(root, path)?.ok_or(io::ErrorKind::NotFound.into());
+        }
+        safe_open::open_regular_file(root, path)
     }
 
     fn accepted(self, path: &Path) -> bool {
@@ -225,7 +233,7 @@ impl FactCache {
                 .flatten();
             if let Some(bucket) = &catalog.buckets[number]
                 && Some(&bucket.stamp) == stamp_before.as_ref()
-                && bucket.matches(root, &paths, &check)?
+                && bucket.matches(root, &paths, &check, *self)?
             {
                 stats.unchanged += paths.len();
                 continue;
@@ -250,7 +258,7 @@ impl FactCache {
             let mut total: usize = records.values().map(|record| record.facts.len()).sum();
             for (key, path) in paths {
                 cancelled(&check)?;
-                let file = match safe_open::open_regular_file(root, path) {
+                let file = match self.open_document(root, path) {
                     Ok(file) => file,
                     Err(error) => {
                         if confirm_missing
@@ -292,7 +300,8 @@ impl FactCache {
                 // Ограничаем источник и приемник на обоих концах чтения. Атомарная
                 // замена пути, не меняющая прежний открытый дескриптор, тоже обнаруживается.
                 if FileStamp::for_file(&file).ok().as_ref() != Some(&stamp)
-                    || safe_open::open_regular_file(root, path)
+                    || self
+                        .open_document(root, path)
                         .and_then(|f| FileStamp::for_file(&f))
                         .ok()
                         .as_ref()
@@ -403,7 +412,7 @@ impl FactCache {
         let Some(record) = records.get(&key).filter(|record| !record.facts.is_empty()) else {
             return Ok(None);
         };
-        let file = match safe_open::open_regular_file(root, relative) {
+        let file = match self.open_document(root, relative) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -443,7 +452,7 @@ impl FactCache {
             for (key, path) in group {
                 let value = records.as_ref().and_then(|records| {
                     let record = records.get(key).filter(|r| !r.facts.is_empty())?;
-                    let file = safe_open::open_regular_file(root, path).ok()?;
+                    let file = self.open_document(root, path).ok()?;
                     (FileStamp::for_file(&file).ok()? == record.stamp)
                         .then(|| serde_json::from_slice(&record.facts).ok())
                         .flatten()
