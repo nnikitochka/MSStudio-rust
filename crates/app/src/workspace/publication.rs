@@ -143,7 +143,11 @@ impl PreviewText {
             self.metadata.analysis,
             Some(AnalysisSnapshot::Authoritative(_))
         );
-        let changed = authoritative || self.metadata.published_counts.is_some();
+        let changed = authoritative
+            || self.metadata.published_counts.is_some()
+            || self.metadata.pending_hocon_usage_labels.is_some();
+        self.metadata.hocon_usage_lenses = None;
+        self.metadata.pending_hocon_usage_labels = None;
         if authoritative {
             // Ровно тот же текст может сохранять цвета, но не адреса
             // диагностики и подсказки другого профиля сборки.

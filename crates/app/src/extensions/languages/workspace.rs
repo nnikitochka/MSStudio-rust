@@ -43,10 +43,22 @@ impl WorkspaceContext {
             .map(|call| call.name.as_str())
             .chain(symbols.declarations.iter().map(|d| d.name.as_str()))
             .collect();
+        let empty = |complete| HoconUsageLenses {
+            stamp: NEXT_LENS.fetch_add(1, Ordering::Relaxed),
+            path: self.path.clone(),
+            declarations: Vec::new(),
+            declarations_complete: symbols.declarations_complete,
+            complete,
+        };
         if wanted.is_empty() {
-            return None;
+            return Some((Vec::new(), empty(self.snapshot.complete)));
         }
-        let mut complete = self.snapshot.complete;
+        let mut complete = self.snapshot.complete
+            && self
+                .snapshot
+                .documents
+                .values()
+                .all(|file| file.symbols.complete);
         for (path, file) in &self.snapshot.documents {
             for declaration in &file.symbols.declarations {
                 if !wanted.contains(declaration.name.as_str()) {
@@ -95,7 +107,9 @@ impl WorkspaceContext {
                 let (destination, target) = bucket[chosen];
                 // При неполном наборе файлов другая глобальная декларация
                 // могла изменить решение. Локальная принадлежит только файлу.
-                if !file.symbols.complete || (!self.snapshot.complete && !target.local) {
+                if (target.local && !file.symbols.declarations_complete)
+                    || (!target.local && !self.snapshot.complete)
+                {
                     continue;
                 }
                 if path == &self.path {
@@ -168,11 +182,8 @@ impl WorkspaceContext {
         Some((
             links,
             HoconUsageLenses {
-                stamp: NEXT_LENS.fetch_add(1, Ordering::Relaxed),
-                path: self.path.clone(),
                 declarations,
-                complete,
-                declarations_complete: symbols.complete,
+                ..empty(complete)
             },
         ))
     }
@@ -287,6 +298,7 @@ mod tests {
                     overloads: true,
                 },
                 complete: true,
+                declarations_complete: true,
                 declarations: declaration
                     .into_iter()
                     .map(|(name, local)| wire::FunctionDeclaration {
@@ -366,6 +378,23 @@ mod tests {
             lens.declarations[0].usages[0].path.as_ref(),
             Path::new("calls.sk")
         );
+    }
+
+    #[test]
+    fn partial_body_preserves_proven_positive_links_but_does_not_claim_exact_usage_count() {
+        let mut partial = document(None, Some("foo"));
+        Arc::make_mut(&mut partial.symbols).complete = false;
+        let files = [
+            ("one.sk", document(Some(("foo", false)), None)),
+            ("calls.sk", partial),
+        ];
+        let text = PreviewText::for_path("foo()".into(), Path::new("one.sk"));
+        let ctx = context(&files, "calls.sk", true);
+        assert_eq!(ctx.analyze(&text, &mut analysis()).unwrap().0.len(), 1);
+        let ctx = context(&files, "one.sk", true);
+        let (_, usage) = ctx.analyze(&text, &mut analysis()).unwrap();
+        assert_eq!(usage.declarations[0].usages.len(), 1);
+        assert!(!usage.complete);
     }
 
     #[test]

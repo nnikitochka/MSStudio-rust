@@ -720,6 +720,9 @@ impl PreviewText {
             snapshot.interactive_links = Some(interactive.into_boxed_slice());
             snapshot.language_links = Some(links.into_boxed_slice());
         }
+        // Геометрия прошлого ввода могла временно остаться видимой, но ни
+        // одна прежняя подпись не переживает точную публикацию провайдера.
+        self.metadata.pending_hocon_usage_labels = None;
         if !usages.declarations.is_empty() {
             self.metadata.hocon_usage_lenses = Some(Arc::new(usages));
         }
