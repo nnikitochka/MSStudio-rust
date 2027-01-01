@@ -27,6 +27,7 @@ use crate::workspace::{PreviewText, SyntaxAnalysis};
 pub(crate) struct Input {
     pub(crate) snapshot: Snapshot,
     pub(crate) preview: PreviewText,
+    pub(crate) workspace: Option<super::WorkspaceContext>,
     pub(crate) operation: Operation,
     pub(crate) artifacts: Option<Arc<crate::domain::projects::BuildArtifacts>>,
 }
@@ -146,6 +147,7 @@ fn execute(
     let Input {
         snapshot,
         mut preview,
+        workspace,
         operation,
         artifacts,
     } = input;
@@ -157,7 +159,7 @@ fn execute(
                 preview.set_syntax_analysis(SyntaxAnalysis::Provider(provider.name(), analysis));
                 Report::Analysis(preview)
             }
-            Operation::Complete { .. } => Report::Unavailable,
+            _ => Report::Unavailable,
         });
     }
     let request = Request {
@@ -174,11 +176,22 @@ fn execute(
         .get(request.profile.as_ref(), || Session::spawn(provider))?
         .call(request, stopping)?;
     Ok(match result.output {
-        Output::Analysis(data) => {
+        Output::Analysis(mut data) => {
+            let projection = workspace
+                .as_ref()
+                .and_then(|context| context.analyze(&preview, &mut data));
             let analysis = Analysis::from_response(&preview.text, data);
             preview.set_syntax_analysis(SyntaxAnalysis::Provider(provider.name(), analysis));
+            if let Some((links, usages)) = projection {
+                preview.set_language_navigation(links, usages);
+            }
             Report::Analysis(preview)
         }
+        Output::WorkspaceCompletion(data) => Report::Completion(match workspace {
+            Some(context) => context.complete(data),
+            None => data.completion,
+        }),
+        Output::Symbols(_) => return Err(io::ErrorKind::InvalidData.into()),
         Output::Completion(data) => Report::Completion(data),
         Output::Unavailable => Report::Unavailable,
     })
@@ -249,6 +262,79 @@ fn copy_profile(profile: &InstalledProfile) -> InstalledProfile {
         primary: identity(&profile.primary),
         addons: profile.addons.iter().map(identity).collect(),
         complete: profile.complete,
+    }
+}
+
+/// Синхронный клиент только для фонового индексатора. Повторно использует
+/// уже проверенный транспорт; попадание в дисковый кэш не запускает процесс.
+pub(crate) struct IndexSession {
+    provider: &'static Provider,
+    profile: Option<InstalledProfile>,
+    session: Option<Session>,
+    serial: u64,
+    failed: bool,
+}
+
+impl IndexSession {
+    pub(crate) fn new(provider: &'static Provider, profile: Option<InstalledProfile>) -> Self {
+        Self {
+            provider,
+            profile,
+            session: None,
+            serial: 0,
+            failed: false,
+        }
+    }
+
+    pub(crate) fn index(
+        &mut self,
+        source: &str,
+        stop: &AtomicBool,
+    ) -> io::Result<msstudio_extensions::language::DocumentSymbols> {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.failed || !self.provider.supports_workspace() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if source.len() > msstudio_extensions::language::MAX_DOCUMENT_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        let result = (|| {
+            if self.session.is_none() {
+                self.session = Some(Session::spawn(self.provider)?);
+            }
+            let request = Request {
+                api_version: API_VERSION,
+                snapshot: Snapshot {
+                    request: self.serial,
+                    document: self.serial,
+                    context: 0,
+                },
+                source: source.to_owned(),
+                profile: self.profile.as_ref().map(copy_profile),
+                operation: Operation::IndexDocument,
+            };
+            let output = self
+                .session
+                .as_ref()
+                .ok_or(io::ErrorKind::BrokenPipe)?
+                .call(request, stop)?
+                .output;
+            match output {
+                Output::Symbols(symbols) => Ok(symbols),
+                _ => Err(io::ErrorKind::InvalidData.into()),
+            }
+        })();
+        if result.is_err() {
+            self.failed = true;
+            self.session = None;
+        }
+        result
     }
 }
 
@@ -463,6 +549,7 @@ mod tests {
         let executable = area.0.join("program");
         // Известный SHA-256 строки abc; содержимое вообще не исполняется.
         let descriptor = ProviderDescriptor {
+            workspace_symbols: false,
             id: "synthetic".into(),
             name: "Synthetic".into(),
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
@@ -542,6 +629,7 @@ fn read(stdin: &mut impl Read, stdout: &mut impl Write) -> io::Result<()> {
             .collect();
         let provider = Provider {
             descriptor: ProviderDescriptor {
+                workspace_symbols: false,
                 id: "synthetic".into(),
                 name: "Synthetic".into(),
                 sha256: hash,

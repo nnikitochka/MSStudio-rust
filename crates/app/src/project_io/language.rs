@@ -20,6 +20,7 @@ pub(super) struct LanguageIo {
     provider: Option<&'static Provider>,
     runtime: Option<Runtime>,
     observed: Option<Box<DocumentStamp>>,
+    workspace: Option<crate::extensions::languages::WorkspaceContext>,
     pending: Option<Call>,
     failed: bool,
     notified: Option<(u64, crate::workspace::FileId)>,
@@ -38,6 +39,7 @@ impl LanguageIo {
             self.runtime = None;
             self.pending = None;
             self.observed = None;
+            self.workspace = None;
             self.failed = false;
             self.notified = None;
         }
@@ -69,6 +71,7 @@ impl LanguageIo {
                 context: self.context,
             },
             preview,
+            workspace: self.workspace.clone(),
             operation,
             artifacts,
         };
@@ -101,6 +104,7 @@ impl LanguageIo {
 
 impl ProjectIo {
     pub fn poll_language_provider(&mut self, host: &IoHost, state: &mut Presentation) -> bool {
+        let index_changed = self.poll_language_workspace(host, state);
         let language = &mut self.language;
         let Some(active) = state.active_language_document() else {
             // Отсутствие подходящей видимой вкладки не удерживает процесс,
@@ -111,17 +115,36 @@ impl ProjectIo {
             language.observed = None;
             language.failed = false;
             language.notified = None;
-            return false;
+            language.workspace = None;
+            state.set_language_generation(None);
+            return index_changed;
         };
         language.observe(active.provider);
-        let mut changed = false;
+        let available = self.language_workspace.snapshot(&active);
+        let generation = available.as_ref().map(|snapshot| snapshot.generation);
+        state.set_language_generation(generation);
+        let changed_index = generation
+            != language
+                .workspace
+                .as_ref()
+                .map(|context| context.snapshot.generation);
+        if changed_index {
+            language.pending = None;
+            language.observed = None;
+        }
+        language.workspace =
+            available.map(|snapshot| crate::extensions::languages::WorkspaceContext {
+                snapshot,
+                path: active.path.clone(),
+            });
+        let mut changed = index_changed;
         if !language.failed
             && language
                 .observed
                 .as_deref()
                 .is_none_or(|old| old.file != active.file || !old.same_context(&active))
         {
-            changed = state.invalidate_language_preview(active.file);
+            changed |= state.invalidate_language_preview(active.file);
         }
         if language.failed {
             if language
@@ -211,9 +234,20 @@ impl ProjectIo {
         preview: PreviewText,
         target: CompletionTarget,
     ) {
-        let operation = u32::try_from(target.caret)
-            .ok()
-            .map(|caret| Operation::Complete { caret });
+        let operation = u32::try_from(target.caret).ok().map(|caret| {
+            if provider.supports_workspace()
+                && self.language.workspace.is_some()
+                && self.language.observed.as_deref().is_some_and(|active| {
+                    active.file == target.id
+                        && active.epoch == target.epoch
+                        && active.generation == target.generation
+                })
+            {
+                Operation::CompleteWorkspace { caret }
+            } else {
+                Operation::Complete { caret }
+            }
+        });
         let call = operation.and_then(|operation| {
             self.language
                 .send(

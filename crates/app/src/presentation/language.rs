@@ -25,6 +25,7 @@ impl std::ops::Deref for ActiveDocument {
 pub(crate) struct DocumentStamp {
     pub(crate) provider: &'static Provider,
     pub(crate) file: FileId,
+    pub(crate) path: Arc<std::path::Path>,
     pub(crate) epoch: u64,
     pub(crate) generation: u64,
     pub(crate) root: ServerRootId,
@@ -55,6 +56,10 @@ impl DocumentStamp {
 }
 
 impl Presentation {
+    pub(crate) fn set_language_generation(&mut self, generation: Option<u64>) {
+        self.language_generation = generation;
+    }
+
     pub(crate) fn active_language_document(&self) -> Option<ActiveDocument> {
         if languages::installed().is_empty() || self.virtual_editor_active() {
             return None;
@@ -67,6 +72,7 @@ impl Presentation {
             stamp: DocumentStamp {
                 provider,
                 file,
+                path: Arc::from(source.relative_path()),
                 epoch: self.workspace.epoch(),
                 generation: self.workspace.edit_generation(file),
                 root: source.root_id(),

@@ -16,6 +16,7 @@ use crate::{
 #[derive(Debug, PartialEq)]
 enum OriginReference {
     Declaration(Range<usize>),
+    Language(Range<usize>),
     Include(Range<usize>),
     Usage {
         stamp: u64,
@@ -47,6 +48,17 @@ impl ReferenceRead {
         let document = workspace.document(origin)?;
         if !document.diagnostics_current() {
             return None;
+        }
+        if let Some(link) = document.language_link(&source) {
+            return Self::target(
+                workspace,
+                origin,
+                OriginReference::Language(source),
+                link.path.to_path_buf(),
+                link.target.clone(),
+                link.version,
+                None,
+            );
         }
         let analysis = document.analysis()?;
         let (source, path, target) = if let Some(path) = analysis.include_reference(&source) {
@@ -322,6 +334,13 @@ impl Presentation {
             return false;
         }
         match &pin.source {
+            OriginReference::Language(source) => {
+                document.language_link(source).is_some_and(|link| {
+                    link.path.as_ref() == pin.path
+                        && link.target == pin.target
+                        && link.version == pin.version
+                })
+            }
             OriginReference::Declaration(source) => {
                 document
                     .analysis()
@@ -386,6 +405,120 @@ impl Presentation {
 mod tests {
     use super::*;
     use crate::{project_io::fixtures::EditingFixture, workspace::LoadedDocument};
+
+    #[test]
+    fn provider_ctrl_click_rechecks_unopened_file_and_keeps_unsaved_destination() {
+        use crate::presentation::{Action, EditorInput};
+        use crate::project_io::fixtures::{action, complete};
+        use crate::workspace::{HoconUsageLenses, LanguageLink, SyntaxAnalysis};
+        use msstudio_extensions::language as wire;
+        let mut f = EditingFixture::for_file("invoke.sk", "on load:\n  BuildOne()\n");
+        let target_path = "definitions.sk";
+        let target = "function BuildOne():\n  stop\n";
+        std::fs::write(f.root.join(target_path), target).unwrap();
+        let range = |source: &str| {
+            let at = source.find("BuildOne").unwrap();
+            at..at + 8
+        };
+        let publish = |f: &mut EditingFixture, version, destination| {
+            let mut view = f.state.workspace.document(f.file).unwrap();
+            let source = range(&view.text);
+            let validated = wire::Analysis {
+                coverage: wire::Coverage::Complete,
+                highlights: vec![],
+                diagnostics: vec![],
+                folds: vec![],
+                hovers: vec![],
+            };
+            let analysis = crate::domain::provider::Analysis::from_response(&view.text, validated);
+            view.set_syntax_analysis(SyntaxAnalysis::Provider("Synthetic", analysis));
+            view.set_language_navigation(
+                vec![LanguageLink {
+                    source,
+                    path: Arc::from(std::path::Path::new(target_path)),
+                    target: destination,
+                    version,
+                }],
+                HoconUsageLenses {
+                    stamp: 1,
+                    path: Arc::from(std::path::Path::new("invoke.sk")),
+                    declarations: vec![],
+                    complete: true,
+                    declarations_complete: true,
+                },
+            );
+            assert!(f.state.workspace.publish_language_preview(f.file, view));
+        };
+        let click = |f: &mut EditingFixture| {
+            let mut input = f.state.editor_input_target().unwrap().0;
+            let source = f.state.workspace.document(f.file).unwrap();
+            assert!(source.has_reference_link(&range(&source.text)));
+            input.commands = vec![EditorInput::NavigateReference {
+                range: range(&source.text),
+            }];
+            f.state
+                .apply_editor_batch_with_navigation(input, Instant::now())
+                .1
+        };
+        let disk = HoconDependencyVersion::Disk(Sha256::digest(target).into());
+        publish(&mut f, disk, range(target));
+        let effect = click(&mut f);
+        assert!(matches!(effect, Effect::Project(_)));
+        std::fs::write(f.root.join(target_path), "# replaced\n").unwrap();
+        complete(&mut f.state, &f.repo, effect);
+        assert_eq!(f.state.workspace.active_file(), Some(f.file));
+        assert!(
+            f.state
+                .workspace
+                .document(f.file)
+                .unwrap()
+                .interactive_links()
+                .is_empty()
+        );
+
+        std::fs::write(f.root.join(target_path), target).unwrap();
+        publish(&mut f, disk, range(target));
+        let effect = click(&mut f);
+        complete(&mut f.state, &f.repo, effect);
+        let id = f.state.workspace.active_file().unwrap();
+        assert_ne!(id, f.file);
+        assert_eq!(
+            f.state
+                .workspace
+                .editor_buffer_view(id)
+                .unwrap()
+                .primary
+                .head,
+            range(target).start
+        );
+
+        let dirty = format!("# unsaved\n{target}");
+        assert!(f.state.update_text(id, dirty.clone(), Instant::now()));
+        let version = HoconDependencyVersion::Open {
+            id,
+            generation: f.state.workspace.edit_generation(id),
+            revision: f.state.workspace.editor_buffer_view(id).unwrap().revision,
+        };
+        let origin = f.file;
+        action(&mut f.state, &f.repo, Action::OpenFile(origin));
+        publish(&mut f, version, range(&dirty));
+        let effect = click(&mut f);
+        assert!(matches!(effect, Effect::Changed));
+        assert_eq!(f.state.workspace.active_file(), Some(id));
+        assert_eq!(
+            f.state
+                .workspace
+                .editor_buffer_view(id)
+                .unwrap()
+                .primary
+                .head,
+            range(&dirty).start
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(target_path)).unwrap(),
+            target
+        );
+    }
 
     #[test]
     fn disk_verification_uses_the_displayed_snapshot_not_just_line_or_key() {

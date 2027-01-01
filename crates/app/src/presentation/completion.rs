@@ -40,6 +40,7 @@ pub struct CompletionTarget {
     catalog_pin: Option<CatalogPin>,
     hocon_generation: Option<u64>,
     language_provider: bool,
+    language_generation: Option<u64>,
 }
 
 /// Доказательство конкретного опубликованного снимка, а не только версии
@@ -1143,6 +1144,9 @@ impl Presentation {
         Some(CompletionTarget {
             hocon_generation: None,
             language_provider,
+            language_generation: language_provider
+                .then_some(self.language_generation)
+                .flatten(),
             id: target.id,
             epoch: target.epoch,
             generation: target.generation,
@@ -1331,6 +1335,9 @@ impl Presentation {
             return false;
         }
         if target.language_provider {
+            if target.language_generation != self.language_generation {
+                return false;
+            }
             let current = self
                 .registered_file(target.id)
                 .and_then(|(_, root, _)| root.confirmed_artifacts_arc())

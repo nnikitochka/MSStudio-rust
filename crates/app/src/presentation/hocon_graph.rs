@@ -184,6 +184,15 @@ impl Presentation {
     }
 
     pub(crate) fn invalidate_hocon_reference(&mut self, file: FileId) {
+        if self.workspace.document(file).is_some_and(|doc| {
+            matches!(
+                doc.syntax_format(),
+                Some(crate::workspace::SyntaxFormat::Provider(_))
+            )
+        }) {
+            self.workspace.invalidate_language_preview(file);
+            return;
+        }
         self.workspace.revoke_hocon_evidence(file);
         self.retire_hocon_owner(file);
     }

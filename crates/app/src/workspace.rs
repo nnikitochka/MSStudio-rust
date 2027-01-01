@@ -21,6 +21,7 @@ pub use edit::buffer::{
 pub mod guides;
 mod hocon_graph;
 mod hocon_inventory;
+pub(crate) mod language_inventory;
 pub(crate) use hocon_graph::{HoconDocumentPin, HoconOverlays, HoconVersions};
 pub use hocon_graph::{HoconUsageDeclaration, HoconUsageLabel, HoconUsageLenses, HoconUsageSite};
 pub(crate) use hocon_inventory::IndexRequest;
@@ -172,17 +173,31 @@ pub struct FileMetadata {
     pub source: Option<ProjectFileId>,
 }
 
+pub(crate) struct LanguageLink {
+    pub source: std::ops::Range<usize>,
+    pub path: Arc<std::path::Path>,
+    pub target: std::ops::Range<usize>,
+    pub version: HoconDependencyVersion,
+}
+
 struct SyntaxSnapshot {
     analysis: SyntaxAnalysis,
     links: Box<[std::ops::Range<usize>]>,
     todos: Box<[TodoHighlight]>,
     interactive_links: Option<Box<[std::ops::Range<usize>]>>,
     hocon_graph: Option<Box<hocon_graph::Projection>>,
+    language_links: Option<Box<[LanguageLink]>>,
 }
 
 impl SyntaxSnapshot {
     fn bytes(&self) -> usize {
-        self.analysis.bytes()
+        self.language_links.as_deref().map_or(0, |links| {
+            std::mem::size_of_val(links)
+                + links
+                    .iter()
+                    .map(|link| link.path.as_os_str().len())
+                    .sum::<usize>()
+        }) + self.analysis.bytes()
             + self
                 .hocon_graph
                 .as_deref()
@@ -223,6 +238,7 @@ impl SyntaxSnapshot {
             todos,
             interactive_links,
             hocon_graph: None,
+            language_links: None,
         })
     }
 }
@@ -679,10 +695,52 @@ impl PreviewText {
         }
     }
 
+    pub(crate) fn set_language_navigation(
+        &mut self,
+        links: Vec<LanguageLink>,
+        usages: HoconUsageLenses,
+    ) {
+        let Some(AnalysisSnapshot::Authoritative(snapshot)) = &mut self.metadata.analysis else {
+            return;
+        };
+        let Some(snapshot) = Arc::get_mut(snapshot) else {
+            return;
+        };
+        if !matches!(snapshot.analysis, SyntaxAnalysis::Provider(..)) {
+            return;
+        }
+        if !links.is_empty() {
+            let mut interactive: Vec<_> = snapshot
+                .links
+                .iter()
+                .cloned()
+                .chain(links.iter().map(|link| link.source.clone()))
+                .collect();
+            interactive.sort_unstable_by_key(|range| range.start);
+            snapshot.interactive_links = Some(interactive.into_boxed_slice());
+            snapshot.language_links = Some(links.into_boxed_slice());
+        }
+        if !usages.declarations.is_empty() {
+            self.metadata.hocon_usage_lenses = Some(Arc::new(usages));
+        }
+    }
+
+    pub(crate) fn language_link(&self, range: &std::ops::Range<usize>) -> Option<&LanguageLink> {
+        let AnalysisSnapshot::Authoritative(snapshot) = self.metadata.analysis.as_ref()? else {
+            return None;
+        };
+        let links = snapshot.language_links.as_deref()?;
+        let i = links
+            .binary_search_by_key(&range.start, |link| link.source.start)
+            .ok()?;
+        links.get(i).filter(|link| &link.source == range)
+    }
+
     pub fn has_reference_link(&self, source: &std::ops::Range<usize>) -> bool {
         self.diagnostics_current()
             && self.analysis().is_some_and(|analysis| {
-                analysis.reference_declaration(source).is_some()
+                self.language_link(source).is_some()
+                    || analysis.reference_declaration(source).is_some()
                     || analysis.include_reference(source).is_some()
             })
     }
@@ -692,6 +750,11 @@ impl PreviewText {
         use std::hash::{DefaultHasher, Hash, Hasher};
         if !self.diagnostics_current() {
             return None;
+        }
+        if let Some(link) = self.language_link(source) {
+            let mut stamp = DefaultHasher::new();
+            (&link.path, &link.target, link.version).hash(&mut stamp);
+            return Some(stamp.finish());
         }
         let path = self.analysis()?.include_reference(source)?;
         let mut stamp = DefaultHasher::new();
@@ -833,6 +896,7 @@ struct ServerTree {
     name: Arc<str>,
     nodes: Vec<Node>,
     hocon: hocon_inventory::Inventory,
+    scripts: Option<Box<hocon_inventory::Inventory>>,
     configuration_files: [Option<FileId>; crate::configuration::ConfigurationFile::ALL.len()],
     health: RootHealth,
     binding: crate::domain::projects::RootBinding,

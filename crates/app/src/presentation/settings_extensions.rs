@@ -297,6 +297,7 @@ mod tests {
     fn info(version: &str, generation: &str) -> LanguagePackageInfo {
         LanguagePackageInfo {
             descriptor: ProviderDescriptor {
+                workspace_symbols: false,
                 id: "sample".into(),
                 name: "Sample".into(),
                 sha256: "1".repeat(64),

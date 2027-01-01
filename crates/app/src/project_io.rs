@@ -57,6 +57,7 @@ pub(crate) mod hocon_load;
 mod hocon_usages;
 mod java_catalog;
 mod language;
+pub(crate) mod language_workspace;
 mod movement;
 mod naming;
 mod nbt;
@@ -93,6 +94,7 @@ pub struct ProjectIo {
     build_pending: Option<(BuildRequest, Receiver<Result<BuildSnapshot, ProjectError>>)>,
     plugin_board_pending: Option<plugin_board::Job>,
     language: language::LanguageIo,
+    language_workspace: language_workspace::WorkspaceIo,
     hocon_pending: Option<Box<hocon_graph::Pending>>,
     hocon_index: Option<Box<hocon_index::Pending>>,
     opening_external: Option<Receiver<Result<ExternalOpenOutcome, ExternalOpenError>>>,
@@ -138,7 +140,17 @@ impl DirectorySubscription {
             if scope.is_some() && self.watcher.is_none() {
                 let wake = context.clone();
                 match DirectoryWatcher::new(directory, move || (wake.wake)()) {
-                    Ok(watcher) => self.watcher = Some(watcher),
+                    Ok(mut watcher) => {
+                        if directory == WatchDirectory::Build
+                            && crate::extensions::languages::matching(std::path::Path::new(
+                                "plugins/Skript/scripts/entry.sk",
+                            ))
+                            .is_some_and(|provider| provider.supports_workspace())
+                        {
+                            watcher.enable_script_inputs();
+                        }
+                        self.watcher = Some(watcher);
+                    }
                     Err(_) => {
                         return scope.map(|(_, scope)| WatchEvent {
                             scope,
@@ -177,6 +189,7 @@ impl ProjectIo {
             build_pending: None,
             plugin_board_pending: None,
             language: language::LanguageIo::default(),
+            language_workspace: Default::default(),
             hocon_pending: None,
             hocon_index: None,
             opening_external: None,

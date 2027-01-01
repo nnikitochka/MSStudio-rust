@@ -1380,7 +1380,9 @@ impl Workspace {
                         else {
                             continue;
                         };
-                        if snapshot.analysis.include_reference(&range).is_some() {
+                        if editor.preview().language_link(&range).is_some()
+                            || snapshot.analysis.include_reference(&range).is_some()
+                        {
                             feedback.external_reference = Some(range);
                             continue;
                         }

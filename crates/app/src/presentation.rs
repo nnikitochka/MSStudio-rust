@@ -481,6 +481,7 @@ pub struct Presentation {
     hocon_notices: Option<hocon_graph::PublishedNotices>,
     // Последнее подтверждённое предупреждение, не временная фаза повторной проверки.
     hocon_lookup_generation: u64,
+    language_generation: Option<u64>,
     hocon_usage_hint: Option<(FileId, usize, usize)>,
     plugin_board: plugin_board::PluginBoard,
     sizes: PanelSizes,
@@ -598,6 +599,7 @@ impl Presentation {
             hocon_staged: None,
             hocon_notices: None,
             hocon_lookup_generation: 0,
+            language_generation: None,
             hocon_usage_hint: None,
             plugin_board: Default::default(),
             sizes: PanelSizes::default(),

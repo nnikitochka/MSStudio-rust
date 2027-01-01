@@ -345,8 +345,17 @@ impl PreviewText {
     }
 
     pub fn hocon_usage_lenses(&self) -> Option<&Arc<HoconUsageLenses>> {
-        self.metadata.exact_hocon()?;
-        self.metadata.hocon_usage_lenses.as_ref()
+        match self.metadata.analysis.as_ref()? {
+            AnalysisSnapshot::Authoritative(snapshot)
+                if matches!(
+                    &snapshot.analysis,
+                    SyntaxAnalysis::Hocon(_) | SyntaxAnalysis::Provider(..)
+                ) =>
+            {
+                self.metadata.hocon_usage_lenses.as_ref()
+            }
+            _ => None,
+        }
     }
 
     pub fn pending_hocon_usage_labels(&self) -> Option<&Arc<Vec<HoconUsageLabel>>> {

@@ -1,8 +1,10 @@
 //! Доверенные языковые провайдеры устанавливаются отдельно от ядра IDE.
 
 mod process;
-pub(crate) use process::{Call, Runtime};
+mod workspace;
+pub(crate) use process::{Call, IndexSession, Runtime};
 pub(crate) use process::{Input, Report};
+pub(crate) use workspace::WorkspaceContext;
 
 use std::{
     path::{Path, PathBuf},
@@ -30,7 +32,18 @@ impl Provider {
         &self.descriptor.name
     }
 
-    fn plugin_profile(
+    pub(crate) fn supports_workspace(&self) -> bool {
+        self.descriptor.workspace_symbols
+    }
+
+    pub(crate) fn workspace_fingerprint(&self) -> &str {
+        self.installed.as_ref().map_or_else(
+            || self.descriptor.sha256.as_str(),
+            |package| package.info.generation.as_str(),
+        )
+    }
+
+    pub(crate) fn plugin_profile(
         &self,
         artifacts: &crate::domain::projects::BuildArtifacts,
     ) -> Option<msstudio_extensions::language::InstalledProfile> {
