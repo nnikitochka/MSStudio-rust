@@ -21,6 +21,8 @@ pub(super) struct LanguageIo {
     runtime: Option<Runtime>,
     observed: Option<Box<DocumentStamp>>,
     workspace: Option<crate::extensions::languages::WorkspaceContext>,
+    workspace_pending: bool,
+    observed_index: (Option<u64>, bool),
     pending: Option<Call>,
     failed: bool,
     notified: Option<(u64, crate::workspace::FileId)>,
@@ -40,6 +42,7 @@ impl LanguageIo {
             self.pending = None;
             self.observed = None;
             self.workspace = None;
+            self.workspace_pending = false;
             self.failed = false;
             self.notified = None;
         }
@@ -52,6 +55,7 @@ impl LanguageIo {
         preview: PreviewText,
         operation: Operation,
         artifacts: Option<std::sync::Arc<crate::domain::projects::BuildArtifacts>>,
+        preserve_pending: bool,
     ) -> io::Result<Call> {
         self.observe(provider);
         if self.failed {
@@ -72,6 +76,7 @@ impl LanguageIo {
             },
             preview,
             workspace: self.workspace.clone(),
+            workspace_pending: preserve_pending,
             operation,
             artifacts,
         };
@@ -116,6 +121,7 @@ impl ProjectIo {
             language.failed = false;
             language.notified = None;
             language.workspace = None;
+            language.workspace_pending = false;
             state.set_language_generation(None);
             return index_changed;
         };
@@ -123,29 +129,36 @@ impl ProjectIo {
         let available = self.language_workspace.snapshot(&active);
         let generation = available.as_ref().map(|snapshot| snapshot.generation);
         state.set_language_generation(generation);
+        let awaiting = self.language_workspace.awaiting(&active);
         let changed_index = generation
             != language
                 .workspace
                 .as_ref()
-                .map(|context| context.snapshot.generation);
-        if changed_index {
-            language.pending = None;
-            language.observed = None;
-        }
+                .map(|context| context.snapshot.generation)
+            || awaiting != language.workspace_pending;
+        language.workspace_pending = awaiting;
+        // Снимаем навигацию сразу, но дочитываем прежний кадр. Так
+        // освобождается общий ограниченный канал и гарантируется wake.
         language.workspace =
             available.map(|snapshot| crate::extensions::languages::WorkspaceContext {
                 snapshot,
                 path: active.path.clone(),
             });
         let mut changed = index_changed;
-        if !language.failed
-            && language
-                .observed
-                .as_deref()
-                .is_none_or(|old| old.file != active.file || !old.same_context(&active))
-        {
-            changed |= state.invalidate_language_preview(active.file);
+        if !language.failed {
+            if language.observed.as_deref().is_none_or(|old| {
+                old.file != active.file || old.path != active.path || !old.same_context(&active)
+            }) {
+                changed |= state.invalidate_language_preview(active.file);
+            } else if changed_index {
+                changed |= state.defer_language_workspace(active.file);
+            }
         }
+        // После отзыва адресов worker должен получить уже безопасную проекцию,
+        // а не захваченную выше прежнюю семантическую метаинформацию.
+        let Some(active) = state.active_language_document() else {
+            return changed;
+        };
         if language.failed {
             if language
                 .observed
@@ -167,20 +180,33 @@ impl ProjectIo {
             language.pending = None;
             match answer {
                 Ok(Report::Analysis(result)) => {
-                    if let Some(owner) = language.observed.as_deref() {
+                    if language.observed_index == (generation, awaiting)
+                        && let Some(owner) = language.observed.as_deref()
+                    {
                         let has_errors = result.first_error().is_some();
-                        let accepted = state.publish_language_preview(owner, result);
-                        changed |= accepted;
-                        if accepted {
-                            let episode = (owner.epoch, owner.file);
-                            if has_errors && language.notified != Some(episode) {
-                                state.notify_error(
-                                    NotificationSource::Extensions,
-                                    crate::localization::Key::ExtensionError,
-                                );
-                                language.notified = Some(episode);
-                            } else if !has_errors && language.notified == Some(episode) {
-                                language.notified = None;
+                        if !active.same_snapshot(owner)
+                            && owner.file == active.file
+                            && owner.path == active.path
+                            && owner.same_context(&active)
+                        {
+                            changed |= state.publish_elapsed_language_preview(owner.file, &result);
+                            // Поздний результат является только рисунком, не
+                            // основанием для уведомлений или переходов.
+                            // Следующий запрос берёт самый свежий текст.
+                        } else {
+                            let accepted = state.publish_language_preview(owner, result);
+                            changed |= accepted;
+                            if accepted {
+                                let episode = (owner.epoch, owner.file);
+                                if has_errors && language.notified != Some(episode) {
+                                    state.notify_error(
+                                        NotificationSource::Extensions,
+                                        crate::localization::Key::ExtensionError,
+                                    );
+                                    language.notified = Some(episode);
+                                } else if !has_errors && language.notified == Some(episode) {
+                                    language.notified = None;
+                                }
                             }
                         }
                     }
@@ -192,10 +218,11 @@ impl ProjectIo {
                 }
             }
         }
-        if language
-            .observed
-            .as_deref()
-            .is_some_and(|old| old.same_snapshot(&active))
+        if language.observed_index == (generation, awaiting)
+            && language
+                .observed
+                .as_deref()
+                .is_some_and(|old| old.same_snapshot(&active))
         {
             return changed;
         }
@@ -206,15 +233,21 @@ impl ProjectIo {
         {
             language.context = language.context.wrapping_add(1);
         }
+        let preserve_pending = awaiting
+            && language.observed.as_deref().is_some_and(|old| {
+                old.file == active.file && old.path == active.path && old.same_context(&active)
+            });
         match language.send(
             host,
             active.provider,
             active.preview.clone(),
             Operation::Analyze,
             active.artifacts.clone(),
+            preserve_pending,
         ) {
             Ok(call) => {
                 language.observed = Some(Box::new(active.stamp));
+                language.observed_index = (generation, awaiting);
                 language.pending = Some(call);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -256,6 +289,7 @@ impl ProjectIo {
                     preview,
                     operation,
                     target.language_artifacts(),
+                    false,
                 )
                 .ok()
         });

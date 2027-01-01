@@ -135,6 +135,29 @@ impl PreviewText {
         self.metadata.published_counts = published.published_counts();
     }
 
+    /// Перепроверка зависимостей той же вкладки: прежний рисунок безопасен
+    /// только как временная проекция. Ссылки, hover и список мест отзываются.
+    pub(crate) fn defer_language_workspace(&mut self) -> bool {
+        if !matches!(self.syntax_format(), Some(super::SyntaxFormat::Provider(_))) {
+            return false;
+        }
+        let has_links = matches!(&self.metadata.analysis,
+            Some(AnalysisSnapshot::Authoritative(snapshot)) if snapshot.language_links.is_some());
+        if !has_links && self.metadata.hocon_usage_lenses.is_none() {
+            return false;
+        }
+        self.metadata.pending_hocon_usage_labels = self.metadata.take_visual_usage_labels();
+        if self.analysis().is_some() {
+            self.metadata.analysis = self.projected_analysis(&self.text);
+        }
+        self.metadata.first_error = None;
+        true
+    }
+
+    pub(crate) fn clear_pending_language_usages(&mut self) {
+        self.metadata.pending_hocon_usage_labels = None;
+    }
+
     pub(super) fn invalidate_language_profile(&mut self) -> bool {
         if !matches!(self.syntax_format(), Some(super::SyntaxFormat::Provider(_))) {
             return false;
@@ -240,6 +263,97 @@ impl PreviewText {
 mod provider_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn index_refresh_preserves_visual_counts_but_revokes_workspace_addresses() {
+        use crate::workspace::{
+            HoconDependencyVersion, HoconUsageDeclaration, HoconUsageLenses, HoconUsageSite,
+            LanguageLink,
+        };
+        use msstudio_extensions::language as wire;
+        let mut view = PreviewText::for_path("foo()".into(), Path::new("probe.sample"));
+        let error = wire::Diagnostic {
+            range: wire::Span { start: 3, end: 4 },
+            severity: wire::Severity::Error,
+            code: "synthetic".into(),
+            message: "Unclosed expression".into(),
+        };
+        let local = |errors| {
+            crate::domain::provider::Analysis::from_response(
+                "foo()",
+                wire::Analysis {
+                    coverage: wire::Coverage::Complete,
+                    highlights: vec![wire::Highlight {
+                        range: wire::Span { start: 0, end: 3 },
+                        role: wire::HighlightRole::Function,
+                    }],
+                    diagnostics: errors,
+                    folds: vec![],
+                    hovers: vec![],
+                },
+            )
+        };
+        view.set_syntax_analysis(SyntaxAnalysis::Provider("Synthetic", local(vec![error])));
+        let target: Arc<Path> = Arc::from(Path::new("other.sample"));
+        view.set_language_navigation(
+            vec![LanguageLink {
+                source: 0..3,
+                path: target.clone(),
+                target: 0..3,
+                version: HoconDependencyVersion::Disk([1; 32]),
+            }],
+            HoconUsageLenses {
+                stamp: 1,
+                path: target.clone(),
+                complete: true,
+                declarations_complete: true,
+                declarations: vec![HoconUsageDeclaration {
+                    complete: true,
+                    range: 0..3,
+                    line: 0,
+                    usages: vec![HoconUsageSite::fixture(&target, 0, 0, "foo", 0..3)],
+                }],
+            },
+        );
+        assert!(view.has_reference_link(&(0..3)));
+        assert_eq!(view.published_counts().unwrap().errors, 1);
+        assert!(view.defer_language_workspace());
+        assert_eq!(view.published_counts().unwrap().errors, 1);
+        assert_eq!(
+            view.highlight_analysis()
+                .unwrap()
+                .display_diagnostics()
+                .filter(|d| d.kind.is_error())
+                .count(),
+            1
+        );
+        assert!(view.interactive_links().is_empty());
+        assert!(view.hocon_usage_lenses().is_none());
+        assert!(view.first_error().is_none());
+        assert_eq!(view.pending_hocon_usage_labels().unwrap()[0].count, 1);
+
+        // Независимая локальная проверка исправляет ошибку, не убирая
+        // прежнюю временную подпись на ожидании полного индекса.
+        view.set_syntax_analysis(SyntaxAnalysis::Provider("Synthetic", local(vec![])));
+        assert_eq!(view.published_counts().unwrap().errors, 0);
+        assert_eq!(view.pending_hocon_usage_labels().unwrap()[0].count, 1);
+        assert!(!view.has_reference_link(&(0..3)));
+
+        // Полученный результат с пустым набором заменяет прежнюю геометрию.
+        view.set_language_navigation(
+            vec![],
+            HoconUsageLenses {
+                stamp: 2,
+                path: target,
+                complete: true,
+                declarations_complete: true,
+                declarations: vec![],
+            },
+        );
+        assert!(view.pending_hocon_usage_labels().is_none());
+        assert!(view.interactive_links().is_empty());
+        assert!(view.diagnostics_current());
+    }
 
     #[test]
     fn version_change_revokes_published_result_even_during_typing() {

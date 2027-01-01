@@ -242,6 +242,46 @@ impl WorkspaceContext {
     }
 }
 
+pub(super) fn retain_pending_function_colors(preview: &PreviewText, data: &mut wire::Analysis) {
+    use crate::workspace::SyntaxAnalysis;
+    let Some(SyntaxAnalysis::Provider(_, old)) = preview.highlight_analysis() else {
+        return;
+    };
+    let mut previous = Vec::new();
+    for token in &old.syntax.highlights {
+        if token.kind != wire::HighlightRole::Function {
+            continue;
+        }
+        let Some(range) = wire::Span::from_bytes(token.range.clone()) else {
+            continue;
+        };
+        let Some(_) = preview.text.get(range.bytes()) else {
+            continue;
+        };
+        let start = data
+            .highlights
+            .partition_point(|h| h.range.end <= range.start);
+        // Новый локальный разбор уже доказал, что это не комментарий,
+        // строка или другой токен с собственной семантикой.
+        if data.highlights[start..]
+            .iter()
+            .take_while(|h| h.range.start < range.end)
+            .all(|h| {
+                matches!(
+                    h.role,
+                    wire::HighlightRole::Text | wire::HighlightRole::Function
+                )
+            })
+        {
+            previous.push(wire::Highlight {
+                range,
+                role: wire::HighlightRole::Function,
+            });
+        }
+    }
+    overlay_highlights(&mut data.highlights, previous);
+}
+
 fn overlay_highlights(base: &mut Vec<wire::Highlight>, overlay: Vec<wire::Highlight>) {
     if overlay.is_empty() {
         return;

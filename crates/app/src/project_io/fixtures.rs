@@ -57,7 +57,7 @@ impl Drop for Sandbox {
     }
 }
 
-pub(super) fn complete(state: &mut Presentation, repo: &ProjectRepository, effect: Effect) {
+pub(crate) fn complete(state: &mut Presentation, repo: &ProjectRepository, effect: Effect) {
     if let Effect::Project(operation) = effect {
         let completion = execute_fixture(
             Ok(repo.clone()),

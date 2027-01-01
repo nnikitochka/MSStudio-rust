@@ -995,6 +995,34 @@ impl Workspace {
         self.publish_language_preview(id, preview)
     }
 
+    pub(crate) fn defer_language_workspace(&mut self, id: FileId) -> bool {
+        let Some(mut preview) = self.document(id) else {
+            return false;
+        };
+        if !preview.defer_language_workspace() {
+            return false;
+        }
+        self.publish_language_preview(id, preview)
+    }
+
+    pub(crate) fn publish_elapsed_language_preview(
+        &mut self,
+        id: FileId,
+        completed: &PreviewText,
+    ) -> bool {
+        let Some(mut current) = self.document(id) else {
+            return false;
+        };
+        if current.diagnostics_current() {
+            return false;
+        }
+        let Some(map) = self.elapsed_source_map(id, completed) else {
+            return false;
+        };
+        current.publish_elapsed_analysis(completed, Some(&map));
+        self.publish_language_preview(id, current)
+    }
+
     pub(crate) fn publish_language_preview(&mut self, id: FileId, preview: PreviewText) -> bool {
         let Some(old) = self.editor_metadata(id) else {
             return false;

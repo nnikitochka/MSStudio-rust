@@ -49,6 +49,7 @@ impl DocumentStamp {
 
     pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
         self.file == other.file
+            && self.path == other.path
             && self.generation == other.generation
             && self.same_context(other)
             && self.text.same_identity(&other.text)
@@ -86,6 +87,19 @@ impl Presentation {
 
     pub(crate) fn invalidate_language_preview(&mut self, file: FileId) -> bool {
         self.workspace.invalidate_language_preview(file)
+    }
+
+    pub(crate) fn defer_language_workspace(&mut self, file: FileId) -> bool {
+        self.workspace.defer_language_workspace(file)
+    }
+
+    pub(crate) fn publish_elapsed_language_preview(
+        &mut self,
+        file: FileId,
+        preview: &PreviewText,
+    ) -> bool {
+        self.workspace
+            .publish_elapsed_language_preview(file, preview)
     }
 
     pub(crate) fn publish_language_preview(

@@ -132,6 +132,14 @@ impl WorkspaceIo {
         .flatten()
     }
 
+    /// Индекс ещё строится для этого владельца, а не отсутствует окончательно.
+    pub(crate) fn awaiting(&self, active: &ActiveDocument) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| !job.failed && job.accepts(active))
+            && self.snapshot(active).is_none()
+    }
+
     fn clear(&mut self) -> bool {
         self.job.take().is_some()
     }

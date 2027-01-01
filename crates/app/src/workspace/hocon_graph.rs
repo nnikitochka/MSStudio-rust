@@ -178,7 +178,7 @@ fn range_order(range: &Range<usize>) -> (usize, usize) {
 }
 
 impl PreviewMetadata {
-    fn take_visual_usage_labels(&mut self) -> Option<Arc<Vec<HoconUsageLabel>>> {
+    pub(super) fn take_visual_usage_labels(&mut self) -> Option<Arc<Vec<HoconUsageLabel>>> {
         let pending = self.pending_hocon_usage_labels.take();
         let Some(snapshot) = self.hocon_usage_lenses.take() else {
             return pending;

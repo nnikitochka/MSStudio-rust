@@ -601,6 +601,7 @@ impl SyntaxAnalysis {
             match (self, completed) {
                 $((Self::$v(a),Self::$v(b)) => typed!(a,b,if let Some(Self::$v(c))=live {Some(c)} else {None},$neutral),)+
                 (Self::Script(ka,a),Self::Script(kb,b)) if ka==kb => typed!(a,b,if let Some(Self::Script(kc,c))=live && ka==kc {Some(c)} else {None},|k| k),
+                (Self::Provider(ka,a),Self::Provider(kb,b)) if ka==kb => typed!(a.syntax,b.syntax,if let Some(Self::Provider(kc,c))=live && ka==kc {Some(&c.syntax)} else {None},|k| k),
                 _ => {}
             }
         }; }

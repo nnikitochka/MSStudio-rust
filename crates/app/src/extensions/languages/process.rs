@@ -28,6 +28,7 @@ pub(crate) struct Input {
     pub(crate) snapshot: Snapshot,
     pub(crate) preview: PreviewText,
     pub(crate) workspace: Option<super::WorkspaceContext>,
+    pub(crate) workspace_pending: bool,
     pub(crate) operation: Operation,
     pub(crate) artifacts: Option<Arc<crate::domain::projects::BuildArtifacts>>,
 }
@@ -148,6 +149,7 @@ fn execute(
         snapshot,
         mut preview,
         workspace,
+        workspace_pending,
         operation,
         artifacts,
     } = input;
@@ -180,6 +182,15 @@ fn execute(
             let projection = workspace
                 .as_ref()
                 .and_then(|context| context.analyze(&preview, &mut data));
+            if projection.is_none() && workspace_pending {
+                // Локальные диагностики обновляются независимо от готовности
+                // индекса. Временная окраска неизменённых функций и счётчики
+                // остаются визуальными; старые цели в IPC не передаются.
+                preview.defer_language_workspace();
+                super::workspace::retain_pending_function_colors(&preview, &mut data);
+            } else {
+                preview.clear_pending_language_usages();
+            }
             let analysis = Analysis::from_response(&preview.text, data);
             preview.set_syntax_analysis(SyntaxAnalysis::Provider(provider.name(), analysis));
             if let Some((links, usages)) = projection {
