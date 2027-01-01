@@ -33,6 +33,9 @@ use std::{
     },
 };
 
+mod worker;
+use worker::PreviewWorker;
+
 fn task<T: Send + 'static>(
     ctx: &Context,
     name: &'static str,
@@ -149,6 +152,7 @@ pub(in crate::ui) struct Runtime {
     enabled: bool,
     revision: u64,
     preview: Option<PreviewJob>,
+    preview_worker: Option<PreviewWorker>,
 }
 
 fn read_custom(path: &Path) -> Option<Vec<u8>> {
@@ -561,6 +565,12 @@ impl Runtime {
             _ => PreviewMode::Ide,
         };
         let enabled = prefs.enabled;
+        if !enabled || state.color_preview_target().is_none() {
+            // При закрытии документа/отключении форматирования очередь
+            // закрывается. Текущий PreviewJob всё ещё проходит штатную
+            // проверку ревизии; UI не ждёт завершения потока.
+            self.preview_worker = None;
+        }
         let resources_pending = match &prefs.font {
             ColorPreviewFont::Minecraft => self.awaiting_local_bundle(needs_bundle),
             ColorPreviewFont::Custom(path) => {
@@ -633,9 +643,9 @@ impl Runtime {
                                         texture,
                                         width: bitmap.width,
                                         height: bitmap.height,
-                                        obfuscation: bitmap.obfuscation.map(|ink| {
-                                            crate::ui::obfuscation::GameInk::new(ink, ctx)
-                                        }),
+                                        obfuscation: bitmap
+                                            .obfuscation
+                                            .map(crate::ui::obfuscation::GameInk::new),
                                         fallbacks: bitmap.fallbacks,
                                         caret_x: bitmap.caret_x,
                                     })
@@ -693,7 +703,7 @@ impl Runtime {
         let tint = color(ISLAND_DARK.primary);
         let include_plain = self.include_plain;
         let texture_limit = ctx.input(|input| input.max_texture_side);
-        if let Some(rx) = task(ctx, "msstudio-color-preview", move || {
+        if let Some(rx) = PreviewWorker::submit(&mut self.preview_worker, ctx, move || {
             let PreparedBatch {
                 mut rows,
                 summaries,

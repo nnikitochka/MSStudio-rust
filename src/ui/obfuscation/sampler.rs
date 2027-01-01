@@ -61,6 +61,10 @@ struct Worker {
 
 impl Worker {
     fn new() -> Option<Self> {
+        Self::with_idle(Duration::from_secs(10))
+    }
+
+    fn with_idle(idle: Duration) -> Option<Self> {
         let (submit, rx) = mpsc::sync_channel::<Work>(1);
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let target = inbox.clone();
@@ -70,7 +74,7 @@ impl Worker {
                 // Пока очередь пуста, поток спит; затем полностью
                 // освобождается. У worker нет Context: только видимая
                 // анимация UI задаёт repaint, никакого busy loop.
-                while let Ok(work) = rx.recv_timeout(Duration::from_secs(1)) {
+                while let Ok(work) = rx.recv_timeout(idle) {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         sample_visible(&work.rows)
                     }))
@@ -386,9 +390,10 @@ impl Sampler {
                     self.worker = None;
                 }
             }
-        } else if !self.busy {
-            self.worker = None;
         }
+        // Короткое раскрытие строки под кареткой и технически скрытый
+        // кадр освобождают выборки, но не раскручивают новый worker сразу
+        // после следующего показа. Сам OS-поток заснёт и завершится по idle.
     }
 }
 
@@ -578,6 +583,35 @@ mod tests {
         assert!(!state.muted(owner, &catalog));
         state.ready(&catalog, owner, &keys, 3);
         assert_eq!(state.requests.len(), 1);
+    }
+
+    #[test]
+    fn sampler_short_hidden_pass_reuses_worker_without_retaining_samples() {
+        let (catalog, bucket) = fixture();
+        let owner = Id::unique("sampler-hidden-worker");
+        let mut state = Sampler {
+            worker: Worker::new(),
+            ..Default::default()
+        };
+        let original = state.worker.as_ref().unwrap().inbox.clone();
+        let keys = [(bucket, 0)];
+        state.ready(&catalog, owner, &keys, 1);
+        // Публикация реального pass завершилась; следующий viewport скрыт.
+        state.pass += 1;
+        state.end();
+        assert!(state.progress.is_empty() && state.requests.is_empty() && state.answers.is_empty());
+        assert!(Arc::ptr_eq(
+            &original,
+            &state.worker.as_ref().unwrap().inbox
+        ));
+        assert!(!original.lock().unwrap().active);
+        state.pass += 1;
+        state.ready(&catalog, owner, &keys, 2);
+        state.end();
+        assert!(Arc::ptr_eq(
+            &original,
+            &state.worker.as_ref().unwrap().inbox
+        ));
     }
 
     #[test]

@@ -17,7 +17,8 @@ mod unihex;
 
 pub use catalog::{GlyphSamples, ObfuscationCache, ObfuscationCatalog, ObfuscationSprite};
 pub use obfuscation::{
-    InkAtlas, InkMetrics, LoadedObfuscation, ObfuscatedCell, ObfuscatedInk, obfuscation_index,
+    InkAtlas, InkImage, InkMetrics, LoadedObfuscation, ObfuscatedCell, ObfuscatedInk,
+    obfuscation_index,
 };
 pub use scene::{SceneBounds, SceneGeometry, SceneLimits};
 

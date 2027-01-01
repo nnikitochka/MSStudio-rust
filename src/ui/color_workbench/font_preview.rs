@@ -352,9 +352,7 @@ impl State {
         self.ready = Some(FontPreviewImage {
             texture,
             geometry,
-            obfuscation: raster
-                .obfuscation
-                .map(|ink| crate::ui::obfuscation::GameInk::new(ink, ctx)),
+            obfuscation: raster.obfuscation.map(crate::ui::obfuscation::GameInk::new),
             fallbacks: raster.fallbacks,
             truncated: raster.truncated,
         });

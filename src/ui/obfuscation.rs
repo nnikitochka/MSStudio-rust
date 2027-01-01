@@ -5,7 +5,7 @@ use eframe::egui::{
     vec2,
 };
 use msstudio::minecraft_fonts::render::{
-    GlyphSamples, InkMetrics, ObfuscatedCell, ObfuscatedInk, obfuscation_index,
+    GlyphSamples, InkImage, InkMetrics, ObfuscatedCell, ObfuscatedInk, obfuscation_index,
 };
 use std::{
     sync::{
@@ -64,6 +64,7 @@ struct Layer {
     key: Option<Key>,
     texture: Option<TextureHandle>,
     metrics: Vec<InkMetrics>,
+    first: Option<InkImage>,
     mesh: Option<Arc<Mesh>>,
 }
 
@@ -74,20 +75,10 @@ pub(super) struct GameInk {
 }
 
 impl GameInk {
-    pub(super) fn new(mut ink: ObfuscatedInk, ctx: &Context) -> Self {
+    pub(super) fn new(mut ink: ObfuscatedInk) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let frame = ink
-            .first_frame
-            .take()
-            .expect("первый кадр подготовлен worker");
-        let texture = ctx.load_texture(
-            "minecraft-mask-ink",
-            egui::ColorImage::from_rgba_unmultiplied(ink.atlas.size, &frame.rgba),
-            TextureOptions::NEAREST,
-        );
         let layer = Layer {
-            texture: Some(texture),
-            metrics: frame.metrics,
+            first: ink.first_frame.take(),
             ..Layer::default()
         };
         Self {
@@ -105,7 +96,8 @@ impl GameInk {
 
     pub(super) fn retained_bytes(&self) -> usize {
         let state = self.layer.lock().unwrap();
-        self.ink.cells.capacity() * size_of::<ObfuscatedCell>()
+        state.first.as_ref().map_or(0, InkImage::bytes)
+            + self.ink.cells.capacity() * size_of::<ObfuscatedCell>()
             + state.metrics.capacity() * size_of::<InkMetrics>()
             + state.mesh.as_ref().map_or(0, |m| {
                 m.vertices.capacity() * size_of::<egui::epaint::Vertex>()
@@ -145,6 +137,7 @@ impl GameInk {
         });
         let key = Key { rect, clip, scale };
         let mut layer = self.layer.lock().unwrap();
+        layer.initialize_visible(painter.ctx(), &self.ink);
         let mut redraw = layer.key != Some(key);
         if animated && animation_enabled(painter.ctx()) {
             let hash = rows.clone().fold(self.seed, |key, (_, c)| {
@@ -197,6 +190,30 @@ impl GameInk {
 }
 
 impl Layer {
+    fn initialize_visible(&mut self, ctx: &Context, ink: &ObfuscatedInk) {
+        let Some(first) = self.first.take() else {
+            return;
+        };
+        let mut image = egui::ColorImage::filled(ink.atlas.size, Color32::TRANSPARENT);
+        image.pixels[0] = Color32::WHITE;
+        let stride = ink.atlas.size[0];
+        self.metrics = vec![InkMetrics::default(); ink.cells.len()];
+        first.visit(ink, |slot, extent, sprite| {
+            let [x, y] = ink.atlas.slot(slot);
+            let (metrics, sprite) = ink.atlas.measured(extent, sprite);
+            self.metrics[slot] = metrics;
+            ink.atlas.draw_rows(metrics, sprite, |dy, row| {
+                let start = (y + dy) * stride + x;
+                for (dst, src) in image.pixels[start..start + row.len() / 4]
+                    .iter_mut()
+                    .zip(row.chunks_exact(4))
+                {
+                    *dst = Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]);
+                }
+            });
+        });
+        self.texture = Some(ctx.load_texture("minecraft-mask-ink", image, TextureOptions::NEAREST));
+    }
     /// Слоты постоянно принадлежат ячейкам. При запоздалой или ограниченной
     /// выборке остальные символы не исчезают и не выдают исходный текст.
     fn update(
@@ -370,7 +387,20 @@ mod tests {
                 .is_err()
         );
         let ctx = Context::default();
-        let ink = GameInk::new(raster.obfuscation.unwrap(), &ctx);
+        let ink = GameInk::new(raster.obfuscation.unwrap());
+        assert!(ink.layer.lock().unwrap().texture.is_none());
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            ink.paint(
+                ui.painter(),
+                Rect::from_min_size(pos2(1e6, 0.), vec2(200., 20.)),
+                1.,
+            );
+        })
+        .drop_without_applying_deltas();
+        assert!(
+            ink.layer.lock().unwrap().texture.is_none(),
+            "prefetched row не создаёт текстуру"
+        );
         let mut identity = None;
         let mut active_uploads = 0;
         for n in 0..40 {

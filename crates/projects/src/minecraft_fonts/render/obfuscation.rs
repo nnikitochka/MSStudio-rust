@@ -1,6 +1,6 @@
 //! Маска меняет только нарисованный глиф. Исходный текст, перенос,
 //! продвижения и координаты ввода были определены до выбора его замены.
-use super::{ObfuscationCatalog, ObfuscationSprite};
+use super::{GlyphSamples, ObfuscationCatalog, ObfuscationSprite};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -74,11 +74,7 @@ impl ObfuscatedInk {
         if bytes > 4_000_000 {
             return;
         }
-        let mut frame = InkImage {
-            rgba: vec![0; bytes],
-            metrics: vec![InkMetrics::default(); self.cells.len()],
-        };
-        frame.rgba[..4].fill(255);
+        let mut frame = InkImage { parts: Vec::new() };
         let keys = self
             .cells
             .iter()
@@ -99,16 +95,7 @@ impl ObfuscatedInk {
                     Err(_) => break None,
                 }
             };
-            for (i, &(bucket, index)) in keys[start..end].iter().enumerate() {
-                let sprite = samples.as_ref().and_then(|s| s.sprite(bucket, index));
-                frame.metrics[start + i] = self.atlas.write(
-                    &mut frame.rgba,
-                    self.atlas.size[0],
-                    self.atlas.slot(start + i),
-                    self.catalog.bucket_extent(bucket),
-                    sprite,
-                );
-            }
+            frame.parts.push((start, end, samples));
             start = end;
         }
         self.first_frame = Some(frame);
@@ -135,22 +122,7 @@ impl InkAtlas {
         extent: [usize; 2],
         sprite: Option<ObfuscationSprite<'_>>,
     ) -> InkMetrics {
-        let extent = [extent[0].min(self.tile[0]), extent[1].min(self.tile[1])];
-        let sprite = sprite.filter(|&s| self.fits(extent, s));
-        let metrics = sprite.map_or_else(
-            || InkMetrics {
-                width: extent[0].min(10) as u8,
-                height: extent[1].min(16) as u8,
-                ascent: 14,
-                bold_offset: 2,
-            },
-            |s| InkMetrics {
-                width: s.width as u8,
-                height: s.height as u8,
-                ascent: s.ascent as i8,
-                bold_offset: s.bold_offset as i8,
-            },
-        );
+        let (metrics, sprite) = self.measured(extent, sprite);
         let w = usize::from(metrics.width);
         let h = usize::from(metrics.height);
         if w == 0 || h == 0 {
@@ -167,13 +139,53 @@ impl InkAtlas {
         if !end.is_some_and(|end| end <= image.len()) {
             return InkMetrics::default();
         }
+        self.draw_rows(metrics, sprite, |y, row| {
+            let off = ((at[1] + y) * stride + at[0]) * 4;
+            image[off..off + row.len()].copy_from_slice(row);
+        });
+        metrics
+    }
+    pub fn measured<'a>(
+        &self,
+        extent: [usize; 2],
+        sprite: Option<ObfuscationSprite<'a>>,
+    ) -> (InkMetrics, Option<ObfuscationSprite<'a>>) {
+        let extent = [extent[0].min(self.tile[0]), extent[1].min(self.tile[1])];
+        let sprite = sprite.filter(|&s| self.fits(extent, s));
+        let metrics = sprite.map_or_else(
+            || InkMetrics {
+                width: extent[0].min(10) as u8,
+                height: extent[1].min(16) as u8,
+                ascent: 14,
+                bold_offset: 2,
+            },
+            |s| InkMetrics {
+                width: s.width as u8,
+                height: s.height as u8,
+                ascent: s.ascent as i8,
+                bold_offset: s.bold_offset as i8,
+            },
+        );
+        (metrics, sprite)
+    }
+
+    pub fn draw_rows(
+        &self,
+        metrics: InkMetrics,
+        sprite: Option<ObfuscationSprite<'_>>,
+        mut row: impl FnMut(usize, &[u8]),
+    ) {
+        // Все поддерживаемые провайдеры ограничивают размеры маски 64×64.
+        // Размер принятых метрик независимо ограничивается проверенным tile.
+        let w = usize::from(metrics.width);
+        let h = usize::from(metrics.height);
+        let mut scratch = [0u8; 255 * 4];
+        let bytes = &mut scratch[..w * 4];
         for y in 0..h {
-            let offset = ((at[1] + y) * stride + at[0]) * 4;
-            let row = &mut image[offset..offset + w * 4];
             if let Some(s) = sprite {
-                s.write_row(y, row);
+                s.write_row(y, bytes);
             } else {
-                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                for (x, pixel) in bytes.chunks_exact_mut(4).enumerate() {
                     let a = if x < 2 || x + 2 >= w || y < 2 || y + 2 >= h {
                         255
                     } else {
@@ -182,8 +194,8 @@ impl InkAtlas {
                     pixel.copy_from_slice(&[255, 255, 255, a]);
                 }
             }
+            row(y, bytes);
         }
-        metrics
     }
     pub fn slot(&self, index: usize) -> [usize; 2] {
         [
@@ -195,8 +207,39 @@ impl InkAtlas {
 
 #[derive(Debug)]
 pub struct InkImage {
-    pub rgba: Vec<u8>,
-    pub metrics: Vec<InkMetrics>,
+    parts: Vec<(usize, usize, Option<GlyphSamples>)>,
+}
+
+impl InkImage {
+    pub fn bytes(&self) -> usize {
+        self.parts.capacity() * size_of::<(usize, usize, Option<GlyphSamples>)>()
+            + self
+                .parts
+                .iter()
+                .filter_map(|(_, _, s)| s.as_ref())
+                .map(GlyphSamples::bytes)
+                .sum::<usize>()
+    }
+
+    /// Показывает готовые однобитные/цветные маски первого кадра. Вызов
+    /// не читает диск и не требует отдельного RGBA-буфера на всё изображение.
+    pub fn visit(
+        &self,
+        ink: &ObfuscatedInk,
+        mut emit: impl FnMut(usize, [usize; 2], Option<ObfuscationSprite<'_>>),
+    ) {
+        for (start, end, samples) in &self.parts {
+            for (i, c) in ink.cells[*start..*end].iter().enumerate() {
+                let key =
+                    obfuscation_index(0, u64::from(c.source), ink.catalog.bucket_len(c.bucket));
+                emit(
+                    start + i,
+                    ink.catalog.bucket_extent(c.bucket),
+                    samples.as_ref().and_then(|s| s.sprite(c.bucket, key)),
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
