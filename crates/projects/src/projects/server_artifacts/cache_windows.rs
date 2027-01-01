@@ -186,7 +186,7 @@ pub(in crate::projects) fn write_slot(
             }
         })
         .ok_or(io::ErrorKind::AlreadyExists)??;
-    let result = (|| {
+    let result: io::Result<bool> = (|| {
         private_permissions(&file)?;
         if file_identity(&file)?.links != 1 {
             return Err(io::ErrorKind::InvalidData.into());
