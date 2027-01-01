@@ -67,7 +67,20 @@ pub(crate) struct Document {
 }
 
 impl Document {
+    #[cfg(test)]
     pub fn read(source: &str, dialect: LineDialect) -> Self {
+        Self::read_with(source, dialect, false)
+    }
+
+    pub fn for_profile(source: &str, profile: &crate::Profile) -> Self {
+        Self::read_with(
+            source,
+            profile.line_dialect(),
+            crate::workspace::policy(profile).local,
+        )
+    }
+
+    fn read_with(source: &str, dialect: LineDialect, local_functions: bool) -> Self {
         let mut doc = Self::default();
         if source.len() > MAX_SOURCE_BYTES {
             doc.limited = true;
@@ -210,7 +223,7 @@ impl Document {
             let depth = active.len();
             let block = line
                 .section()
-                .then(|| block_kind(source, &line, parent, &doc.rows));
+                .then(|| block_kind(source, &line, parent, &doc.rows, local_functions));
             let local_lexical_issue = line.has_issue();
             if let Some(reason) = reason {
                 doc.report(line.indent.clone(), reason);
@@ -317,6 +330,10 @@ impl Document {
             }
             let tokens = &row.line.tokens;
             let declaration = if row.parent.is_none() && row.block == Some(Block::Function) {
+                let Some(head) = function_head(source, &row.line, true) else {
+                    continue;
+                };
+                let tokens = &tokens[head..];
                 let Some(name) = tokens
                     .get(1)
                     .filter(|name| identifier(&source[name.range.clone()]))
@@ -472,7 +489,27 @@ pub(crate) fn first_range(line: &Line) -> Range<usize> {
         .map_or_else(|| line.code.clone(), |token| token.range.clone())
 }
 
-fn block_kind(source: &str, line: &Line, parent: Option<usize>, rows: &[Row]) -> Block {
+/// Индекс слова function; local является частью заголовка только в поддерживающей версии.
+pub(crate) fn function_head(source: &str, line: &Line, local: bool) -> Option<usize> {
+    if line.head(source).eq_ignore_ascii_case("function") {
+        return Some(0);
+    }
+    (local
+        && line.head(source).eq_ignore_ascii_case("local")
+        && line
+            .tokens
+            .get(1)
+            .is_some_and(|t| source[t.range.clone()].eq_ignore_ascii_case("function")))
+    .then_some(1)
+}
+
+fn block_kind(
+    source: &str,
+    line: &Line,
+    parent: Option<usize>,
+    rows: &[Row],
+    local_functions: bool,
+) -> Block {
     let head = line.head(source);
     if parent.is_none() {
         let count = line.tokens.len();
@@ -483,7 +520,7 @@ fn block_kind(source: &str, line: &Line, parent: Option<usize>, rows: &[Row]) ->
                     .any(|name| head.eq_ignore_ascii_case(name))
         {
             Block::Event
-        } else if head.eq_ignore_ascii_case("function") {
+        } else if function_head(source, line, local_functions).is_some() {
             Block::Function
         } else if head.eq_ignore_ascii_case("command")
             && line

@@ -7,6 +7,8 @@ mod lexer;
 mod pattern;
 mod profile;
 mod semantic;
+mod workspace;
+pub use workspace::document_symbols;
 
 use std::ops::Range;
 

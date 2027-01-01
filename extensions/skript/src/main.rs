@@ -89,7 +89,10 @@ fn serve(
             context = Some(identity);
         }
         let needs_profile = !request.source.trim().is_empty()
-            || matches!(request.operation, wire::Operation::Complete { .. });
+            || matches!(
+                request.operation,
+                wire::Operation::Complete { .. } | wire::Operation::CompleteWorkspace { .. }
+            );
         if needs_profile && !loaded {
             profile = match (packages, context.as_ref().and_then(Option::as_ref)) {
                 (Some(packs), Some(identity)) => packs.profile(identity),
@@ -173,8 +176,23 @@ fn answer(request: &wire::Request, profile: &Profile) -> wire::Output {
                 hovers,
             })
         }
-        wire::Operation::Complete { caret } => {
-            let data = complete(&request.source, caret as usize, profile).and_then(|result| {
+        wire::Operation::IndexDocument => wire::Output::Symbols(
+            msstudio_skript_extension::document_symbols(&request.source, profile),
+        ),
+        wire::Operation::Complete { caret } | wire::Operation::CompleteWorkspace { caret } => {
+            let result = complete(&request.source, caret as usize, profile);
+            let mut insertion = None;
+            let completion = result.and_then(|result| {
+                insertion =
+                    result
+                        .function_insertion
+                        .and_then(|(range, prefix, append_parenthesis)| {
+                            Some(wire::FunctionInsertion {
+                                range: wire::Span::from_bytes(range)?,
+                                prefix,
+                                append_parenthesis,
+                            })
+                        });
                 Some(wire::Completion {
                     range: wire::Span::from_bytes(result.range)?,
                     prefix: result.prefix,
@@ -189,7 +207,14 @@ fn answer(request: &wire::Request, profile: &Profile) -> wire::Output {
                         .collect(),
                 })
             });
-            wire::Output::Completion(data)
+            if matches!(request.operation, wire::Operation::CompleteWorkspace { .. }) {
+                wire::Output::WorkspaceCompletion(wire::WorkspaceCompletion {
+                    completion,
+                    function_insertion: insertion,
+                })
+            } else {
+                wire::Output::Completion(completion)
+            }
         }
     }
 }

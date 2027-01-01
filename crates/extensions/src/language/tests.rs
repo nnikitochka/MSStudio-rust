@@ -182,3 +182,74 @@ fn versioned_json_rejects_unknown_fields_and_capabilities() {
         ProtocolError::InvalidEncoding
     );
 }
+
+#[test]
+fn workspace_facts_cannot_redirect_a_reference_or_invent_its_coordinates() {
+    let ask = request("α\r\n  call()", Operation::IndexDocument);
+    let at = ask.source.find("call").unwrap() as u32;
+    let good = FunctionCall {
+        name: "call".into(),
+        range: span(at, at + 4),
+        arguments: vec![],
+        line: 1,
+        column: 2,
+    };
+    let check = |call: FunctionCall| {
+        response(
+            &ask,
+            Output::Symbols(DocumentSymbols {
+                calls: vec![call],
+                ..Default::default()
+            }),
+        )
+        .validate(&ask)
+    };
+    assert_eq!(check(good.clone()), Ok(()));
+    assert!(
+        check(FunctionCall {
+            name: "fake".into(),
+            ..good.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        check(FunctionCall {
+            column: 30,
+            ..good.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        check(FunctionCall {
+            range: span(0, 1),
+            ..good
+        })
+        .is_err()
+    );
+    let forged = br#"{"api_version":1,"snapshot":{"request":1,"document":1,"context":1},"source":"","operation":{"kind":"index_document","path":"/other"}}"#;
+    assert_eq!(
+        Request::decode(forged).unwrap_err(),
+        ProtocolError::InvalidEncoding
+    );
+}
+
+#[test]
+fn workspace_completion_cannot_replace_neighboring_lines() {
+    let ask = request("foo\nbar", Operation::CompleteWorkspace { caret: 1 });
+    let result = |range| {
+        response(
+            &ask,
+            Output::WorkspaceCompletion(WorkspaceCompletion {
+                completion: None,
+                function_insertion: Some(FunctionInsertion {
+                    range,
+                    prefix: "f".into(),
+                    append_parenthesis: true,
+                }),
+            }),
+        )
+        .validate(&ask)
+    };
+    assert_eq!(result(span(0, 3)), Ok(()));
+    assert_eq!(result(span(0, 7)), Err(ProtocolError::InvalidData));
+}

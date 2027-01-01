@@ -15,7 +15,7 @@ const MAX_HOVER_BYTES: usize = 96 * 1024;
 const MAX_HOVER_DOCUMENT_BYTES: usize = 4096;
 
 pub fn analyze(source: &str, profile: &Profile) -> SkriptAnalysis {
-    let doc = Document::read(source, profile.line_dialect());
+    let doc = Document::for_profile(source, profile);
     let mut budget = MatchBudget::default();
     let symbols = SymbolIndex::new(&doc.symbols);
     let mut analysis = SkriptAnalysis {

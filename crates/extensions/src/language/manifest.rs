@@ -19,6 +19,8 @@ pub struct ProviderDescriptor {
     #[serde(default)]
     pub artifact_owner: Option<String>,
     pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_symbols: bool,
     #[serde(default)]
     pub exclusions: Vec<PathExclusion>,
 }

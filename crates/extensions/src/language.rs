@@ -2,6 +2,8 @@
 //! пригодным для редактора только после проверки относительно исходного снимка.
 
 mod framing;
+mod workspace;
+pub use workspace::*;
 mod manifest;
 pub use framing::read_frame;
 pub use manifest::ProviderDescriptor;
@@ -70,6 +72,8 @@ pub struct InstalledPlugin {
 pub enum Operation {
     Analyze,
     Complete { caret: u32 },
+    IndexDocument,
+    CompleteWorkspace { caret: u32 },
 }
 
 impl<'de> Deserialize<'de> for Operation {
@@ -81,10 +85,14 @@ impl<'de> Deserialize<'de> for Operation {
         enum Wire {
             Analyze {},
             Complete { caret: u32 },
+            IndexDocument {},
+            CompleteWorkspace { caret: u32 },
         }
         Ok(match Wire::deserialize(deserializer)? {
             Wire::Analyze {} => Self::Analyze,
             Wire::Complete { caret } => Self::Complete { caret },
+            Wire::IndexDocument {} => Self::IndexDocument,
+            Wire::CompleteWorkspace { caret } => Self::CompleteWorkspace { caret },
         })
     }
 }
@@ -107,6 +115,8 @@ pub struct Response {
 pub enum Output {
     Analysis(Analysis),
     Completion(Option<Completion>),
+    Symbols(DocumentSymbols),
+    WorkspaceCompletion(WorkspaceCompletion),
     Unavailable,
 }
 

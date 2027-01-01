@@ -46,7 +46,8 @@ impl Request {
         if self.source.len() > MAX_DOCUMENT_BYTES {
             return Err(ProtocolError::ResourceLimit);
         }
-        if let Operation::Complete { caret } = self.operation
+        if let Operation::Complete { caret } | Operation::CompleteWorkspace { caret } =
+            self.operation
             && !self.source.is_char_boundary(caret as usize)
         {
             return Err(ProtocolError::InvalidSpan);
@@ -79,6 +80,28 @@ impl Response {
         }
         match (&self.output, request.operation) {
             (Output::Analysis(data), Operation::Analyze) => data.validate(&request.source),
+            (Output::Symbols(data), Operation::IndexDocument) => data.validate(&request.source),
+            (Output::WorkspaceCompletion(data), Operation::CompleteWorkspace { caret }) => {
+                if let Some(completion) = &data.completion {
+                    completion.validate(&request.source, caret)?;
+                }
+                if let Some(slot) = &data.function_insertion {
+                    let replacement = span(&request.source, slot.range, true)?;
+                    if slot.range.start > caret || caret > slot.range.end {
+                        return Err(ProtocolError::InvalidSpan);
+                    }
+                    if replacement.contains(['\n', '\r'])
+                        || request
+                            .source
+                            .get(slot.range.start as usize..caret as usize)
+                            != Some(slot.prefix.as_str())
+                    {
+                        return Err(ProtocolError::InvalidData);
+                    }
+                    text(&slot.prefix, MAX_LABEL_BYTES, true, false)?;
+                }
+                Ok(())
+            }
             (Output::Completion(Some(data)), Operation::Complete { caret }) => {
                 data.validate(&request.source, caret)
             }

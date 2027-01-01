@@ -242,6 +242,7 @@ def release_descriptor(version, target, program, payload, publisher_key_id):
             "sha256": executable.sha256,
             "extensions": ["sk"],
             "artifact_owner": "Skript",
+            "workspace_symbols": True,
             "exclusions": exclusions,
         },
         "files": [file.as_record() for file in files],

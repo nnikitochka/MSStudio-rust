@@ -19,6 +19,7 @@ pub struct Candidate {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Completion {
+    pub function_insertion: Option<(Range<usize>, String, bool)>,
     pub range: Range<usize>,
     pub prefix: String,
     pub candidates: Vec<Candidate>,
@@ -40,7 +41,7 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
     if !source.is_char_boundary(caret) {
         return None;
     }
-    let doc = Document::read(source, profile.line_dialect());
+    let doc = Document::for_profile(source, profile);
     if doc.limited {
         return None;
     }
@@ -185,7 +186,11 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
                 starts_with(&name, prefix)
             };
             if prefix_accepted {
-                list.push(name, symbol_detail(symbol.kind));
+                if symbol.kind == SymbolKind::Function {
+                    list.push_function(name, symbol_detail(symbol.kind));
+                } else {
+                    list.push(name, symbol_detail(symbol.kind));
+                }
             }
         }
     }
@@ -253,7 +258,41 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
         }
     }
 
+    let function_insertion = if matches!(
+        context,
+        Context::Expression | Context::Condition | Context::Statement
+    ) && doc.is_confirmed_code(row.parent)
+    {
+        let start = prefix
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+            .last()
+            .map_or(caret, |(at, _)| range.start + at);
+        let token_prefix = &source[start..caret];
+        if (start == range.start
+            || start == caret
+            || source[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '(' || c == ','))
+            && (token_prefix.is_empty() || crate::document::identifier(token_prefix))
+        {
+            Some((
+                start..range.end,
+                token_prefix.to_owned(),
+                !source[range.end..line.range.end]
+                    .trim_start()
+                    .starts_with('('),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(Completion {
+        function_insertion,
         range,
         prefix: prefix.into(),
         candidates: list.values,
@@ -448,11 +487,21 @@ impl<'a> CandidateList<'a> {
     }
 
     fn push(&mut self, value: String, detail: &str) {
+        let identity = value.to_ascii_lowercase();
+        self.push_with_identity(value, detail, identity);
+    }
+
+    fn push_function(&mut self, value: String, detail: &str) {
+        let identity = value.clone();
+        self.push_with_identity(value, detail, identity);
+    }
+
+    fn push_with_identity(&mut self, value: String, detail: &str, identity: String) {
         if self.full()
             || value.trim().is_empty()
             || value.chars().any(char::is_control)
             || !starts_with(&value, self.prefix)
-            || !self.seen.insert(value.to_ascii_lowercase())
+            || !self.seen.insert(identity)
         {
             return;
         }
