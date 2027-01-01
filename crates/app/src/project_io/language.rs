@@ -96,6 +96,7 @@ impl LanguageIo {
             );
         }
         let mut fallback = active.preview.clone();
+        fallback.clear_pending_language_usages();
         let unavailable = crate::domain::provider::Analysis::unavailable(
             crate::domain::provider::DiagnosticKind::Unavailable,
         );
