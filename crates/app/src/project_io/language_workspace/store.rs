@@ -281,7 +281,9 @@ impl Store {
         let complete = self.inventory_complete
             && unknown.is_empty()
             && batch.all_overlays
-            && visible.values().all(|v| v.file.symbols.complete);
+            && visible
+                .values()
+                .all(|v| v.file.symbols.declarations_complete);
         Ok(WorkspaceSymbols {
             generation: batch.serial,
             complete,
@@ -314,6 +316,7 @@ mod tests {
     fn facts(s: &str) -> wire::DocumentSymbols {
         let name = s.trim().to_owned();
         wire::DocumentSymbols {
+            declarations_complete: true,
             complete: true,
             declarations: vec![wire::FunctionDeclaration {
                 range: wire::Span {
@@ -437,5 +440,29 @@ mod tests {
             .unwrap();
         assert!(!limited.complete);
         assert!(limited.documents.is_empty());
+    }
+    #[test]
+    fn incomplete_body_does_not_invalidate_unrelated_complete_declarations() {
+        let area = Sandbox::new();
+        let root = &area.0;
+        let a = file("a.sk");
+        fs::create_dir_all(root.join(a.parent().unwrap())).unwrap();
+        fs::write(root.join(&a), "alpha").unwrap();
+        let mut store = Store::new("signed-A", "2.12");
+        let index = store
+            .apply(
+                root,
+                batch(Some((vec![a.clone()], Some(true)))),
+                &AtomicBool::new(false),
+                |s| {
+                    let mut f = facts(s);
+                    f.complete = false;
+                    Ok(f)
+                },
+            )
+            .unwrap();
+        assert!(index.complete);
+        assert!(index.documents[&*a].symbols.declarations_complete);
+        assert!(!index.documents[&*a].symbols.complete);
     }
 }
