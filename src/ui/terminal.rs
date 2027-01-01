@@ -43,6 +43,7 @@ pub(super) enum Request {
     NewTab,
     Select(TabId),
     Close(TabId),
+    SelectAll(TabId),
     Copy(TabId),
     Paste(TabId),
     OpenLink(TabId),

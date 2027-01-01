@@ -272,6 +272,7 @@ enum ViewOp {
     Scrollback(ScrollbackAction),
     Bottom,
     Select(CellPosition, bool),
+    SelectAll,
     // One ordered local operation. Do not separately enqueue scrolling
     // and a viewport-relative selection point against changing history.
     AdvanceSelection(i32, u64),
@@ -294,6 +295,20 @@ impl ViewOp {
                 term.selection = None;
             }
             Self::AdvanceSelection(lines, _) => advance_selection(term, lines),
+            Self::SelectAll => {
+                // Полный диапазон текущей VT-сетки (включая scrollback),
+                // а не только видимые строки или отдельная копия вывода.
+                let mut selection = Selection::new(
+                    SelectionType::Simple,
+                    Point::new(term.topmost_line(), Column(0)),
+                    Side::Left,
+                );
+                selection.update(
+                    Point::new(term.bottommost_line(), term.last_column()),
+                    Side::Right,
+                );
+                term.selection = Some(selection);
+            }
             Self::Select(pos, start) => {
                 let point = viewport_to_point(
                     term.grid().display_offset(),
@@ -844,6 +859,10 @@ impl Session {
     }
     pub fn select(&self, pos: CellPosition, start: bool) {
         self.view(ViewOp::Select(pos, start));
+    }
+    pub fn select_all(&self) {
+        self.cancel_selection_advance();
+        self.view(ViewOp::SelectAll);
     }
     /// Двигает активный конец локального выделения в истории; не посылает
     /// клавиши, mouse-report или какие-либо другие байты в PTY.

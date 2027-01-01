@@ -9,9 +9,6 @@ use super::{
 };
 
 impl Pane {
-    fn mode(&self) -> Mode {
-        self.screen.borrow().as_ref().map_or(Mode::NONE, |s| s.mode)
-    }
     pub(super) fn send(&self, bytes: Vec<u8>) {
         if let Some(s) = self.session()
             && !s.input(Input::Bytes(bytes))
@@ -28,6 +25,13 @@ impl Pane {
             && msstudio::links::is_http_link(&address)
         {
             ctx.open_url(egui::OpenUrl::new_tab(address));
+        }
+    }
+
+    pub fn select_all(&self) {
+        self.cancel_local_drag();
+        if let Some(session) = self.session() {
+            session.select_all();
         }
     }
 
@@ -90,7 +94,13 @@ impl Pane {
     /// При передаче фокуса сохраняется только локальное выделение.
     /// Ввод в PTY разрешён со следующего кадра, когда фокус уже применён.
     fn keyboard_frame(&self, ctx: &Context, owner: FrameOwner, ambiguous: bool) {
-        let mode = self.mode();
+        let (mode, scroll_offset) = self
+            .screen
+            .borrow()
+            .as_ref()
+            .map_or((Mode::NONE, 0), |screen| {
+                (screen.mode, screen.scroll_offset)
+            });
         let mut state = self.keys.borrow_mut();
         let focused = ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
         let visible = focused && self.panel_visible.get();
@@ -150,8 +160,17 @@ impl Pane {
             return;
         }
         let bindings = keymap::active(ctx);
-        let intents = ctx
-            .input_mut(|i| reduce_input(&mut state, &mut i.events, i.modifiers, mode, &bindings));
+        let ctrl_a_selects = ctrl_a_selects_output(self.group, running, mode, scroll_offset);
+        let intents = ctx.input_mut(|i| {
+            reduce_input(
+                &mut state,
+                &mut i.events,
+                i.modifiers,
+                mode,
+                &bindings,
+                ctrl_a_selects,
+            )
+        });
         if self.group == SessionGroup::Shell && intents.contains(&Intent::NewTab) {
             self.cancel_local_drag();
             state.reset(ctx.input(|i| i.modifiers));
@@ -167,6 +186,7 @@ impl Pane {
                     self.send(bytes);
                 }
                 Intent::Text(text) if running => self.paste_text(text),
+                Intent::SelectAll => self.select_all(),
                 Intent::Copy => self.copy(ctx),
                 Intent::Paste if running => self.paste(),
                 _ => {}
@@ -483,6 +503,7 @@ impl Pane {
 pub(super) enum Intent {
     Bytes(Vec<u8>),
     Text(String),
+    SelectAll,
     Copy,
     Paste,
     NewTab,
@@ -511,12 +532,27 @@ impl KeyState {
 pub(super) fn pure_ctrl(m: Modifiers) -> bool {
     m.ctrl && !m.shift && !m.alt && !m.mac_cmd
 }
+/// Ctrl+A в обычной активной оболочке остаётся байтом readline. Серверный
+/// вывод, история оболочки и завершённые сеансы владеют локальным выделением.
+/// Активные TUI сохраняют свою управляющую клавишу и альтернативный экран.
+pub(super) fn ctrl_a_selects_output(
+    group: SessionGroup,
+    running: bool,
+    mode: Mode,
+    scroll_offset: usize,
+) -> bool {
+    !running
+        || (!mode.intersects(Mode::ALT_SCREEN | Mode::MOUSE_MODE)
+            && (group == SessionGroup::Server || scroll_offset != 0))
+}
+
 pub(super) fn reduce_input(
     state: &mut KeyState,
     events: &mut Vec<Event>,
     final_mods: Modifiers,
     mode: Mode,
     bindings: &Bindings,
+    ctrl_a_selects: bool,
 ) -> Vec<Intent> {
     let mut intents = Vec::new();
     fn bytes(intents: &mut Vec<Intent>, value: Vec<u8>) {
@@ -549,10 +585,18 @@ pub(super) fn reduce_input(
                 state.observe(*modifiers, *pressed);
                 let commands = [
                     (ActionId::TerminalNewTab, Intent::NewTab),
+                    (ActionId::TerminalSelectAll, Intent::SelectAll),
                     (ActionId::TerminalCopy, Intent::Copy),
                     (ActionId::TerminalPaste, Intent::Paste),
                 ];
                 for (action, intent) in commands {
+                    if action == ActionId::TerminalSelectAll
+                        && *key == KeyboardKey::A
+                        && pure_ctrl(*modifiers)
+                        && !ctrl_a_selects
+                    {
+                        continue;
+                    }
                     if bindings.matches_key(action, *key, *physical_key, *modifiers) {
                         if *key == KeyboardKey::V {
                             state.v_sent = *pressed;

@@ -111,3 +111,24 @@ fn keyboard_text_and_terminal_control_codes_are_not_remapped_by_accident() {
     }
     assert!(map.is_default());
 }
+
+#[test]
+fn terminal_select_all_is_the_only_contextual_ctrl_a_exception() {
+    use ActionId::*;
+    let mut map = Keymap::default();
+    let ctrl_a = ctrl(KeyCode::A);
+    let explicit = Binding::Stroke(Stroke {
+        key: KeyCode::A,
+        modifiers: Modifiers::CTRL_SHIFT,
+    });
+    assert_eq!(map.bindings(TerminalSelectAll, OTHER), &[explicit, ctrl_a]);
+    assert_eq!(map.conflict(TerminalSelectAll, OTHER, ctrl_a), None);
+    assert_eq!(
+        map.assign(TerminalCopy, OTHER, ctrl_a),
+        Err(KeymapIssue::Reserved)
+    );
+    assert_eq!(map.assign(TerminalSelectAll, OTHER, ctrl_a), Ok(true));
+    assert_eq!(map.bindings(TerminalSelectAll, OTHER), &[ctrl_a]);
+    assert_eq!(map.reset(TerminalSelectAll, OTHER), Ok(true));
+    assert!(map.is_default());
+}

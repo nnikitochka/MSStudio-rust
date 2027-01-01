@@ -571,6 +571,7 @@ fn reduce_default_input(
         modifiers,
         mode,
         &crate::ui::keymap::Bindings::default(),
+        false,
     )
 }
 
@@ -652,4 +653,56 @@ fn stopped_server_console_viewport_uses_current_panel_dimensions() {
         assert!(session.worker_done());
     }
     assert_eq!(pane.size.get(), initial);
+}
+
+#[test]
+fn terminal_select_all_consumes_the_shortcut_only_for_local_output() {
+    use super::interaction::ctrl_a_selects_output;
+    use crate::ui::keymap::Bindings;
+    for (group, running, mode, scroll_offset, local) in [
+        (SessionGroup::Server, true, Mode::NONE, 0, true),
+        (SessionGroup::Shell, true, Mode::NONE, 0, false),
+        (SessionGroup::Shell, true, Mode::NONE, 1, true),
+        (SessionGroup::Shell, false, Mode::NONE, 0, true),
+        (SessionGroup::Server, false, Mode::NONE, 0, true),
+        (SessionGroup::Server, true, Mode::ALT_SCREEN, 0, false),
+        (SessionGroup::Shell, true, Mode::MOUSE_MODE, 7, false),
+        (SessionGroup::Shell, false, Mode::ALT_SCREEN, 0, true),
+    ] {
+        let ctrl_a_selects = ctrl_a_selects_output(group, running, mode, scroll_offset);
+        assert_eq!(ctrl_a_selects, local);
+        for (modifiers, select) in [
+            (Modifiers::CTRL, local),
+            (Modifiers::CTRL | Modifiers::SHIFT, true),
+        ] {
+            let mut state = KeyState::default();
+            let mut events = vec![
+                Event::Key {
+                    key: KeyboardKey::A,
+                    physical_key: Some(KeyboardKey::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                release(KeyboardKey::A, modifiers),
+            ];
+            let intents = reduce_input(
+                &mut state,
+                &mut events,
+                Modifiers::NONE,
+                mode,
+                &Bindings::default(),
+                ctrl_a_selects,
+            );
+            assert_eq!(
+                intents,
+                if select {
+                    vec![Intent::SelectAll]
+                } else {
+                    vec![Intent::Bytes(vec![1])]
+                }
+            );
+            assert!(events.is_empty());
+        }
+    }
 }

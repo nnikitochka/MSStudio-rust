@@ -292,6 +292,13 @@ impl Pane {
                     };
                     vec![
                         Entry::Command {
+                            label: localization.text(Key::TerminalSelectAll),
+                            icon: None,
+                            enabled: true,
+                            shortcut: shortcut(ActionId::TerminalSelectAll),
+                            action: Request::SelectAll(tab),
+                        },
+                        Entry::Command {
                             label: localization.text(Key::TerminalCopy),
                             icon: Some(Icon::Copy),
                             enabled: true,

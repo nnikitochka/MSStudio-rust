@@ -539,6 +539,7 @@ fn clipboard_budget_counts_retained_utf8_not_trimmed_block_whitespace() {
 #[test]
 fn terminal_copy_rejects_full_scrollback_and_keeps_it_navigable() {
     let shared = Shared::new(Size::new(300, 8, 8, 19), palette(), || {});
+    shared.mail.status(Status::Exited(Some(0)));
     let session = Session {
         shared,
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -552,14 +553,8 @@ fn terminal_copy_rejects_full_scrollback_and_keeps_it_navigable() {
         for _ in 0..3008 {
             parser.advance(&mut *term, row.as_bytes());
         }
-        let mut selection = Selection::new(
-            SelectionType::Simple,
-            Point::new(term.topmost_line(), Column(0)),
-            Side::Left,
-        );
-        selection.update(Point::new(term.bottommost_line(), Column(299)), Side::Right);
-        term.selection = Some(selection);
     }
+    session.select_all();
     assert_eq!(session.selection(), SelectionText::TooLarge);
     let mut term = session.shared.term.lock().unwrap();
     assert_eq!(term.grid().history_size(), 3000);
@@ -718,4 +713,86 @@ fn resize_queued_at_pty_exit_and_failed_session_do_not_need_a_process() {
     failed.resize(target);
     wait_saved_resize(&failed, target);
     assert_eq!(failed.status(), Status::Failed(Failure::Pty));
+}
+
+#[test]
+fn select_all_uses_entire_history_in_live_and_saved_sessions() {
+    let size = Size::new(12, 4, 8, 19);
+    let expected = (0..30)
+        .map(|i| format!("ROW{i:02} 0123456789界e\u{301}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for status in [Status::Starting, Status::Exited(Some(0))] {
+        let session = saved_session(size, status.clone());
+        {
+            let mut term = session.shared.term.lock().unwrap();
+            let mut parser: Processor = Processor::new();
+            let ansi = format!("\x1b[31m{}\x1b[0m", expected.replace('\n', "\r\n"));
+            parser.advance(&mut *term, ansi.as_bytes());
+            assert!(term.history_size() > 0);
+        }
+        let apply_queued_view = || {
+            let view = std::mem::take(&mut session.shared.mail.queue.lock().unwrap().view);
+            session.shared.apply_view(view);
+        };
+        session.scroll(7);
+        apply_queued_view();
+        let before = session.screen(true).unwrap();
+        assert_eq!(before.scroll_offset, 7);
+        session.select_all();
+        if status.live() {
+            assert_eq!(session.selection(), SelectionText::Busy);
+        }
+        apply_queued_view();
+        assert_eq!(session.selection(), SelectionText::Text(expected.clone()));
+        let selected = session.screen(true).unwrap();
+        assert_eq!(selected.scroll_offset, before.scroll_offset);
+        assert_eq!(selected.history_size, before.history_size);
+        assert!(
+            selected
+                .cells
+                .iter()
+                .all(|cell| cell.background == palette().selection)
+        );
+        assert!(session.shared.mail.queue.lock().unwrap().input.is_empty());
+        // Нормальное выделение мышью заменяет полное; ввод продолжает
+        // возвращать вид к нижнему краю и снимать выделение, как до правки.
+        session.select(
+            CellPosition {
+                row: 1,
+                column: 0,
+                right_half: false,
+            },
+            true,
+        );
+        session.select(
+            CellPosition {
+                row: 1,
+                column: 2,
+                right_half: true,
+            },
+            false,
+        );
+        apply_queued_view();
+        assert!(
+            matches!(session.selection(), SelectionText::Text(text) if text.len() < expected.len())
+        );
+        session.bottom();
+        apply_queued_view();
+        assert_eq!(session.selection(), SelectionText::Empty);
+        assert_eq!(session.screen(true).unwrap().scroll_offset, 0);
+    }
+}
+
+#[test]
+fn explicit_select_all_does_not_expose_inactive_screen_history() {
+    let session = saved_session(Size::new(20, 3, 8, 19), Status::Exited(Some(0)));
+    {
+        let mut term = session.shared.term.lock().unwrap();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term, b"PRIVATE-MAIN\r\n\x1b[?1049hALT-SCREEN");
+    }
+    session.select_all();
+    assert!(matches!(session.selection(), SelectionText::Text(text)
+        if text.contains("ALT-SCREEN") && !text.contains("PRIVATE-MAIN")));
 }

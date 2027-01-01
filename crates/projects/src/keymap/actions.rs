@@ -93,6 +93,7 @@ actions! {
     TreeCopyPath: Tree => [key(M::CTRL_SHIFT, C)]; [key(M::CTRL_SHIFT, C)],
     TreeRename: Tree => [key(M::SHIFT, F6)]; [key(M::SHIFT, F6)],
     TreeDelete: Tree => [key(M::NONE, Delete)]; [key(M::NONE, Delete)],
+    TerminalSelectAll: Terminal => [key(M::CTRL_SHIFT, A), key(M::CTRL, A)]; [key(M::CMD, A), key(M::CTRL_SHIFT, A), key(M::CTRL, A)],
     TerminalCopy: Terminal => [key(M::CTRL_SHIFT, C)]; [key(M::CTRL_SHIFT, C), key(M::CMD, C), key(M::CMD, X)],
     TerminalPaste: Terminal => [key(M::CTRL_SHIFT, V)]; [key(M::CTRL_SHIFT, V), key(M::CMD, V)],
     TerminalNewTab: Terminal => [key(M::CTRL_SHIFT, T)]; [

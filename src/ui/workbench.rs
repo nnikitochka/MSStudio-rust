@@ -566,6 +566,9 @@ impl Studio {
                     }
                 }
                 terminal::Request::Close(id) => self.terminal.request_close(id, ui.ctx()),
+                terminal::Request::SelectAll(id) if self.terminal.owns(id) => {
+                    self.terminal.select_all();
+                }
                 terminal::Request::Copy(id) if self.terminal.owns(id) => {
                     self.terminal.copy(ui.ctx())
                 }

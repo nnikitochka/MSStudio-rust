@@ -558,6 +558,7 @@ pub(in crate::ui) fn action_key(action: ActionId) -> Key {
         ActionId::TreeCopyPath => Key::KeymapTreeCopyPath,
         ActionId::TreeRename => Key::KeymapTreeRename,
         ActionId::TreeDelete => Key::KeymapTreeDelete,
+        ActionId::TerminalSelectAll => Key::KeymapTerminalSelectAll,
         ActionId::TerminalCopy => Key::KeymapTerminalCopy,
         ActionId::TerminalPaste => Key::KeymapTerminalPaste,
         ActionId::TerminalNewTab => Key::KeymapTerminalNewTab,
