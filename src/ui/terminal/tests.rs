@@ -573,3 +573,83 @@ fn reduce_default_input(
         &crate::ui::keymap::Bindings::default(),
     )
 }
+
+#[test]
+fn stopped_server_console_viewport_uses_current_panel_dimensions() {
+    use crate::{
+        presentation::{Action, PanelId, Presentation},
+        theme::ISLAND_DARK,
+    };
+    use std::time::Instant;
+
+    let ctx = Context::default();
+    let mut pane = Pane::default();
+    pane.show_group(&ctx, Some(SessionGroup::Server));
+    let mut state = Presentation::default();
+    state.dispatch(Action::ActivatePanel(PanelId::Server));
+    let model = state.model().server.unwrap();
+    let render = |pane: &Pane, width, height| {
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            pane.draw(
+                ui,
+                Rect::from_min_size(pos2(40., 40.), vec2(width, height)),
+                &model,
+                Localization::russian(),
+                &ISLAND_DARK,
+                &mut Vec::new(),
+            );
+        })
+        .drop_without_applying_deltas();
+    };
+    render(&pane, 360., 120.);
+    // Без Java, shell или рабочих серверов: отказ до запуска процесса.
+    pane.sessions
+        .open(SessionGroup::Server, || TerminalTab {
+            session: Session::start(
+                Program::Shell(Directory::Unavailable),
+                Err(ProjectError::RootNotFound),
+                pane.size.get(),
+                ISLAND_DARK.terminal,
+                || {},
+            ),
+            server: None,
+            notice: Cell::new(None),
+            failure_reported: false,
+        })
+        .unwrap();
+    let session = pane.session().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !session.worker_done() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let initial = pane.size.get();
+    for (width, height) in [(640., 260.), (200., 260.), (200., 90.), (360., 120.)] {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            render(&pane, width, height);
+            let size = pane.size.get();
+            let grid = pane.grid.get().unwrap();
+            assert_eq!(
+                (grid.cols, grid.rows),
+                (size.columns as usize, size.rows as usize)
+            );
+            if pane
+                .screen
+                .borrow()
+                .as_ref()
+                .is_some_and(|screen| screen.columns == grid.cols && screen.rows == grid.rows)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stopped console is still using old dimensions"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(session.status(), Status::Failed(_)));
+        assert!(session.worker_done());
+    }
+    assert_eq!(pane.size.get(), initial);
+}

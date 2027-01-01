@@ -573,3 +573,149 @@ fn terminal_copy_rejects_full_scrollback_and_keeps_it_navigable() {
     drop(term);
     assert_eq!(session.selection(), SelectionText::Text("яяя".to_owned()));
 }
+
+fn saved_session(size: Size, status: Status) -> Session {
+    let shared = Shared::new(size, palette(), || {});
+    shared.mail.status(status);
+    Session {
+        shared,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        signal: None,
+        worker: None,
+    }
+}
+
+fn wait_saved_resize(session: &Session, expected: Size) -> Screen {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        {
+            let queue = session.shared.mail.queue.lock().unwrap();
+            if !queue.saved_reflow {
+                assert_eq!(queue.size, expected);
+                assert!(queue.resize.is_none() && queue.resizing.is_none());
+                assert!(queue.view.is_empty());
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "saved resize timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let screen = session.screen(true).unwrap();
+    assert_eq!(
+        (screen.columns, screen.rows),
+        (expected.columns as usize, expected.rows as usize)
+    );
+    assert!(session.worker_done());
+    screen
+}
+
+#[test]
+fn saved_terminal_resize_matches_live_vt_reflow_and_preserves_history() {
+    use alacritty_terminal::event::VoidListener;
+    let initial = Size::new(84, 9, 8, 19);
+    let session = saved_session(initial, Status::Exited(Some(0)));
+    let config = Config {
+        scrolling_history: HISTORY,
+        compact_history: true,
+        ..Default::default()
+    };
+    let mut reference = Term::new(config, &initial, VoidListener);
+    {
+        let mut term = session.shared.term.lock().unwrap();
+        let (mut parser, mut oracle): (Processor, Processor) = (Processor::new(), Processor::new());
+        for i in 0..550 {
+            let row = format!("ROW-{i:04} \x1b[31m{}界e\u{301}\x1b[0m\r\n", "x".repeat(91));
+            parser.advance(&mut *term, row.as_bytes());
+            oracle.advance(&mut reference, row.as_bytes());
+        }
+    }
+    session.scroll(120);
+    reference.scroll_display(Scroll::Delta(120));
+    for size in [
+        Size::new(84, 31, 8, 19),
+        Size::new(84, 4, 8, 19),
+        Size::new(48, 4, 8, 19),
+        Size::new(150, 21, 8, 19),
+        initial,
+    ] {
+        session.resize(size);
+        let screen = wait_saved_resize(&session, size);
+        reference.resize(size);
+        let term = session.shared.term.lock().unwrap();
+        assert_eq!(term.history_size(), reference.history_size());
+        assert_eq!(
+            term.grid().display_offset(),
+            reference.grid().display_offset()
+        );
+        assert_eq!(
+            screen.cells.len(),
+            size.columns as usize * size.rows as usize
+        );
+        for line in reference.topmost_line().0..reference.screen_lines() as i32 {
+            for col in 0..reference.columns() {
+                let point = Point::new(Line(line), Column(col));
+                assert_eq!(term.grid()[point], reference.grid()[point], "{point:?}");
+            }
+        }
+        drop(term);
+        session.resize(size);
+        assert!(!session.shared.mail.queue.lock().unwrap().saved_reflow);
+    }
+    session.scrollback(ScrollbackAction::Bottom);
+    let screen = session.screen(true).unwrap();
+    assert_eq!(screen.scroll_offset, 0);
+    assert_eq!(session.status(), Status::Exited(Some(0)));
+    assert!(!session.input(Input::Bytes(b"no process".to_vec())));
+}
+
+#[test]
+fn saved_reflow_coalesces_return_to_old_size_and_orders_pending_view() {
+    let initial = Size::new(60, 8, 8, 19);
+    let session = saved_session(initial, Status::Exited(Some(7)));
+    let mut term = session.shared.term.lock().unwrap();
+    let mut parser: Processor = Processor::new();
+    for i in 0..100 {
+        parser.advance(&mut *term, format!("{i:04} ROW\r\n").as_bytes());
+    }
+    let changed = Size::new(40, 20, 8, 19);
+    // Worker cannot reflow while this lock is held, but UI must not wait.
+    session.resize(changed);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while session.shared.mail.queue.lock().unwrap().resizing != Some(changed) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    session.resize(initial);
+    session.scroll(12);
+    session.scroll(-3);
+    assert_eq!(
+        session.shared.mail.queue.lock().unwrap().resize,
+        Some(initial)
+    );
+    assert!(session.screen(true).is_none());
+    drop(term);
+    let screen = wait_saved_resize(&session, initial);
+    assert_eq!(screen.scroll_offset, 9);
+    assert!(!session.shared.mail.view_pending.load(Ordering::Acquire));
+    assert_eq!(session.status(), Status::Exited(Some(7)));
+}
+
+#[test]
+fn resize_queued_at_pty_exit_and_failed_session_do_not_need_a_process() {
+    let initial = Size::default();
+    let session = saved_session(initial, Status::Starting);
+    let target = Size::new(100, 12, 9, 18);
+    session.resize(target);
+    session.shared.finish_pty(Status::Exited(Some(0)));
+    session.resize(target);
+    wait_saved_resize(&session, target);
+    assert_eq!(session.status(), Status::Exited(Some(0)));
+
+    let failed = saved_session(initial, Status::Failed(Failure::Pty));
+    failed.resize(target);
+    wait_saved_resize(&failed, target);
+    assert_eq!(failed.status(), Status::Failed(Failure::Pty));
+}

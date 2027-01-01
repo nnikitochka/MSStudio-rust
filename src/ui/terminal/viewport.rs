@@ -96,7 +96,7 @@ impl Pane {
             painter.galley(body.left_top(), galley, foreground);
             return;
         };
-        if ui.is_enabled() && self.active_live() {
+        if ui.is_enabled() {
             session.resize(size);
         }
         let mut cache = self.screen.borrow_mut();
@@ -105,7 +105,7 @@ impl Pane {
                 self.nerd_font.request_if_needed(ui.ctx(), &screen);
                 *cache = Some(screen);
             }
-            if session.dirty() && ui.is_enabled() && self.active_live() {
+            if session.dirty() && ui.is_enabled() {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
         }
@@ -114,24 +114,6 @@ impl Pane {
             self.scrollbar.borrow_mut().cancel();
             return;
         };
-        // An inactive tab may have exited at its previous dimensions. Keep
-        // its exact screen/history navigable in the clipped view; no UI reflow
-        // and no resize RPC to an already stopped worker.
-        let grid = if !self.active_live() {
-            Grid {
-                rect: Rect::from_min_size(
-                    body.min,
-                    vec2(screen.columns as f32 * cell.x, screen.rows as f32 * cell.y),
-                )
-                .intersect(body),
-                cols: screen.columns,
-                rows: screen.rows,
-                cell,
-            }
-        } else {
-            grid
-        };
-        self.grid.set(Some(grid));
         let painter = ui.painter().with_clip_rect(body);
         painter.rect_filled(body, 0., rgb(screen.background));
         // Fixed terminal cells: background runs and same-style ASCII glyph runs.
@@ -236,6 +218,8 @@ impl Pane {
             screen,
             palette,
             interactive: ui.is_enabled()
+                && screen.columns == grid.cols
+                && screen.rows == grid.rows
                 && !self.changes_owner()
                 && ui.ctx().input(|i| i.focused)
                 && !egui::Popup::is_any_open(ui.ctx())

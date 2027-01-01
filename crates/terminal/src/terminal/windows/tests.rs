@@ -129,7 +129,7 @@ fn real_conpty_accepts_input_and_resize_without_polling_idle() {
     wait_for_text(&session, "READY_123");
     session.resize(Size::new(100, 16, 8, 19));
     let deadline = Instant::now() + Duration::from_secs(3);
-    while *session.shared.mail.size.lock().unwrap() != Size::new(100, 16, 8, 19) {
+    while session.shared.mail.queue.lock().unwrap().size != Size::new(100, 16, 8, 19) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }

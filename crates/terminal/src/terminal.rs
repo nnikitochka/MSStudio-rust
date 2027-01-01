@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -368,11 +368,27 @@ struct Queue {
     view: VecDeque<ViewOp>,
     input: VecDeque<Input>,
     bytes: usize,
+    size: Size,
     resize: Option<Size>,
+    resizing: Option<Size>,
+    saved_reflow: bool,
     stop: bool,
     terminate: bool,
 }
 impl Queue {
+    fn request_resize(&mut self, size: Size) -> bool {
+        if self.resize.or(self.resizing).unwrap_or(self.size) == size {
+            return false;
+        }
+        self.resize = Some(size);
+        true
+    }
+
+    fn take_resize(&mut self) -> Option<Size> {
+        self.resizing = self.resize.take();
+        self.resizing
+    }
+
     fn push(&mut self, input: Input) -> bool {
         let len = input.len();
         if len == 0 {
@@ -402,7 +418,6 @@ struct Mailbox {
     colors: Mutex<Vec<ColorReply>>,
     status: Mutex<Status>,
     metrics: metrics::Slot,
-    size: Mutex<Size>,
     palette: TerminalPalette,
     visible: AtomicBool,
     dirty: AtomicBool,
@@ -420,7 +435,9 @@ impl Mailbox {
         }
     }
     fn status(&self, status: Status) {
-        let mut current = self.status.lock().unwrap();
+        self.publish_status(self.status.lock().unwrap(), status);
+    }
+    fn publish_status(&self, mut current: MutexGuard<'_, Status>, status: Status) {
         if !status.live() {
             self.metrics.set_enabled(false);
         }
@@ -451,7 +468,8 @@ impl EventListener for Listener {
             }
             Event::PtyWrite(text) => self.0.reply(text),
             Event::TextAreaSizeRequest(format) => {
-                self.0.reply(format(self.0.size.lock().unwrap().window()))
+                let window = self.0.queue.lock().unwrap().size.window();
+                self.0.reply(format(window))
             }
             Event::ColorRequest(index, format) => {
                 let mut colors = self.0.colors.lock().unwrap();
@@ -478,11 +496,13 @@ impl Shared {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         let mail = Arc::new(Mailbox {
-            queue: Default::default(),
+            queue: Mutex::new(Queue {
+                size,
+                ..Default::default()
+            }),
             colors: Default::default(),
             status: Mutex::new(Status::Starting),
             metrics: Default::default(),
-            size: Mutex::new(size),
             palette,
             visible: AtomicBool::new(true),
             dirty: AtomicBool::new(true),
@@ -505,6 +525,92 @@ impl Shared {
             server_process: Default::default(),
             mail,
         })
+    }
+
+    /// Единственный путь изменения VT-геометрии. PTY-адаптеры вызывают его
+    /// после успешного нативного resize, для сохранённого Term PTY не нужен.
+    fn resize_grid(&self, size: Size, saved: bool) {
+        let mut term = self.term.lock().unwrap();
+        term.resize(size);
+        if saved {
+            term.grid_mut().truncate();
+        }
+        let mut queue = self.mail.queue.lock().unwrap();
+        queue.size = size;
+        queue.resizing = None;
+        drop(queue);
+        drop(term);
+        self.mail.changed();
+    }
+
+    fn reject_resize(&self) {
+        self.mail.queue.lock().unwrap().resizing = None;
+    }
+
+    fn apply_view(&self, view: VecDeque<ViewOp>) {
+        if view.is_empty() {
+            return;
+        }
+        let mut term = self.term.lock().unwrap();
+        for op in view {
+            op.apply_current(&mut term, &self.mail.selection_epoch);
+        }
+        drop(term);
+        let queue = self.mail.queue.lock().unwrap();
+        if queue.view.is_empty() {
+            self.mail.view_pending.store(false, Ordering::Release);
+        }
+        drop(queue);
+        self.mail.changed();
+    }
+
+    fn finish_pty(&self, status: Status) {
+        // Никакого резерва строк после завершения процесса; запрос resize,
+        // пришедший до выхода, остаётся для сохранённого Term.
+        if let Ok(mut term) = self.term.lock() {
+            term.grid_mut().truncate();
+        }
+        let current = self.mail.status.lock().unwrap();
+        let mut queue = self.mail.queue.lock().unwrap();
+        queue.resizing = None;
+        queue.view.clear();
+        self.mail.view_pending.store(false, Ordering::Release);
+        drop(queue);
+        self.mail.publish_status(current, status);
+    }
+
+    fn start_saved_reflow(self: &Arc<Self>, queue: &mut Queue) {
+        if queue.saved_reflow || queue.resize.is_none() {
+            return;
+        }
+        queue.saved_reflow = true;
+        let shared = self.clone();
+        if std::thread::Builder::new()
+            .name("msstudio-terminal-reflow".into())
+            .spawn(move || shared.reflow_saved())
+            .is_err()
+        {
+            // Сохраняем последнее намерение для повторной попытки при
+            // следующем resize; снимок и статус завершённого PTY остаются.
+            queue.saved_reflow = false;
+        }
+    }
+
+    fn reflow_saved(&self) {
+        loop {
+            let (resize, view) = {
+                let mut queue = self.mail.queue.lock().unwrap();
+                if queue.resize.is_none() && queue.view.is_empty() {
+                    queue.saved_reflow = false;
+                    return;
+                }
+                (queue.take_resize(), std::mem::take(&mut queue.view))
+            };
+            if let Some(size) = resize {
+                self.resize_grid(size, true);
+            }
+            self.apply_view(view);
+        }
     }
 }
 
@@ -649,13 +755,21 @@ impl Session {
         self.shared.mail.overflow.swap(false, Ordering::AcqRel)
     }
     pub fn resize(&self, size: Size) {
-        let current = *self.shared.mail.size.lock().unwrap();
+        let status = self.shared.mail.status.lock().unwrap();
+        let live = status.live();
         let mut queue = self.shared.mail.queue.lock().unwrap();
-        if queue.resize.unwrap_or(current) != size {
+        let changed = queue.request_resize(size);
+        drop(status);
+        if changed {
             // Геометрия жеста больше не совпадает с сеткой: отвергаем
             // отложенные шаги ещё до worker reflow.
             self.cancel_selection_advance();
-            queue.resize = Some(size);
+        }
+        if !live {
+            // После Exited/Failed у сетки остаётся собственный жизненный
+            // цикл; pending-запрос мог быть оставлен уже завершившимся PTY.
+            self.shared.start_saved_reflow(&mut queue);
+        } else if changed {
             drop(queue);
             self.notify();
         }
@@ -676,8 +790,11 @@ impl Session {
         self.shared.mail.dirty.load(Ordering::Acquire)
     }
     fn view(&self, op: ViewOp) {
-        if self.status().live() {
-            let mut queue = self.shared.mail.queue.lock().unwrap();
+        let status = self.shared.mail.status.lock().unwrap();
+        let live = status.live();
+        let mut queue = self.shared.mail.queue.lock().unwrap();
+        drop(status);
+        if live || queue.saved_reflow {
             let room = queue.view.len() < 64;
             self.shared.mail.view_pending.store(true, Ordering::Release);
             match (queue.view.back_mut(), op) {
@@ -700,15 +817,20 @@ impl Session {
                 }
             }
             drop(queue);
-            self.notify();
-        } else if let Ok(mut term) = self.shared.term.try_lock() {
-            self.shared.mail.queue.lock().unwrap().view.clear();
-            self.shared
-                .mail
-                .view_pending
-                .store(false, Ordering::Release);
-            op.apply_current(&mut term, &self.shared.mail.selection_epoch);
-            self.shared.mail.changed();
+            if live {
+                self.notify();
+            }
+        } else {
+            drop(queue);
+            if let Ok(mut term) = self.shared.term.try_lock() {
+                self.shared.mail.queue.lock().unwrap().view.clear();
+                self.shared
+                    .mail
+                    .view_pending
+                    .store(false, Ordering::Release);
+                op.apply_current(&mut term, &self.shared.mail.selection_epoch);
+                self.shared.mail.changed();
+            }
         }
     }
     pub fn scroll(&self, delta: i32) {
@@ -815,6 +937,16 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        // Уже запущенный reflow закончит одну текущую операцию, не будит
+        // UI после закрытия вкладки и не обрабатывает оставшиеся запросы.
+        self.shared.mail.visible.store(false, Ordering::Release);
+        {
+            let mut queue = self.shared.mail.queue.lock().unwrap();
+            if queue.saved_reflow {
+                queue.resize = None;
+                queue.view.clear();
+            }
+        }
         self.stop();
         // Нормальное закрытие в UI асинхронно дожидается worker. При teardown
         // также даём owned child время завершиться и быть reap, без вечного join.

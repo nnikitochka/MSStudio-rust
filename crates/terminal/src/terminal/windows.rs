@@ -62,12 +62,7 @@ pub(super) fn start(
                 Ok(Err(failure)) => Status::Failed(failure),
                 Err(_) => Status::Failed(Failure::Worker),
             };
-            if let Ok(mut term) = shared.term.lock() {
-                term.grid_mut().truncate();
-            }
-            shared.mail.queue.lock().unwrap().view.clear();
-            shared.mail.view_pending.store(false, Ordering::Release);
-            shared.mail.status(status);
+            shared.finish_pty(status);
         })?;
     Ok((signal, worker))
 }
@@ -346,7 +341,7 @@ fn run_command(
     if shared.mail.queue.lock().unwrap().stop {
         return Ok(None);
     }
-    let size = *shared.mail.size.lock().unwrap();
+    let size = shared.mail.queue.lock().unwrap().size;
     let server = core_kind.is_some();
     let mut pty = Pty::open(shared.clone(), control, size, core_kind)?;
     if shared.mail.queue.lock().unwrap().stop {
@@ -383,7 +378,7 @@ fn run_command(
             };
             (
                 queue.stop,
-                queue.resize.take(),
+                queue.take_resize(),
                 std::mem::take(&mut queue.view),
                 queue.terminate || !queue.input.is_empty(),
                 failed_interrupt,
@@ -404,29 +399,18 @@ fn run_command(
         if let Some(size) = resize {
             if pty.console().resize(size) {
                 let mut ingress = port.ingress.lock().unwrap();
-                *shared.mail.size.lock().unwrap() = size;
-                shared.term.lock().unwrap().resize(size);
+                shared.resize_grid(size, false);
                 ingress.reserve.resized();
-                shared.mail.changed();
-            } else if server {
-                unavailable(&shared);
             } else {
-                return Err(Failure::Pty);
+                shared.reject_resize();
+                if server {
+                    unavailable(&shared);
+                } else {
+                    return Err(Failure::Pty);
+                }
             }
         }
-        if !view.is_empty() {
-            let mut term = shared.term.lock().unwrap();
-            for op in view {
-                op.apply_current(&mut term, &shared.mail.selection_epoch);
-            }
-            drop(term);
-            let queue = shared.mail.queue.lock().unwrap();
-            if queue.view.is_empty() {
-                shared.mail.view_pending.store(false, Ordering::Release);
-            }
-            drop(queue);
-            shared.mail.changed();
-        }
+        shared.apply_view(view);
         if let Some((sampler, heap)) = &mut server_metrics
             && sampler.sample(&shared.mail.metrics, Instant::now(), || {
                 let mut raw = pty.process().read_metrics();

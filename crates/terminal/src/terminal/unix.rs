@@ -51,12 +51,7 @@ pub(super) fn start(
             };
             // The final viewport and all logical history remain inspectable,
             // but no row reserve is needed after the worker finishes.
-            if let Ok(mut term) = shared.term.lock() {
-                term.grid_mut().truncate();
-            }
-            shared.mail.queue.lock().unwrap().view.clear();
-            shared.mail.view_pending.store(false, Ordering::Release);
-            shared.mail.status(status);
+            shared.finish_pty(status);
         })?;
     Ok((wake, worker))
 }
@@ -361,7 +356,7 @@ fn run_command(
     let mut port_observer = core_kind.map(metrics::PortObserver::new);
     let label: Arc<str> = command.get_program().to_string_lossy().into_owned().into();
     let path = Arc::new(path);
-    let size = *shared.mail.size.lock().unwrap();
+    let size = shared.mail.queue.lock().unwrap().size;
     let (sig_write, mut sig_read) = UnixStream::pair().map_err(|_| Failure::Pty)?;
     sig_read.set_nonblocking(true).map_err(|_| Failure::Pty)?;
     // register before child spawn so even immediate exit is observed.
@@ -406,7 +401,7 @@ fn run_command(
             (
                 q.stop,
                 std::mem::take(&mut q.terminate),
-                q.resize.take(),
+                q.take_resize(),
                 std::mem::take(&mut q.view),
             )
         };
@@ -427,10 +422,11 @@ fn run_command(
             drop(status);
             (shared.mail.wake)();
         }
-        if let Some(size) = resize
-            && tty_open
-        {
-            if pty.resize(size).is_err() {
+        if let Some(size) = resize {
+            if !tty_open {
+                shared.reject_resize();
+            } else if pty.resize(size).is_err() {
+                shared.reject_resize();
                 if !server {
                     return Err(Failure::Pty);
                 }
@@ -440,25 +436,11 @@ fn run_command(
                     .store(true, Ordering::Release);
                 (shared.mail.wake)();
             } else {
-                *shared.mail.size.lock().unwrap() = size;
-                shared.term.lock().unwrap().resize(size);
+                shared.resize_grid(size, false);
                 history_reserve.resized();
-                shared.mail.changed();
             }
         }
-        if !view.is_empty() {
-            let mut term = shared.term.lock().unwrap();
-            for op in view {
-                op.apply_current(&mut term, &shared.mail.selection_epoch);
-            }
-            drop(term);
-            let queue = shared.mail.queue.lock().unwrap();
-            if queue.view.is_empty() {
-                shared.mail.view_pending.store(false, Ordering::Release);
-            }
-            drop(queue);
-            shared.mail.changed();
-        }
+        shared.apply_view(view);
         if !tty_open {
             let mut queue = shared.mail.queue.lock().unwrap();
             queue.input.clear();

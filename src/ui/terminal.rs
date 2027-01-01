@@ -175,11 +175,6 @@ impl Pane {
             .is_some_and(|session| session.status().accepts_input())
     }
 
-    fn active_live(&self) -> bool {
-        self.session()
-            .is_some_and(|session| session.status().live())
-    }
-
     pub fn requires_window_close(&self) -> bool {
         self.closing_window
             || self.confirm.is_some()
