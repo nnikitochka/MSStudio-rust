@@ -29,7 +29,7 @@ pub struct Style {
     pub underline: bool,
     pub strikethrough: bool,
     pub inverse: bool,
-    /// Metadata only: do not replace or animate the visible characters.
+    /// Semantic only: preview painters may mask glyphs, never the projected string.
     pub obfuscated: bool,
 }
 

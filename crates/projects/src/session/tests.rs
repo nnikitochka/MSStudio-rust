@@ -631,10 +631,12 @@ fn color_preview_settings_are_optional_in_old_sessions_and_roundtrip() {
         serde_json::from_value(serde_json::json!({"enabled": true, "font": "minecraft"})).unwrap();
     assert!(!previous.plain_values);
     assert!(previous.group_list_rows);
+    assert!(previous.animate_obfuscated_text);
     old.color_preview = ColorPreviewSettings {
         enabled: true,
         plain_values: true,
         group_list_rows: false,
+        animate_obfuscated_text: false,
         font: ColorPreviewFont::Custom(std::env::temp_dir().join("Шрифт.OTF")),
     };
     assert!(old.validate().is_ok());

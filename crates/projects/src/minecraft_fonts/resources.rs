@@ -511,7 +511,13 @@ impl<F: FnMut(&str) -> Result<Option<Arc<[u8]>>, FontError>> Resolver<F> {
     }
 }
 
-fn classic_version(version: &str) -> bool {
+pub(super) const CLASSIC_CHARACTERS: &str = concat!(
+    "ÀÁÂÈÊËÍÓÔÕÚßãõğİıŒœŞşŴŵžȇ\0\0\0\0\0\0\0",
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\0",
+    "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αβΓπΣσμτΦΘΩδ∞∅∈∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\0"
+);
+
+pub(super) fn classic_version(version: &str) -> bool {
     let mut parts = version.split('.');
     parts.next() == Some("1")
         && parts
@@ -553,11 +559,7 @@ pub(super) fn resolve(
         }
         let chars = if version == "1.12.2" {
             // Таблица FontRenderer (bip.a(char, boolean)) из 1.12.2.
-            concat!(
-                "ÀÁÂÈÊËÍÓÔÕÚßãõğİıŒœŞşŴŵžȇ\0\0\0\0\0\0\0",
-                " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\0",
-                "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αβΓπΣσμτΦΘΩδ∞∅∈∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\0"
-            ).chars().collect::<Vec<_>>()
+            CLASSIC_CHARACTERS.chars().collect::<Vec<_>>()
         } else {
             resolver.partial = true;
             (0..256)
@@ -609,6 +611,7 @@ pub(super) fn resolve(
         providers: resolver.providers,
         partial: resolver.partial,
         needs_legacy_upgrade: resolver.needs_legacy_upgrade,
+        obfuscation: Default::default(),
     })
 }
 

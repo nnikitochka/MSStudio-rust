@@ -68,6 +68,7 @@ fn ready_bundle_status_survives_late_local_check() {
             version: "26.2".into(),
             partial: false,
             needs_legacy_upgrade: false,
+            obfuscation: Default::default(),
             providers: Vec::new(),
         })),
         status: Status::Loading,
@@ -463,6 +464,7 @@ fn inline_bitmap_preserves_source_glyph_baselines_in_every_config_format() {
                     ),
                     width: 80,
                     height: 26,
+                    obfuscation: None,
                     fallbacks: Vec::new(),
                     caret_x: (0..count).map(|i| i as f32 * 8.).collect(),
                 });
@@ -689,7 +691,7 @@ fn inline_layout_maps_clicks_and_restores_original_under_caret() {
     };
     use eframe::egui::{Context, RawInput, pos2};
     use msstudio::editor_engine::Selection;
-    let source = "motd: '&aHello &cПривет' # comment\nother: plain";
+    let source = "motd: '&aHello &kПривет&r' # comment\nother: plain";
     let ctx = Context::default();
     let _studio = Studio::demo(&ctx, Localization::russian(), false, false, false);
     let (mut workspace, mut active) = test_fixture::editor(source, "x.yml", true);
@@ -744,8 +746,27 @@ fn inline_layout_maps_clicks_and_restores_original_under_caret() {
         assert!(shown.galley.text().contains("Hello Привет"));
         assert!(!shown.galley.text().contains("&a"));
         assert!(shown.galley.text().contains("# comment"));
+        // &k не меняет цвет, поэтому native text layout склеивает обе части
+        // в одну секцию. Анимироваться должна только часть после &k.
+        let map = shown.fold_map().unwrap();
+        let display = map.native_mask.display(
+            ui.painter(),
+            pos2(20., 20.),
+            &shown.galley,
+            map.range().start,
+        );
+        assert!(Arc::ptr_eq(&display.job, &shown.galley.job));
+        let base = &shown.galley.rows[0];
+        let animated = &display.rows[0].visuals.mesh.vertices;
+        let plain = &base.visuals.mesh.vertices;
+        let first = base.glyphs.iter().position(|g| g.chr == 'П').unwrap();
+        let a = base.glyphs[first].first_vertex as usize;
+        let b = base.glyphs[first + "Привет".chars().count()].first_vertex as usize;
+        assert_eq!(&animated[..a], &plain[..a]);
+        assert_ne!(&animated[a..b], &plain[a..b]);
+        assert_eq!(&animated[b..], &plain[b..]);
         // Нажимаем между буквами П и р, когда перед текстом
-        // скрыты оба цветовых кода, включая &c.
+        // скрыты цветовой код и код обфускации.
         let glyph = shown.galley.text().find("ривет").unwrap();
         let index = shown.galley.text()[..glyph].chars().count();
         let x = shown

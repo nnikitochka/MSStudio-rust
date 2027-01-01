@@ -38,6 +38,7 @@ mod materials;
 mod modal_action;
 mod naming;
 mod notifications;
+mod obfuscation;
 mod plugin_board;
 mod problems;
 mod project;

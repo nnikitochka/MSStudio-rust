@@ -51,6 +51,7 @@ fn bundle(providers: Vec<FontProvider>) -> FontBundle {
         providers,
         partial: false,
         needs_legacy_upgrade: false,
+        obfuscation: Default::default(),
     }
 }
 
@@ -277,10 +278,122 @@ fn game_scene_wraps_to_width_limits_rows_and_masks_obfuscated_ink() {
         },
     }];
     let masked = SceneGeometry::prepare(&fonts, "Ж", &styles, width).unwrap();
-    let reference = SceneGeometry::prepare(&fonts, "A", &[], width).unwrap();
+    let reference = SceneGeometry::prepare(&fonts, "Ж", &[], width).unwrap();
+    let result = masked.paint(&styles, [255; 3], false);
+    assert!(result.rgba.iter().all(|byte| *byte == 0));
+    let ink = result.obfuscation.unwrap();
+    assert_eq!(ink.cells.len(), 1);
+    let cell = &ink.cells[0];
+    assert_eq!(cell.bucket, 3);
+    assert_eq!(ink.catalog.bucket_len(cell.bucket), 1);
     assert_eq!(
-        masked.paint(&styles, [255; 3], false).rgba,
-        reference.paint(&[], [255; 3], false).rgba,
+        ink.catalog
+            .sample(&[(cell.bucket, 0)], 2_000)
+            .unwrap()
+            .sprite(cell.bucket, 0)
+            .unwrap()
+            .width,
+        4
     );
-    assert_eq!(masked.byte_at(0., 11.), Some(0));
+    assert_eq!(masked.rows(), reference.rows());
+    assert_eq!(masked.byte_at(0., 11.), reference.byte_at(0., 11.));
+}
+
+#[test]
+fn obfuscation_is_ink_only_and_shares_version_resources_across_renders() {
+    let font = bundle(vec![
+        bitmap(),
+        FontProvider::Space {
+            advances: std::collections::BTreeMap::from([(' ', 4.)]),
+        },
+    ]);
+    let plain = PreviewGlyphs::new(&font, "AЖ ".chars()).unwrap();
+    let layout = plain
+        .render_inline("A ЖA", &[], [255; 3], 512, 100000)
+        .unwrap();
+    assert!(font.obfuscation.is_empty());
+    let active = plain.with_obfuscation(&font);
+    for spelling in [
+        "&kA Ж&rA",
+        "§KA Ж§rA",
+        "<obf>A Ж</obf>A",
+        "<obfuscated>A Ж</obfuscated>A",
+    ] {
+        let styled = parse(spelling, FormatPolicy::LOGS);
+        assert_eq!(styled.text, "A ЖA");
+        let preview = active
+            .render_inline(&styled.text, &styled.spans, [255; 3], 512, 100000)
+            .unwrap();
+        assert_eq!(preview.width, layout.width);
+        assert_eq!(preview.caret_x, layout.caret_x);
+        let ink = preview.obfuscation.unwrap();
+        assert_eq!(
+            ink.cells
+                .iter()
+                .map(|c| (c.source, c.bucket))
+                .collect::<Vec<_>>(),
+            [(0, 2), (2, 3)]
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &ink.catalog,
+            active.catalog.as_ref().unwrap()
+        ));
+    }
+    let styled = parse("&c&k&l&o&nЖ&fA", FormatPolicy::LOGS);
+    let preview = active
+        .render_inline(&styled.text, &styled.spans, [0; 3], 512, 100000)
+        .unwrap();
+    let ink = preview.obfuscation.unwrap();
+    let c = &ink.cells[0];
+    assert!(c.bold && c.italic && c.underline);
+    assert_eq!(c.bucket, 3);
+    assert_eq!(c.foreground, [255, 85, 85]);
+    assert_eq!(ink.cells.len(), 1);
+}
+
+#[test]
+fn unavailable_replacement_catalog_does_not_expose_mask_or_lose_normal_font() {
+    // Базовый пакет разрешает A/Ж из первого провайдера; только полный
+    // каталог сталкивается с повреждённым, не использованным до этого Unihex.
+    let fonts = bundle(vec![
+        bitmap(),
+        FontProvider::Unihex {
+            zip: std::sync::Arc::from(&b"bad zip"[..]),
+            size_overrides: Vec::new(),
+        },
+    ]);
+    let glyphs = PreviewGlyphs::new(&fonts, "AЖ".chars())
+        .unwrap()
+        .with_obfuscation(&fonts);
+    let styled = parse("&kA&rЖ", FormatPolicy::LOGS);
+    let result = glyphs
+        .render_inline(&styled.text, &styled.spans, [255; 3], 512, 100000)
+        .unwrap();
+    assert!(result.partial);
+    assert!(result.fallbacks.is_empty());
+    assert_eq!(glyph_pixel(&result, 0, 10), [0; 4]);
+    assert_ne!(glyph_pixel(&result, 4, 10), [0; 4]);
+    let ink = result.obfuscation.unwrap();
+    assert_eq!(ink.cells.len(), 1);
+    assert_eq!(ink.catalog.bucket_len(ink.cells[0].bucket), 0);
+}
+
+#[test]
+fn atlas_writer_preserves_neighbouring_ink_and_rejects_small_target() {
+    let font = bundle(vec![bitmap()]);
+    let style = parse("&kЖ", FormatPolicy::LOGS);
+    let render = rasterize_preview(&font, &style, [255; 3]).unwrap();
+    let ink = render.obfuscation.as_ref().unwrap();
+    let c = ink.cells[0];
+    let sample = ink.catalog.sample(&[(c.bucket, 0)], 2048).unwrap();
+    let sprite = sample.sprite(c.bucket, 0).unwrap();
+    assert!(ink.atlas.fits(ink.catalog.bucket_extent(c.bucket), sprite));
+    assert!(!ink.atlas.fits([0, 0], sprite));
+    let mut buffer = [207u8; 32];
+    assert_eq!(
+        ink.atlas
+            .write(&mut buffer, 1, [0, 0], [4, 16], Some(sprite)),
+        InkMetrics::default()
+    );
+    assert_eq!(buffer, [207u8; 32]);
 }

@@ -741,6 +741,7 @@ mod tests {
                 ),
                 width: 1000,
                 height: 750,
+                obfuscation: None,
                 fallbacks: Vec::new(),
                 caret_x: Vec::new(),
             };

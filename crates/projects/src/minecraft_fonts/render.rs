@@ -8,12 +8,19 @@ use msstudio_editor::text_colors::{Color, MAX_SPANS, Span, Style, StyledText};
 
 use super::{FontBundle, FontProvider};
 
+mod catalog;
 mod glyphs;
 mod legacy_unicode;
+mod obfuscation;
 mod scene;
 mod unihex;
 
-pub use scene::{SceneBounds, SceneGeometry, SceneLimits, obfuscated_character};
+pub use catalog::{GlyphSamples, ObfuscationCache, ObfuscationCatalog, ObfuscationSprite};
+pub use obfuscation::{
+    InkAtlas, InkImage, InkMetrics, LoadedObfuscation, ObfuscatedCell, ObfuscatedInk,
+    obfuscation_index,
+};
+pub use scene::{SceneBounds, SceneGeometry, SceneLimits};
 
 use glyphs::Glyph;
 
@@ -55,6 +62,8 @@ pub struct RasterPreview {
     /// RGBA8 с непредумноженной альфой, сверху вниз.
     pub rgba: Vec<u8>,
     pub fallbacks: Vec<PreviewFallback>,
+    /// Только подвижные чернила; базовый растр, каретка и геометрия постоянны.
+    pub obfuscation: Option<ObfuscatedInk>,
     /// Позиции вставки в пикселях действительной однострочной раскладки.
     /// При переносе строк пусто: такой растр не используется как inline.
     pub caret_x: Vec<f32>,
@@ -62,6 +71,45 @@ pub struct RasterPreview {
     pub truncated: bool,
     /// Граф провайдеров неполон либо некоторые глифы доступны только в IDE.
     pub partial: bool,
+}
+
+impl RasterPreview {
+    fn prepare_mask(&mut self) {
+        let Some(ink) = &mut self.obfuscation else {
+            return;
+        };
+        ink.prepare_first_frame();
+        if ink.first_frame.is_some() {
+            return;
+        }
+        // Непомерный атлас пользовательского шрифта: ограниченный missing-
+        // контур вместо раскрытия исходного текста или выделения гигабайтов.
+        for cell in &ink.cells {
+            for y in (cell.baseline - 14).max(0)..(cell.baseline + 2).min(self.height as i32) {
+                for x in cell.x.max(0)..(cell.x + 10).min(self.width as i32) {
+                    if x - cell.x >= 2
+                        && x - cell.x < 8
+                        && y - cell.baseline >= -12
+                        && y - cell.baseline < 0
+                    {
+                        continue;
+                    }
+                    let off = (y as usize * self.width as usize + x as usize) * 4;
+                    self.rgba[off..off + 3].copy_from_slice(&cell.foreground);
+                    self.rgba[off + 3] = 255;
+                }
+            }
+        }
+        self.partial = true;
+        self.obfuscation = None;
+    }
+    pub fn texture_bytes(&self) -> usize {
+        self.rgba.len()
+            + self
+                .obfuscation
+                .as_ref()
+                .map_or(0, ObfuscatedInk::texture_bytes)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +388,7 @@ fn rgb(color: Option<Color>) -> Option<[u8; 3]> {
 /// Набор только нужных глифов одного пакета видимых сообщений. Не
 /// декодируем один и тот же atlas/Unihex заново для каждой строки.
 pub struct PreviewGlyphs {
+    catalog: Option<std::sync::Arc<ObfuscationCatalog>>,
     glyphs: BTreeMap<char, Glyph>,
     partial: bool,
     inline_metrics: InlineMetrics,
@@ -358,10 +407,29 @@ impl PreviewGlyphs {
         }
         let glyphs = glyphs::resolve(bundle, &mut wanted)?;
         Ok(Self {
+            catalog: None,
             glyphs,
             partial: bundle.partial,
             inline_metrics: InlineMetrics::for_bundle(bundle),
         })
+    }
+    pub fn needs_obfuscation(bundle: &FontBundle, text: &str, spans: &[Span]) -> bool {
+        spans.iter().take(MAX_SPANS).any(|s| {
+            s.style.obfuscated
+                && text.get(s.range.clone()).is_some_and(|s| {
+                    s.chars()
+                        .take(MAX_SCALARS)
+                        .any(|ch| !ch.is_control() && ObfuscationCatalog::applies_in(bundle, ch))
+                })
+        })
+    }
+
+    /// Вызывается только для пакета, в котором есть активная маска.
+    pub fn with_obfuscation(mut self, bundle: &FontBundle) -> Self {
+        let saved = LoadedObfuscation::from_bundle(bundle);
+        self.catalog = Some(saved.catalog);
+        self.partial |= saved.partial;
+        self
     }
     /// В редакторе горизонтальная прокрутка уже реализована. Не переносим
     /// текст при достижении ширины старой подсказки: сохраняем одну строку
@@ -400,24 +468,38 @@ impl PreviewGlyphs {
         {
             return Err(PreviewError::ResourceLimit);
         }
-        Ok(render_lines(
+        let mut image = render_lines(
             &[line],
             false,
             &self.glyphs,
             self.partial,
+            self.catalog.as_ref(),
             default_rgb,
-        ))
+        );
+        if image.texture_bytes() > byte_limit
+            || image
+                .obfuscation
+                .as_ref()
+                .is_some_and(|ink| ink.atlas.size.iter().any(|side| *side > texture_limit))
+        {
+            return Err(PreviewError::ResourceLimit);
+        }
+        image.prepare_mask();
+        Ok(image)
     }
 
     pub fn render(&self, text: &str, spans: &[Span], default_rgb: [u8; 3]) -> RasterPreview {
         let (tokens, text_limited) = tokens(text, spans);
-        render(
+        let mut result = render(
             tokens,
             text_limited,
             &self.glyphs,
             self.partial,
+            self.catalog.as_ref(),
             default_rgb,
-        )
+        );
+        result.prepare_mask();
+        result
     }
 }
 
@@ -428,7 +510,10 @@ pub fn rasterize_preview(
     styled: &StyledText<'_>,
     default_rgb: [u8; 3],
 ) -> Result<RasterPreview, PreviewError> {
-    let glyphs = PreviewGlyphs::new(bundle, styled.text.chars().take(MAX_SCALARS))?;
+    let mut glyphs = PreviewGlyphs::new(bundle, styled.text.chars().take(MAX_SCALARS))?;
+    if PreviewGlyphs::needs_obfuscation(bundle, &styled.text, &styled.spans) {
+        glyphs = glyphs.with_obfuscation(bundle);
+    }
     let mut result = glyphs.render(&styled.text, &styled.spans, default_rgb);
     result.truncated |= styled.limited;
     Ok(result)
@@ -438,6 +523,7 @@ fn render(
     text_limited: bool,
     glyphs: &BTreeMap<char, Glyph>,
     partial: bool,
+    catalog: Option<&std::sync::Arc<ObfuscationCatalog>>,
     default_rgb: [u8; 3],
 ) -> RasterPreview {
     let (lines, layout_limited) = layout(tokens, glyphs, MAX_WIDTH, MAX_LINES);
@@ -446,6 +532,7 @@ fn render(
         text_limited || layout_limited,
         glyphs,
         partial,
+        catalog,
         default_rgb,
     )
 }
@@ -455,6 +542,7 @@ fn render_lines(
     truncated: bool,
     glyphs: &BTreeMap<char, Glyph>,
     partial: bool,
+    catalog: Option<&std::sync::Arc<ObfuscationCatalog>>,
     default_rgb: [u8; 3],
 ) -> RasterPreview {
     let width = lines_width(lines);
@@ -473,6 +561,7 @@ fn render_lines(
         glyphs,
         (width, false),
         (truncated, partial),
+        catalog,
         default_rgb,
         |placement| placement.token.style,
     );
@@ -498,6 +587,7 @@ fn paint_lines(
     glyphs: &BTreeMap<char, Glyph>,
     (width, centered): (i32, bool),
     (truncated, partial): (bool, bool),
+    catalog: Option<&std::sync::Arc<ObfuscationCatalog>>,
     default_rgb: [u8; 3],
     style_at: impl Fn(&Placement) -> Style,
 ) -> RasterPreview {
@@ -508,6 +598,7 @@ fn paint_lines(
         rgba: vec![0; (width * height * 4) as usize],
     };
     let mut fallbacks = Vec::new();
+    let mut cells = Vec::new();
     let mut top = 0;
     for line in lines {
         let baseline = top + line.ascent;
@@ -549,7 +640,29 @@ fn paint_lines(
             let x = offset + entry.x;
             let at = x.round() as i32;
             let end = (x + entry.advance).round() as i32;
-            if let Some(glyph) = glyphs.get(&character) {
+            let glyph = glyphs.get(&character);
+            if style.obfuscated
+                && character != '\t'
+                && catalog.is_some_and(|c| c.applies_to(character))
+            {
+                // У FontSet группа определяется *исходным* обычным advance,
+                // в игровых единицах, а не width растровой маски или bold.
+                let advance = glyph.map_or(6. * PIXELS_PER_UNIT, |g| g.advance(false));
+                cells.push(ObfuscatedCell {
+                    bucket: (advance / PIXELS_PER_UNIT).ceil() as i32,
+                    x: at,
+                    baseline,
+                    top,
+                    bottom: top + line.height(),
+                    source: entry.token.offset,
+                    foreground,
+                    bold: style.bold,
+                    italic: style.italic,
+                    underline: style.underline,
+                    strike: style.strikethrough,
+                    end,
+                });
+            } else if let Some(glyph) = glyph {
                 surface.glyph(glyph, at, baseline, style, foreground);
             } else if character != '\t' {
                 fallbacks.push(PreviewFallback {
@@ -577,6 +690,9 @@ fn paint_lines(
         rgba: surface.rgba,
         partial: partial || !fallbacks.is_empty(),
         fallbacks,
+        obfuscation: catalog
+            .filter(|_| !cells.is_empty())
+            .map(|catalog| ObfuscatedInk::new(std::sync::Arc::clone(catalog), cells)),
         caret_x: Vec::new(),
         truncated,
     }

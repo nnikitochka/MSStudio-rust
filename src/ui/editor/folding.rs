@@ -141,6 +141,7 @@ enum PartKind {
 /// hidden byte. The Galley owns rendered fragments shared with existing UI.
 pub(super) struct RowMap {
     list_glyphs: Option<Range<usize>>,
+    pub(super) native_mask: crate::ui::obfuscation::native::Mask,
     pub last: usize,
     pub live: bool,
     pub height: f32,
@@ -724,6 +725,7 @@ fn layout_mode(
     job.wrap.max_width = f32::INFINITY;
     let mut map = RowMap {
         list_glyphs: None,
+        native_mask: Default::default(),
         last: projected.last,
         live: live.is_some(),
         height: typography.line_height(),

@@ -2,13 +2,14 @@
 
 use std::{ops::Range, sync::Arc};
 
+use crate::ui::obfuscation::native::Mask;
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, Ui, pos2,
     text::{Galley, LayoutJob, TextFormat},
     vec2,
 };
-use msstudio::minecraft_fonts::render::{SceneBounds, SceneLimits, obfuscated_character};
+use msstudio::minecraft_fonts::render::{SceneBounds, SceneLimits};
 use msstudio_app::color_workbench::{Analysis, Backdrop, Model, Scene};
 use msstudio_editor::text_colors::{Color, Style};
 
@@ -84,9 +85,14 @@ impl SceneLayout {
     }
 }
 
+struct EditorText {
+    galley: Arc<Galley>,
+    mask: Mask,
+}
+
 enum TextView<'a> {
     Minecraft(&'a FontPreviewImage),
-    Editor(Arc<Galley>),
+    Editor(EditorText),
     Pending(f32),
 }
 
@@ -94,7 +100,7 @@ impl TextView<'_> {
     fn size(&self) -> egui::Vec2 {
         match self {
             Self::Minecraft(image) => image.texture.resolution_vec2(),
-            Self::Editor(galley) => galley.size(),
+            Self::Editor(text) => text.galley.size(),
             Self::Pending(height) => vec2(0., *height),
         }
     }
@@ -102,7 +108,7 @@ impl TextView<'_> {
     fn clipped(&self) -> bool {
         match self {
             Self::Minecraft(image) => image.truncated,
-            Self::Editor(galley) => galley.elided,
+            Self::Editor(text) => text.galley.elided,
             Self::Pending(_) => false,
         }
     }
@@ -113,7 +119,7 @@ impl TextView<'_> {
             _ => &[],
         };
         let native = match self {
-            Self::Editor(galley) => Some(galley),
+            Self::Editor(text) => Some(&text.galley),
             _ => None,
         };
         raster
@@ -134,9 +140,9 @@ impl TextView<'_> {
                 let offset = pointer - origin;
                 image.geometry.byte_at(offset.x, offset.y)
             }
-            Self::Editor(galley) => text_byte_at(
-                galley,
-                pointer - origin + galley.rect.min.to_vec2(),
+            Self::Editor(text) => text_byte_at(
+                &text.galley,
+                pointer - origin + text.galley.rect.min.to_vec2(),
                 visible,
             ),
             Self::Pending(_) => None,
@@ -153,6 +159,9 @@ impl TextView<'_> {
                     Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                     Color32::WHITE,
                 );
+                if let Some(ink) = &image.obfuscation {
+                    ink.paint(painter, bounds, 1.);
+                }
                 for glyph in image
                     .fallbacks
                     .iter()
@@ -179,9 +188,10 @@ impl TextView<'_> {
                     painter.galley(caret - vec2(0., glyph.size().y), glyph, color);
                 }
             }
-            Self::Editor(galley) => {
-                let position = origin - galley.rect.min.to_vec2();
-                painter.galley(position, Arc::clone(galley), foreground);
+            Self::Editor(text) => {
+                let position = origin - text.galley.rect.min.to_vec2();
+                let display = text.mask.display(painter, position, &text.galley, 0);
+                painter.galley(position, display, foreground);
             }
             Self::Pending(_) => {}
         }
@@ -304,15 +314,6 @@ pub(super) fn draw(
         if selected_event.is_some() {
             ui.weak(strings.text(Key::ColorPreviewInert));
         }
-        if source.is_some_and(|analysis| {
-            analysis
-                .runs
-                .iter()
-                .take_while(|run| run.range.start < visible.len())
-                .any(|run| run.style.obfuscated)
-        }) {
-            ui.weak(strings.text(Key::ColorPreviewObfuscated));
-        }
     });
     if let Some((action, value)) = selected_event {
         ui.horizontal_wrapped(|ui| {
@@ -331,7 +332,8 @@ fn editor_text(
     layout: SceneLayout,
     wrap_width: f32,
     strings: &Localization,
-) -> Arc<Galley> {
+) -> EditorText {
+    let mut mask = Mask::default();
     let mut job = LayoutJob {
         halign: layout.align,
         ..Default::default()
@@ -350,9 +352,12 @@ fn editor_text(
             default_format(color),
         );
     } else if let Some(source) = source {
-        append_preview(&mut job, source, visible, foreground);
+        append_preview(&mut job, &mut mask, source, visible, foreground);
     }
-    ui.painter().layout_job(job)
+    EditorText {
+        galley: ui.painter().layout_job(job),
+        mask,
+    }
 }
 
 pub(super) fn bounded_text(text: &str) -> (&str, bool) {
@@ -405,7 +410,13 @@ fn format_style(style: Style, fallback: Color32) -> TextFormat {
     format
 }
 
-fn append_preview(job: &mut LayoutJob, source: &Analysis, visible: &str, fallback: Color32) {
+fn append_preview(
+    job: &mut LayoutJob,
+    mask: &mut Mask,
+    source: &Analysis,
+    visible: &str,
+    fallback: Color32,
+) {
     let default = Style::default();
     let mut position = 0;
     let mut append = |range: Range<usize>, style: Style| {
@@ -415,13 +426,10 @@ fn append_preview(job: &mut LayoutJob, source: &Analysis, visible: &str, fallbac
             job.append(gap, 0., format_style(default, fallback));
         }
         if let Some(segment) = visible.get(start..end).filter(|text| !text.is_empty()) {
-            append_run(
-                job,
-                segment,
-                format_style(style, fallback),
-                style.obfuscated,
-                start,
-            );
+            job.append(segment, 0., format_style(style, fallback));
+            if style.obfuscated {
+                mask.mark(job.text.len() - segment.len()..job.text.len());
+            }
         }
         position = end;
         position < visible.len()
@@ -434,26 +442,6 @@ fn append_preview(job: &mut LayoutJob, source: &Analysis, visible: &str, fallbac
     if position < visible.len() {
         job.append(&visible[position..], 0., format_style(default, fallback));
     }
-}
-
-fn append_run(
-    job: &mut LayoutJob,
-    segment: &str,
-    format: TextFormat,
-    obfuscated: bool,
-    position: usize,
-) {
-    if !obfuscated {
-        job.append(segment, 0., format);
-        return;
-    }
-    // Статическая маска сохраняет число скаляров и переводы строк:
-    // подсказка события продолжает ссылаться на исходный диапазон.
-    let masked: String = segment
-        .char_indices()
-        .map(|(offset, ch)| obfuscated_character(position + offset, ch))
-        .collect();
-    job.append(&masked, 0., format);
 }
 
 #[derive(Clone, Copy)]

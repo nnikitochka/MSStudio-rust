@@ -143,6 +143,7 @@ pub struct ColorPreviewSettings {
     pub font: ColorPreviewFont,
     pub plain_values: bool,
     pub group_list_rows: bool,
+    pub animate_obfuscated_text: bool,
 }
 
 impl Default for ColorPreviewSettings {
@@ -152,6 +153,7 @@ impl Default for ColorPreviewSettings {
             font: ColorPreviewFont::default(),
             plain_values: false,
             group_list_rows: true,
+            animate_obfuscated_text: true,
         }
     }
 }

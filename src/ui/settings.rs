@@ -502,6 +502,16 @@ fn color_preview_page(
     {
         actions.push(SettingsAction::ColorPreviewGroupListRows(group_list_rows));
     }
+    let mut animate = model.color_draft.animate_obfuscated_text;
+    if ui
+        .checkbox(
+            &mut animate,
+            t.text(Key::SettingsColorPreviewAnimateObfuscatedText),
+        )
+        .changed()
+    {
+        actions.push(SettingsAction::ColorPreviewAnimateObfuscatedText(animate));
+    }
     match &model.color_draft.font {
         ColorPreviewFont::Ide => {}
         ColorPreviewFont::Minecraft => {

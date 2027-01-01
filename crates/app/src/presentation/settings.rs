@@ -126,6 +126,7 @@ pub enum SettingsAction {
     ColorPreviewEnabled(bool),
     ColorPreviewPlainValues(bool),
     ColorPreviewGroupListRows(bool),
+    ColorPreviewAnimateObfuscatedText(bool),
     ChooseExtensionPackage,
     ConfirmExtensionPackage,
     CancelExtensionPackage,
@@ -188,6 +189,7 @@ const COLOR_PREVIEW_KEYS: &[Key] = &[
     Key::SettingsColorPreviewEnable,
     Key::SettingsColorPreviewPlainValues,
     Key::SettingsColorPreviewGroupListRows,
+    Key::SettingsColorPreviewAnimateObfuscatedText,
     Key::SettingsColorPreviewFont,
     Key::SettingsColorFontIde,
     Key::SettingsColorFontMinecraft,
@@ -651,6 +653,13 @@ impl Presentation {
                 dialog.color_draft.group_list_rows = enabled;
                 Effect::Changed
             }
+            SettingsAction::ColorPreviewAnimateObfuscatedText(enabled) => {
+                if dialog.color_draft.animate_obfuscated_text == enabled {
+                    return Effect::None;
+                }
+                dialog.color_draft.animate_obfuscated_text = enabled;
+                Effect::Changed
+            }
             SettingsAction::ColorPreviewFont(font) => {
                 // Свой файл появляется только после ответа worker на выбор.
                 if matches!(font, ColorPreviewFont::Custom(_))
@@ -913,6 +922,10 @@ mod tests {
         let model = state.settings_model().unwrap();
         assert_eq!(model.page, Some(SettingsPage::ColorPreview));
         assert!(model.matches_color_preview && !model.matches_appearance);
+        state.dispatch_settings(SettingsAction::Search("анимация обфускации".into()));
+        let model = state.settings_model().unwrap();
+        assert_eq!(model.page, Some(SettingsPage::ColorPreview));
+        assert!(model.matches_color_preview && !model.matches_appearance);
         state.dispatch_settings(SettingsAction::Search("ПОДЛОЖКИ строк списка".into()));
         let model = state.settings_model().unwrap();
         assert_eq!(model.page, Some(SettingsPage::ColorPreview));
@@ -923,6 +936,7 @@ mod tests {
         ));
         state.dispatch_settings(SettingsAction::ColorPreviewPlainValues(true));
         state.dispatch_settings(SettingsAction::ColorPreviewGroupListRows(false));
+        state.dispatch_settings(SettingsAction::ColorPreviewAnimateObfuscatedText(false));
         assert!(state.settings_model().unwrap().dirty);
         assert_eq!(
             *state.color_preview_settings(),
@@ -943,6 +957,7 @@ mod tests {
         ));
         state.dispatch_settings(SettingsAction::ColorPreviewPlainValues(true));
         state.dispatch_settings(SettingsAction::ColorPreviewGroupListRows(false));
+        state.dispatch_settings(SettingsAction::ColorPreviewAnimateObfuscatedText(false));
         assert_eq!(
             state.dispatch_settings(SettingsAction::Apply),
             Effect::AppearanceChanged
@@ -956,6 +971,7 @@ mod tests {
             enabled: true,
             plain_values: true,
             group_list_rows: false,
+            animate_obfuscated_text: false,
             font: ColorPreviewFont::Minecraft,
         };
         assert_eq!(state.color_preview_settings(), &expected);

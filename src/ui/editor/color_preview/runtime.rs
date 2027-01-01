@@ -33,6 +33,9 @@ use std::{
     },
 };
 
+mod worker;
+use worker::PreviewWorker;
+
 fn task<T: Send + 'static>(
     ctx: &Context,
     name: &'static str,
@@ -149,6 +152,7 @@ pub(in crate::ui) struct Runtime {
     enabled: bool,
     revision: u64,
     preview: Option<PreviewJob>,
+    preview_worker: Option<PreviewWorker>,
 }
 
 fn read_custom(path: &Path) -> Option<Vec<u8>> {
@@ -404,6 +408,7 @@ impl Runtime {
             }
         }
         let prefs = state.color_preview_settings().clone();
+        crate::ui::obfuscation::set_animation(ctx, prefs.animate_obfuscated_text);
         let needs_bundle = prefs.enabled && prefs.font == ColorPreviewFont::Minecraft;
         let version = if needs_bundle {
             state.editor_minecraft_version()
@@ -560,6 +565,12 @@ impl Runtime {
             _ => PreviewMode::Ide,
         };
         let enabled = prefs.enabled;
+        if !enabled || state.color_preview_target().is_none() {
+            // При закрытии документа/отключении форматирования очередь
+            // закрывается. Текущий PreviewJob всё ещё проходит штатную
+            // проверку ревизии; UI не ждёт завершения потока.
+            self.preview_worker = None;
+        }
         let resources_pending = match &prefs.font {
             ColorPreviewFont::Minecraft => self.awaiting_local_bundle(needs_bundle),
             ColorPreviewFont::Custom(path) => {
@@ -632,6 +643,9 @@ impl Runtime {
                                         texture,
                                         width: bitmap.width,
                                         height: bitmap.height,
+                                        obfuscation: bitmap
+                                            .obfuscation
+                                            .map(crate::ui::obfuscation::GameInk::new),
                                         fallbacks: bitmap.fallbacks,
                                         caret_x: bitmap.caret_x,
                                     })
@@ -689,7 +703,7 @@ impl Runtime {
         let tint = color(ISLAND_DARK.primary);
         let include_plain = self.include_plain;
         let texture_limit = ctx.input(|input| input.max_texture_side);
-        if let Some(rx) = task(ctx, "msstudio-color-preview", move || {
+        if let Some(rx) = PreviewWorker::submit(&mut self.preview_worker, ctx, move || {
             let PreparedBatch {
                 mut rows,
                 summaries,
@@ -698,13 +712,20 @@ impl Runtime {
             // предварительно измеренные элементы за границами viewport.
             rows.sort_by_key(|(line, _)| (!work.onscreen.contains(line), *line));
             let glyphs = bundle.as_ref().and_then(|b| {
-                PreviewGlyphs::new(
+                let glyphs = PreviewGlyphs::new(
                     b,
                     rows.iter()
                         .flat_map(|(_, r)| r.values.iter())
                         .flat_map(|v| v.styled.text.chars()),
                 )
-                .ok()
+                .ok()?;
+                if rows.iter().flat_map(|(_, row)| &row.values).any(|value| {
+                    PreviewGlyphs::needs_obfuscation(b, &value.styled.text, &value.styled.spans)
+                }) {
+                    Some(glyphs.with_obfuscation(b))
+                } else {
+                    Some(glyphs)
+                }
             });
             if let Some(glyphs) = glyphs {
                 let mut remaining = work.bitmap_budget;
@@ -723,7 +744,7 @@ impl Runtime {
                         remaining,
                     ) && bitmap.caret_x.len() == value.boundaries.len()
                     {
-                        remaining -= bitmap.rgba.len();
+                        remaining -= bitmap.texture_bytes();
                         value.bitmap = Some(bitmap);
                     }
                 }
