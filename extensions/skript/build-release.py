@@ -104,6 +104,7 @@ class Payload:
     def __init__(self, directory):
         self.directory = directory
         self.files = {}
+        self.line_dialects = {}
         self.total = 0
 
     def add(self, path, data, expected=None):
@@ -128,6 +129,21 @@ class Payload:
 
     def entries(self):
         return sorted(self.files.values(), key=lambda entry: entry.path)
+
+
+def release_line_dialect(data, version):
+    # Берём только факт из того же закреплённого релиза, который принимает
+    # CatalogDocumentation. Содержимое исходников/шаблоны в таблицу не входят.
+    catalog = strict_json(data)
+    if not isinstance(catalog, dict) or catalog.get("schema") != "msstudio.skript.catalog.v1" or "version" in catalog:
+        return None
+    source = catalog.get("source")
+    if not isinstance(source, dict) or source.get("name") != "Skript" or source.get("version") != version or source.get("revision_only") is True:
+        return None
+    if not all(isinstance(source.get(key), str) and source[key].strip() for key in ("tag", "license")):
+        return None
+    dialect = source.get("line_dialect")
+    return dialect if dialect in ("legacy_hash", "quoted_hash") else None
 
 
 def read_catalogs(manifest, payload, expected_manifest_sha=None):
@@ -160,6 +176,10 @@ def read_catalogs(manifest, payload, expected_manifest_sha=None):
         used_names.add(file.casefold())
         data = regular_bytes(manifest.parent / file, MAX_CATALOG_BYTES)
         payload.add(f"skript-catalogs/{file}", data, checksum)
+        if name == "Skript":
+            dialect = release_line_dialect(data, version)
+            if dialect is not None:
+                payload.line_dialects[version] = dialect
         notice = Path(file).stem + ".txt"
         information = regular_bytes(notices / notice, MAX_NOTICE_BYTES)
         if not information.strip() or reference.encode("utf-8") not in information:
@@ -195,9 +215,10 @@ def target_info():
     return host, target
 
 
-def build_provider(addon, target_dir, manifest):
+def build_provider(addon, target_dir, manifest, line_dialects):
     host, target = target_info()
     env = dict(os.environ, MSSTUDIO_SKRIPT_RELEASE_CATALOG_FILE=str(manifest))
+    env["MSSTUDIO_SKRIPT_RELEASE_DIALECTS"] = canonical_json(line_dialects).decode("ascii")
     env.pop("MSSTUDIO_RELEASE_LANGUAGE_PROVIDERS", None)
     suffix = ".exe" if target["os"] == "windows" else ""
     program = f"msstudio-language-skript{suffix}"
@@ -386,7 +407,7 @@ def main():
         staging = Path(directory)
         payload = Payload(staging / "payload")
         snapshot = read_catalogs(args.catalog_manifest.absolute(), payload, args.catalog_manifest_sha256)
-        program, executable, target = build_provider(addon, target_dir, snapshot)
+        program, executable, target = build_provider(addon, target_dir, snapshot, payload.line_dialects)
         payload.add(program, executable)
         write_package(output, payload, version, target, program, signer, staging)
     print(output)

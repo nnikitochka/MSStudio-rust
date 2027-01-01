@@ -61,6 +61,16 @@ class ReleaseTest(unittest.TestCase):
         key_id = RELEASE.digest(der[len(RELEASE.ED25519_SPKI_PREFIX):])
         return RELEASE.ReleaseSigner(key, Path(openssl), key_id)
 
+    def test_index_dialect_requires_exact_static_release(self):
+        source = {"name":"Skript", "version":"2.8.3", "tag":"fixture", "license":"CC0", "line_dialect":"legacy_hash"}
+        data = {"schema":"msstudio.skript.catalog.v1", "source":source}
+        def lookup(version):
+            return RELEASE.release_line_dialect(RELEASE.canonical_json(data), version)
+        self.assertEqual(lookup("2.8.3"), "legacy_hash")
+        self.assertIsNone(lookup("2.8.4"))
+        source["revision_only"] = True
+        self.assertIsNone(lookup("2.8.3"))
+
     def test_signed_deterministic_archive_and_separate_version(self):
         signer = self.signer()
         program = "msstudio-language-skript"

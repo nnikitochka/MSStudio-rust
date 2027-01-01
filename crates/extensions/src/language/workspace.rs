@@ -51,6 +51,8 @@ pub struct FunctionCall {
 pub struct DocumentSymbols {
     pub declarations: Vec<FunctionDeclaration>,
     pub calls: Vec<FunctionCall>,
+    /// Возможна ли пропущенная декларация (включая заголовки с options).
+    pub declarations_complete: bool,
     /// Полнота статических фактов, а не утверждение о runtime-регистрациях.
     pub complete: bool,
     pub policy: FunctionPolicy,

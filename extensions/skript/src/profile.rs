@@ -24,6 +24,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Индексатор использует только подтверждённый диалект релиза. Каталог
+    /// выражений и шаблоны для разбора имён функций ему не требуются.
+    pub fn for_index(version: &str, dialect: Option<CatalogLineDialect>) -> Self {
+        Self {
+            dialect,
+            ..Self::from_installed(version, [])
+        }
+    }
+
     pub fn from_installed(
         version: &str,
         addons: impl IntoIterator<Item = (String, String)>,

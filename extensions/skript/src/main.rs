@@ -5,12 +5,37 @@ use std::{
 
 use msstudio_extensions::language as wire;
 use msstudio_skript_extension::{
-    CatalogSource, DiagnosticKind, DiagnosticReason as R, HighlightKind as H, Profile, analyze,
-    complete, load_documentation_catalog,
+    CatalogLineDialect, CatalogSource, DiagnosticKind, DiagnosticReason as R, HighlightKind as H,
+    Profile, analyze, complete, load_documentation_catalog,
 };
 
 const RELEASE_CATALOGS: &str =
     include_str!(concat!(env!("OUT_DIR"), "/skript-release-catalogs.json"));
+
+type IndexDialects = std::collections::BTreeMap<&'static str, CatalogLineDialect>;
+
+fn index_dialects() -> &'static IndexDialects {
+    static TABLE: std::sync::OnceLock<IndexDialects> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(option_env!("MSSTUDIO_SKRIPT_RELEASE_DIALECTS").unwrap_or("{}"))
+            .unwrap_or_default()
+    })
+}
+
+fn index_output(request: &wire::Request, dialects: &IndexDialects) -> wire::Output {
+    let profile = request
+        .profile
+        .as_ref()
+        .filter(|facts| facts.primary.name == "Skript")
+        .map_or_else(Profile::default, |facts| {
+            let version = &facts.primary.version;
+            Profile::for_index(version, dialects.get(version.as_str()).copied())
+        });
+    wire::Output::Symbols(msstudio_skript_extension::document_symbols(
+        &request.source,
+        &profile,
+    ))
+}
 
 struct CatalogPacks<'a> {
     directory: PathBuf,
@@ -80,6 +105,15 @@ fn serve(
     let mut context = None;
     let mut loaded = false;
     while let Some(request) = wire::Request::read_frame(&mut input)? {
+        if request.operation == wire::Operation::IndexDocument {
+            let reply = wire::Response {
+                api_version: wire::API_VERSION,
+                snapshot: request.snapshot,
+                output: index_output(&request, index_dialects()),
+            };
+            reply.write_frame(&mut output, &request)?;
+            continue;
+        }
         let identity = profile_identity(request.profile.as_ref());
         if context.as_ref() != Some(&identity) {
             // Отпускаем старую сборку сразу, даже когда новый документ пуст.
@@ -176,9 +210,7 @@ fn answer(request: &wire::Request, profile: &Profile) -> wire::Output {
                 hovers,
             })
         }
-        wire::Operation::IndexDocument => wire::Output::Symbols(
-            msstudio_skript_extension::document_symbols(&request.source, profile),
-        ),
+        wire::Operation::IndexDocument => unreachable!("индексатор не загружает справочник"),
         wire::Operation::Complete { caret } | wire::Operation::CompleteWorkspace { caret } => {
             let result = complete(&request.source, caret as usize, profile);
             let mut insertion = None;
@@ -278,6 +310,37 @@ mod tests {
     use msstudio_extensions::language as wire;
 
     use super::serve;
+
+    #[test]
+    fn indexing_uses_only_exact_release_dialect_without_opening_a_catalog() {
+        let request = wire::Request {
+            api_version: wire::API_VERSION,
+            snapshot: wire::Snapshot {
+                request: 1,
+                document: 2,
+                context: 3,
+            },
+            source: "###\nfunction hidden():\n###".into(),
+            operation: wire::Operation::IndexDocument,
+            profile: Some(wire::InstalledProfile {
+                primary: wire::InstalledPlugin {
+                    name: "Skript".into(),
+                    version: "fixture".into(),
+                },
+                addons: vec![],
+                complete: true,
+            }),
+        };
+        let run = |dialect| {
+            let table = super::IndexDialects::from([("fixture", dialect)]);
+            let wire::Output::Symbols(facts) = super::index_output(&request, &table) else {
+                panic!("нет индекса");
+            };
+            facts.declarations.len()
+        };
+        assert_eq!(run(super::CatalogLineDialect::LegacyHash), 1);
+        assert_eq!(run(super::CatalogLineDialect::QuotedHash), 0);
+    }
 
     #[test]
     fn immutable_profile_identity_ignores_order_and_completeness_bookkeeping() {

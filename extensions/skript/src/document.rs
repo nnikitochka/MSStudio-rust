@@ -64,6 +64,7 @@ pub(crate) struct Document {
     pub diagnostics: Vec<Diagnostic>,
     pub symbols: Vec<Symbol>,
     pub limited: bool,
+    pub uncertain_block_comments: bool,
 }
 
 impl Document {
@@ -95,11 +96,11 @@ impl Document {
         let mut paired_markers = if dialect == LineDialect::Unknown {
             // В неизвестной версии один заголовок "###" может быть
             // обычным комментарием старого синтаксиса.
-            physical_lines(source)
+            let markers = physical_lines(source)
                 .filter(|range| source[range.clone()].trim() == "###")
-                .count()
-                / 2
-                * 2
+                .count();
+            doc.uncertain_block_comments = markers != 0;
+            markers / 2 * 2
         } else {
             0
         };

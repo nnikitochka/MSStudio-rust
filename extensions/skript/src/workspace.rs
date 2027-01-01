@@ -29,24 +29,31 @@ pub fn document_symbols(source: &str, profile: &Profile) -> wire::DocumentSymbol
     let doc = Document::for_profile(source, profile);
     let mut facts = wire::DocumentSymbols {
         policy: policy(profile),
-        complete: !doc.limited && doc.diagnostics.is_empty(),
+        declarations_complete: !doc.limited && !doc.uncertain_block_comments,
+        complete: !doc.limited && !doc.uncertain_block_comments && doc.diagnostics.is_empty(),
         ..Default::default()
     };
     for (line_number, row) in doc.rows.iter().enumerate() {
         let line = &row.line;
+        let root = row.parent.is_none() && line.indent.is_empty();
+        let header = root && function_head(source, line, facts.policy.local).is_some();
+        let dynamic_root = root && line.first().is_some_and(|t| t.kind == TokenKind::Option);
+        if dynamic_root || header && (!row.structural || row.continuation) {
+            facts.declarations_complete = false;
+            facts.complete = false;
+        }
         if !row.structural || row.continuation {
             facts.complete = false;
             continue;
         }
-        if row.parent.is_none()
-            && line.indent.is_empty()
-            && function_head(source, line, facts.policy.local).is_some()
-        {
+        if header {
             if facts.declarations.len() == wire::MAX_FUNCTION_DECLARATIONS {
+                facts.declarations_complete = false;
                 facts.complete = false;
             } else if let Some(declaration) = declaration(source, line, facts.policy) {
                 facts.declarations.push(declaration);
             } else {
+                facts.declarations_complete = false;
                 facts.complete = false;
             }
         } else if doc.is_confirmed_code(row.parent)
@@ -527,9 +534,22 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_broken_body_is_not_a_missing_declaration() {
+        let facts = indexed(
+            "function fine():\n  send \"unterminated\non join:\n  outside()",
+            "2.12.0",
+        );
+        assert!(!facts.complete);
+        assert!(facts.declarations_complete);
+        assert_eq!(facts.declarations[0].name, "fine");
+        assert_eq!(facts.calls[0].name, "outside");
+    }
+
+    #[test]
     fn malformed_dynamic_headers_never_become_definitions() {
         let facts = indexed("function {@name}(x: number):\n  stop", "2.12.0");
         assert!(!facts.complete);
+        assert!(!facts.declarations_complete);
         assert!(facts.declarations.is_empty());
     }
 }

@@ -271,7 +271,6 @@ pub fn complete(source: &str, caret: usize, profile: &Profile) -> Option<Complet
             .map_or(caret, |(at, _)| range.start + at);
         let token_prefix = &source[start..caret];
         if (start == range.start
-            || start == caret
             || source[..start]
                 .chars()
                 .next_back()
