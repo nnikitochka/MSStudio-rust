@@ -195,7 +195,8 @@ impl Layer {
             return;
         };
         let mut image = egui::ColorImage::filled(ink.atlas.size, Color32::TRANSPARENT);
-        image.pixels[0] = Color32::WHITE;
+        let pixels = image.pixels_mut();
+        pixels[0] = Color32::WHITE;
         let stride = ink.atlas.size[0];
         self.metrics = vec![InkMetrics::default(); ink.cells.len()];
         first.visit(ink, |slot, extent, sprite| {
@@ -204,7 +205,7 @@ impl Layer {
             self.metrics[slot] = metrics;
             ink.atlas.draw_rows(metrics, sprite, |dy, row| {
                 let start = (y + dy) * stride + x;
-                for (dst, src) in image.pixels[start..start + row.len() / 4]
+                for (dst, src) in pixels[start..start + row.len() / 4]
                     .iter_mut()
                     .zip(row.chunks_exact(4))
                 {
