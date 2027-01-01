@@ -1,11 +1,17 @@
 //! Факты хранятся непрозрачными блоками: чтобы сравнить штампы, не требуется
 //! десериализовать ни один документ. В памяти только один ограниченный сегмент.
-use super::{FileIdentity, FileStamp, Key, MAX_FACT_BYTES, MAX_SHARD_BYTES};
+use super::{FactCache, FileIdentity, FileStamp, Key, MAX_FACT_BYTES, MAX_SHARD_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::BTreeMap, io, mem::size_of};
 
-const SIGNATURE: &[u8] = b"MSST:HOCON:1\n";
+fn signature(cache: &FactCache) -> &'static [u8] {
+    if cache.generation().is_some() {
+        b"MSST:LANGUAGE:1\n"
+    } else {
+        b"MSST:HOCON:1\n"
+    }
+}
 const MAX_STAMP: usize = 512;
 const MAX_RECORDS: usize = 2048;
 
@@ -22,6 +28,8 @@ pub(super) type Records<'a> = BTreeMap<Key, Record<'a>>;
 struct Schema {
     root: FileIdentity,
     facts_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<Key>,
 }
 
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -40,14 +48,21 @@ fn frame<'a>(input: &mut &'a [u8], limit: usize) -> Option<&'a [u8]> {
     take(input, len)
 }
 
-pub(super) fn decode(mut input: &[u8], root: FileIdentity, version: u32) -> Option<Records<'_>> {
+pub(super) fn decode<'a>(
+    mut input: &'a [u8],
+    root: FileIdentity,
+    cache: &FactCache,
+) -> Option<Records<'a>> {
     let (body, checksum) = input.split_at_checked(input.len().checked_sub(32)?)?;
     if &Sha256::digest(body)[..] != checksum {
         return None;
     }
-    input = body.strip_prefix(SIGNATURE)?;
+    input = body.strip_prefix(signature(cache))?;
     let schema: Schema = serde_json::from_slice(frame(&mut input, MAX_STAMP)?).ok()?;
-    if schema.root != root || schema.facts_version != version {
+    if schema.root != root
+        || schema.facts_version != cache.version
+        || schema.generation != cache.generation()
+    {
         return None;
     }
     let mut records = Records::new();
@@ -74,17 +89,18 @@ fn append(bytes: &mut Vec<u8>, value: &[u8]) -> io::Result<()> {
 pub(super) fn encode(
     records: &Records<'_>,
     root: FileIdentity,
-    facts_version: u32,
+    cache: &FactCache,
 ) -> io::Result<Vec<u8>> {
     if records.len() > MAX_RECORDS {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    let mut bytes = SIGNATURE.to_vec();
+    let mut bytes = signature(cache).to_vec();
     append(
         &mut bytes,
         &serde_json::to_vec(&Schema {
             root,
-            facts_version,
+            facts_version: cache.version,
+            generation: cache.generation(),
         })?,
     )?;
     for (key, record) in records {

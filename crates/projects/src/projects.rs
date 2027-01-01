@@ -19,6 +19,7 @@ mod edit_tests;
 mod file_copy;
 mod file_entry;
 pub mod hocon_index;
+pub mod document_index;
 mod images;
 mod import;
 mod java_discovery;

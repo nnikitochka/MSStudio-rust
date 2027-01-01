@@ -1,14 +1,14 @@
 //! Небольшой каталог штампов сегментов. Это подсказка для пропуска ввода-вывода,
 //! а не источник фактов: исчез/повредился — работает обычная сверка сегментов.
-use super::{CacheSlot, FileIdentity, FileStamp, Key, LOCK, SHARDS, safe_open, shard};
+use super::{CacheSlot, FactCache, FileIdentity, FileStamp, Key, SHARDS, safe_open, shard};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 
-pub(super) fn slot(root: FileIdentity) -> CacheSlot<'static> {
+pub(super) fn slot(root: FileIdentity, cache: &FactCache) -> CacheSlot<'static> {
     CacheSlot {
-        name: "hocon-index-v1.meta",
-        lock: LOCK,
+        name: cache.manifest_name(),
+        lock: cache.lock(),
         limit: 32 * 1024,
         expected_root: Some(root),
     }
@@ -18,17 +18,22 @@ pub(super) fn slot(root: FileIdentity) -> CacheSlot<'static> {
 pub(super) struct Manifest {
     root: FileIdentity,
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<Key>,
     pub buckets: [Option<Bucket>; SHARDS],
 }
 
 impl Manifest {
-    pub fn from_disk(bytes: Option<&[u8]>, root: FileIdentity, version: u32) -> Self {
+    pub fn from_disk(bytes: Option<&[u8]>, root: FileIdentity, cache: &FactCache) -> Self {
         bytes
             .and_then(|bytes| serde_json::from_slice::<Self>(bytes).ok())
-            .filter(|m| m.root == root && m.version == version)
+            .filter(|m| {
+                m.root == root && m.version == cache.version && m.generation == cache.generation()
+            })
             .unwrap_or_else(|| Self {
                 root,
-                version,
+                version: cache.version,
+                generation: cache.generation(),
                 buckets: Default::default(),
             })
     }
